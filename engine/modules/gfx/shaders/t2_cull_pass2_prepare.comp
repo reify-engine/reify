@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_cull_pass2_prepare.comp
+// Prepares Pass-2 vkCmdDrawMeshTasksIndirectEXT group count and canonically sorts
+// Pass-1 Hi-Z occluded candidates by (instance_id, local_meshlet) for 100% 0-bit deterministic Pass-2 rasterization.
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer StatsBuf {
+    T2CullStatsGpu stats;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Pass2IndirectBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+} pass2Cmd;
+layout(std430, set = 0, binding = 2) buffer Pass2CandsBuf {
+    T2Pass2CandidateGpu pass2Candidates[];
+};
+
+bool cand_greater(T2Pass2CandidateGpu a, T2Pass2CandidateGpu b) {
+    return (a.instance_id > b.instance_id) ||
+           (a.instance_id == b.instance_id && a.local_meshlet > b.local_meshlet);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint cap = uint(pass2Candidates.length());
+    const uint n   = min(stats.pass2_candidate_count, cap);
+    if (tid == 0u) {
+        pass2Cmd.groupCountX = (n + 31u) >> 5u;
+        pass2Cmd.groupCountY = 1u;
+        pass2Cmd.groupCountZ = 1u;
+    }
+
+    if (n <= 1u) return;
+
+    uint pow2 = 1u;
+    while (pow2 < n && (pow2 << 1u) <= cap) {
+        pow2 <<= 1u;
+    }
+    if (pow2 < n || pow2 > cap) {
+        // Non-power-of-two capacity fallback: deterministic parallel odd-even transposition sort on [0..n).
+        for (uint phase = 0u; phase < n; ++phase) {
+            uint start = phase & 1u;
+            for (uint i = start + tid * 2u; i + 1u < n; i += 512u) {
+                T2Pass2CandidateGpu a = pass2Candidates[i];
+                T2Pass2CandidateGpu b = pass2Candidates[i + 1u];
+                if (cand_greater(a, b)) {
+                    pass2Candidates[i]      = b;
+                    pass2Candidates[i + 1u] = a;
+                }
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        return;
+    }
+
+    // Pad [n .. pow2) with sentinel (+INF, +INF) so real candidates always sort into [0 .. n)
+    for (uint i = n + tid; i < pow2; i += 256u) {
+        pass2Candidates[i] = T2Pass2CandidateGpu(0xFFFFFFFFu, 0xFFFFFFFFu);
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    for (uint k = 2u; k <= pow2; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < pow2; i += 256u) {
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    T2Pass2CandidateGpu a = pass2Candidates[i];
+                    T2Pass2CandidateGpu b = pass2Candidates[ixj];
+                    const bool asc = ((i & k) == 0u);
+                    if (asc ? cand_greater(a, b) : cand_greater(b, a)) {
+                        pass2Candidates[i]   = b;
+                        pass2Candidates[ixj] = a;
+                    }
+                }
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+    }
+}

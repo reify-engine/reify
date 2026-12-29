@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "default_seed": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "game_id": {
+      "maxLength": 23,
+      "minLength": 1,
+      "type": "string"
+    },
+    "genre": {
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[a-z0-9_-]+$",
+      "type": "string"
+    },
+    "modules": {
+      "items": {
+        "enum": [
+          "core",
+          "sim",
+          "physics",
+          "gfx",
+          "geo",
+          "anim",
+          "scene",
+          "audio",
+          "world",
+          "verify",
+          "ui",
+          "platform",
+          "session",
+          "audio_device",
+          "rt_gfx",
+          "vfx",
+          "core_abi",
+          "sim_kernel",
+          "geo_rig",
+          "motion_ik",
+          "render_cpu_ref",
+          "audio_dsp",
+          "hud_layout",
+          "verify_fuzz",
+          "gate_v1"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "plugin_source": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "required_l3_cells": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "sample_hz": {
+      "const": 48000
+    },
+    "scene_source": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "tick_hz": {
+      "const": 60
+    },
+    "version": {
+      "const": "ae.spec/1"
+    }
+  },
+  "required": [
+    "version",
+    "game_id",
+    "genre",
+    "tick_hz",
+    "sample_hz",
+    "modules",
+    "plugin_source"
+  ],
+  "title": "Reify Deterministic Game Specification (ae.spec/1)",
+  "type": "object"
+}

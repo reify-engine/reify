@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "asset_binding": {
+      "type": "string"
+    },
+    "atlas_height": {
+      "minimum": 8,
+      "type": "integer"
+    },
+    "atlas_labeled_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "type": "string"
+    },
+    "atlas_pure_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "type": "string"
+    },
+    "atlas_width": {
+      "minimum": 8,
+      "type": "integer"
+    },
+    "candidate_count": {
+      "maximum": 64,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "cols": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "path": {
+      "enum": [
+        "fast",
+        "full"
+      ],
+      "type": "string"
+    },
+    "protocol": {
+      "const": "reify.sweep/1"
+    },
+    "rows": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "schema": {
+      "const": "reify.sweep/1"
+    },
+    "sheet_png": {
+      "type": "string"
+    },
+    "sheet_png_sha256": {
+      "maxLength": 64,
+      "minLength": 64,
+      "type": "string"
+    },
+    "tier": {
+      "enum": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "type": "string"
+    },
+    "tile_height": {
+      "minimum": 8,
+      "type": "integer"
+    },
+    "tile_width": {
+      "minimum": 8,
+      "type": "integer"
+    },
+    "tiles": {
+      "items": {
+        "properties": {
+          "clipped_white_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "col": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "crushed_black_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "dynamic_range_stops": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "fg_pixels": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "index": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "labeled_tile_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "mean_luma": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "nan_inf_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p05_luma": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "p50_luma": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "p95_luma": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "params": {
+            "type": "object"
+          },
+          "row": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shadow_coverage_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "silhouette_fill_pct": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "tile_h": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tile_sha256": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          },
+          "tile_w": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tile_x": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tile_y": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pixels": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "index",
+          "id",
+          "col",
+          "row",
+          "tile_x",
+          "tile_y",
+          "tile_w",
+          "tile_h",
+          "params",
+          "mean_luma",
+          "p05_luma",
+          "p50_luma",
+          "p95_luma",
+          "clipped_white_pct",
+          "crushed_black_pct",
+          "dynamic_range_stops",
+          "shadow_coverage_pct",
+          "silhouette_fill_pct",
+          "nan_inf_count",
+          "total_pixels",
+          "fg_pixels",
+          "tile_sha256",
+          "labeled_tile_sha256"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "total_nan_inf": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    }
+  },
+  "required": [
+    "schema",
+    "protocol",
+    "ok",
+    "visual_quality",
+    "tier",
+    "path",
+    "asset_binding",
+    "atlas_width",
+    "atlas_height",
+    "cols",
+    "rows",
+    "tile_width",
+    "tile_height",
+    "candidate_count",
+    "total_nan_inf",
+    "sheet_png",
+    "sheet_png_sha256",
+    "atlas_pure_sha256",
+    "atlas_labeled_sha256",
+    "tiles"
+  ],
+  "title": "reify.sweep/1 Single-Pass Parallel Candidate Variant Explorer Schema",
+  "type": "object"
+}

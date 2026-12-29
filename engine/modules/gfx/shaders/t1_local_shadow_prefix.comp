@@ -1,0 +1,120 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_local_shadow_prefix.comp
+// Single-workgroup deterministic prefix sum over per-mesh local shadow pair buckets.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 1) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer LocalShadowTableBuf {
+    uvec4                 ls_header;
+    uint                  ls_light_map[T1_MAX_LIGHTS];
+    T1LocalShadowLightGpu ls_lights[T1_LOCAL_SHADOW_MAX_LIGHTS];
+    T1LocalShadowViewGpu  ls_views[T1_LOCAL_SHADOW_MAX_VIEWS];
+};
+layout(std430, set = 0, binding = 5) readonly buffer LocalVisMaskBuf {
+    uvec2 localVisMasks[];
+};
+layout(std430, set = 0, binding = 6) buffer LocalMeshBucketsBuf {
+    uvec2 localMeshBuckets[];
+};
+layout(std430, set = 0, binding = 7) writeonly buffer LocalIndirectBuf {
+    DrawIndexedIndirectCmd localIndirect[];
+};
+layout(std430, set = 0, binding = 8) buffer LocalControlBuf {
+    uint  draw_count;
+    uint  total_pairs;
+    uint  max_pairs;
+    uint  pad0;
+    uvec4 sort_cmd;
+};
+layout(std430, set = 0, binding = 9) buffer LocalShadowPairsBuf {
+    uint localShadowPairs[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer SkinSlotPoseBuf {
+    uint skinSlotPose[];
+};
+
+shared uint s_cnt[256];
+shared uint s_off[256];
+shared uint s_bkt[256];
+shared uint s_clamped[256];
+shared uint s_total_pairs;
+shared uint s_total_bkt;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint cap = max_pairs;
+    if (tid == 0u) {
+        s_total_pairs = 0u;
+        s_total_bkt   = 0u;
+    }
+    barrier();
+
+    for (uint wave = 0u; wave < cull.mesh_count; wave += 256u) {
+        uint m = wave + tid;
+        uint cnt = (m < cull.mesh_count) ? localMeshBuckets[m].x : 0u;
+        s_cnt[tid] = cnt;
+        barrier();
+
+        if (tid == 0u) {
+            uint off = s_total_pairs;
+            uint bkt = s_total_bkt;
+            for (uint i = 0u; i < 256u; ++i) {
+                uint avail = (off < cap) ? (cap - off) : 0u;
+                uint take  = min(s_cnt[i], avail);
+                s_off[i]     = off;
+                s_clamped[i] = take;
+                s_bkt[i]     = bkt;
+                off += take;
+                if (take > 0u) ++bkt;
+            }
+            s_total_pairs = off;
+            s_total_bkt   = bkt;
+        }
+        barrier();
+
+        if (m < cull.mesh_count) {
+            uint take = s_clamped[tid];
+            localMeshBuckets[m] = uvec2(0u, s_off[tid]);
+            if (take > 0u) {
+                AeGpuMeshDescGpu md = meshTable[m];
+                DrawIndexedIndirectCmd cmd;
+                cmd.indexCount    = md.index_count;
+                cmd.instanceCount = take;
+                cmd.firstIndex    = md.index_offset;
+                cmd.vertexOffset  = int(md.vertex_offset);
+                cmd.firstInstance = s_off[tid];
+                localIndirect[s_bkt[tid]] = cmd;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        draw_count  = s_total_bkt;
+        total_pairs = s_total_pairs;
+        sort_cmd    = uvec4(s_total_bkt, 1u, 1u, 0u);
+    }
+}

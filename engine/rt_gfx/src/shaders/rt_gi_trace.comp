@@ -1,0 +1,136 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "materials.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+vec3 evaluateSky(vec3 dir) {
+    float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(ubo.skyHorizon.rgb, ubo.skyZenith.rgb, pow(t, 0.7));
+}
+
+vec3 evaluateBounceDirect(vec3 pos, vec3 n, vec3 albedo, inout uint rng) {
+    vec3 direct = ubo.ambientColor.rgb * albedo * 0.55;
+    uint lightCount = ubo.counts.z;
+    float zFar = max(ubo.liquidScatter.w, 1.0);
+    for (uint i = 0u; i < lightCount; ++i) {
+        Light L = lights[i];
+        vec3 toL;
+        float dist;
+        float atten = 1.0;
+        if (L.type == 3u) {
+            toL = normalize(-L.dir);
+            dist = zFar;
+        } else if (L.type == 2u) {
+            // Rectangular area light: closest point on rect (MRP) for single-sample bounce
+            vec3 lightN = (dot(L.dir, L.dir) > 1e-6) ? normalize(L.dir) : vec3(0.0, -1.0, 0.0);
+            vec3 uAxis, vAxis;
+            buildOrthonormalBasis(lightN, uAxis, vAxis);
+            vec3 rel = pos - L.pos;
+            vec2 clampedUV = vec2(clamp(dot(rel, uAxis), -L.areaSize.x, L.areaSize.x),
+                                  clamp(dot(rel, vAxis), -L.areaSize.y, L.areaSize.y));
+            vec3 samplePos = L.pos + uAxis * clampedUV.x + vAxis * clampedUV.y;
+            vec3 diff = samplePos - pos;
+            dist = length(diff);
+            if ((L.range > 0.0 && dist > L.range) || dist < 0.001) continue;
+            toL = diff / dist;
+            float cosL = (dot(L.dir, L.dir) > 1e-6) ? max(dot(-toL, lightN), 0.0) : 1.0;
+            if (cosL <= 1e-4) continue;
+            float area = max(4.0 * L.areaSize.x * L.areaSize.y, 1e-4);
+            atten = computePhysicalAttenuation(dist, L.range, max(L.radius, 0.05)) * cosL * area;
+        } else {
+            vec3 diff = L.pos - pos;
+            dist = length(diff);
+            if ((L.range > 0.0 && dist > L.range) || dist < 0.001) continue;
+            toL = diff / dist;
+            atten = computePhysicalAttenuation(dist, L.range, L.radius);
+            if (L.type == 1u) {
+                float cd = dot(-toL, normalize(L.dir));
+                float spot = smoothstep(L.cosOuter, L.cosInner, cd);
+                atten *= spot * spot;
+            }
+        }
+        float ndl = max(dot(n, toL), 0.0);
+        if (ndl <= 0.001 || atten <= 1e-6) continue;
+        float vis = traceShadowVisibility(pos + n * 0.03, toL, dist);
+        if (vis > 0.0) {
+            direct += albedo * INV_PI * L.color * L.intensity * atten * ndl * vis;
+        }
+    }
+    return direct;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.counts.x) || px.y >= int(ubo.counts.y)) return;
+    if (float(px.x) < ubo.vpRect.x || float(px.x) >= ubo.vpRect.z ||
+        float(px.y) < ubo.vpRect.y || float(px.y) >= ubo.vpRect.w) {
+        return;
+    }
+
+    vec4 posDepth = imageLoad(gPosDepth, px);
+    if (posDepth.w < 0.0) {
+        imageStore(giPing, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 pos = posDepth.xyz;
+    vec3 n = normalize(imageLoad(gNormRough, px).xyz);
+    uint matId = uint(imageLoad(gEmitMat, px).w);
+    if (fetchMaterialDesc(matId).surfaceClass == SURFACE_EMISSIVE) {
+        imageStore(giPing, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    uint giRays = max(1u, ubo.quality.x);
+    uint rng = seedPixel(uvec2(px), ubo.quality.w, 17u);
+    vec2 blueShift = pixelBlueShift(uvec2(px), 17u);
+    uint frameSlot = (ubo.viewFlags.y != 0u) ? (ubo.quality.w % 32u) : 0u;
+
+    vec3 accumIrradiance = vec3(0.0);
+    float aoSum = 0.0;
+    float timeSec = ubo.camUp.w;
+
+    for (uint s = 0u; s < giRays; ++s) {
+        vec2 r2 = sampleR2(frameSlot * giRays + s, blueShift);
+        float u1 = (float(s) + r2.x) / float(giRays);
+        float u2 = r2.y;
+        vec3 bounceDir = sampleCosineHemisphere(n, u1, u2);
+        vec3 origin = pos + n * 0.025;
+
+        HitSurface bh = traceRayFirst(origin, bounceDir, 0.01, 24.0);
+        if (!bh.hit) {
+            accumIrradiance += evaluateSky(bounceDir);
+            aoSum += 1.0;
+        } else {
+            aoSum += smoothstep(0.15, 2.6, bh.t);
+            PbrMaterialDesc bmd = fetchMaterialDesc(bh.matId);
+            PbrMaterial bm = evaluateProceduralMaterial(bh, timeSec);
+            vec3 rad = bm.emissive;
+            if (bmd.surfaceClass != SURFACE_EMISSIVE) {
+                rad += evaluateBounceDirect(bh.pos, bm.normal, bm.albedo, rng);
+                if (bmd.surfaceClass == SURFACE_LIQUID) {
+                    float caust = evaluateLiquidCaustics(bh.pos.xz, timeSec);
+                    rad += ubo.liquidCaustic.rgb * (0.85 + 0.75 * caust);
+                } else {
+                    vec2 r2b = sampleR2((frameSlot * giRays + s) + 257u, blueShift);
+                    vec3 b2Dir = sampleCosineHemisphere(bm.normal, r2b.x, r2b.y);
+                    HitSurface bh2 = traceRayFirst(bh.pos + bm.normal * 0.03, b2Dir, 0.01, 12.0);
+                    if (!bh2.hit) {
+                        rad += bm.albedo * evaluateSky(b2Dir) * 0.55;
+                    } else if (fetchMaterialDesc(bh2.matId).surfaceClass == SURFACE_EMISSIVE) {
+                        rad += bm.albedo * bh2.color.rgb * max(0.0, bh2.color.a) * 0.45;
+                    } else {
+                        rad += bm.albedo * ubo.ambientColor.rgb * 0.55;
+                    }
+                }
+            }
+            rad = min(max(rad, vec3(0.0)), vec3(65000.0));
+            accumIrradiance += rad;
+        }
+    }
+
+    vec3 avgIrr = accumIrradiance / float(giRays);
+    float rtao = clamp(aoSum / float(giRays), 0.05, 1.0);
+    imageStore(giPing, px, vec4(avgIrr, rtao));
+}

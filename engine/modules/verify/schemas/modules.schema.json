@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "canonical_modules": {
+      "const": [
+        "core",
+        "sim",
+        "physics",
+        "gfx",
+        "geo",
+        "anim",
+        "scene",
+        "audio",
+        "world",
+        "verify",
+        "ui",
+        "platform",
+        "session"
+      ],
+      "type": "array"
+    },
+    "dependencies": {
+      "const": {
+        "anim": [
+          "core",
+          "geo"
+        ],
+        "audio": [
+          "core"
+        ],
+        "audio_device": [
+          "core",
+          "audio"
+        ],
+        "core": [],
+        "geo": [
+          "core"
+        ],
+        "gfx": [
+          "core"
+        ],
+        "physics": [
+          "core"
+        ],
+        "platform": [
+          "core"
+        ],
+        "rt_gfx": [],
+        "scene": [
+          "core",
+          "geo",
+          "anim"
+        ],
+        "session": [
+          "core"
+        ],
+        "sim": [
+          "core"
+        ],
+        "ui": [
+          "core"
+        ],
+        "verify": [
+          "core"
+        ],
+        "vfx": [
+          "core"
+        ],
+        "world": [
+          "core"
+        ]
+      },
+      "type": "object"
+    },
+    "engine": {
+      "const": "Reify"
+    },
+    "optional_modules": {
+      "const": [
+        "audio_device",
+        "rt_gfx",
+        "vfx"
+      ],
+      "type": "array"
+    },
+    "optional_rt_module": {
+      "const": "rt_gfx"
+    },
+    "version": {
+      "const": "0.1.0"
+    }
+  },
+  "title": "Reify v0.1.0 Zero-Bloat Selective Module Registry",
+  "type": "object"
+}

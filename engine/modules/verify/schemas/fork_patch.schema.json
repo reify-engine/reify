@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "after_plugin": {
+      "type": "string"
+    },
+    "asset_binding": {
+      "type": "string"
+    },
+    "before_plugin": {
+      "type": "string"
+    },
+    "changed_depth_pixels": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "changed_object_id_pixels": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "color_only_changed_pixels": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "diff": {
+      "type": "object"
+    },
+    "fork_from_tick": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "identical": {
+      "type": "boolean"
+    },
+    "mae_rgb8": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "mode": {
+      "enum": [
+        "so_pair",
+        "cpp_patch",
+        "shader_patch"
+      ],
+      "type": "string"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "pixel_diff_bbox": {
+      "properties": {
+        "changed_pixels": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "h": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "has_diff": {
+          "type": "boolean"
+        },
+        "height": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_abs_diff": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_pixels": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "w": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "x": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "y": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "protocol": {
+      "const": "reify.fork_patch/1"
+    },
+    "psnr_db": {
+      "type": "number"
+    },
+    "render_source": {
+      "type": "string"
+    },
+    "render_tick": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shader_hot_swap": {
+      "properties": {
+        "cache_hit": {
+          "type": "boolean"
+        },
+        "compile_ms": {
+          "type": "number"
+        },
+        "error_message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "pending_retired_psos": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pso_create_ms": {
+          "type": "number"
+        },
+        "rolled_back": {
+          "type": "boolean"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "source_sha256": {
+          "type": "string"
+        },
+        "total_ms": {
+          "type": "number"
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "sheet_height": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sheet_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sheet_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sheet_width": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "snapshot_format": {
+      "type": "string"
+    },
+    "staged_after": {
+      "type": "string"
+    },
+    "staged_before": {
+      "type": "string"
+    },
+    "timing_ms": {
+      "properties": {
+        "build_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fork_step_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "render_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "sheet_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "total_ms": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "build_ms",
+        "fork_step_ms",
+        "render_ms",
+        "sheet_ms",
+        "total_ms"
+      ],
+      "type": "object"
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    },
+    "window_ticks": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "protocol",
+    "ok",
+    "visual_quality",
+    "mode",
+    "identical",
+    "fork_from_tick",
+    "window_ticks",
+    "render_tick",
+    "diff",
+    "pixel_diff_bbox",
+    "mae_rgb8",
+    "changed_object_id_pixels",
+    "changed_depth_pixels",
+    "timing_ms"
+  ],
+  "title": "reify.fork_patch/1 Parallel Mid-Tick Surgical Diff Schema",
+  "type": "object"
+}

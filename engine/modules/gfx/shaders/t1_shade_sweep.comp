@@ -1,0 +1,557 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_shade_sweep.comp
+// Wave 3 C16: Single-Pass Batched 16..64 Candidate Sweep Shader (Fast-Path & Full-Path).
+// - Uses IDENTICAL PBR BRDF, 3-Cascade CSM PCF, Depth SSCS, Clustered Lights & ACES tonemap as t1_shade_sscs.comp.
+// - Uses TILE-LOCAL pixel coordinates for SSCS IGN jitter to guarantee 64/64 Order-Reversal 0-bit Parity.
+// - Emits pure unlabeled pixels (uOutPureColor), labeled contact-sheet pixels with #00..#63 bitmap badges
+//   (uOutLabeledColor), and physical shadow/silhouette auxiliary masks (uOutAux) in ONE pass.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct T1SweepCandidateGpu {
+    vec4  sun_color_intensity; // rgb = sun_color, w = sun_intensity
+    vec4  fog_color_density;   // rgb = fog_color, w = fog_density
+    vec4  ambient_ground_mode; // rgb = ambient_ground, w = float(shade_mode)
+    vec4  ambient_sky_int;     // rgb = ambient_sky, w = ambient_intensity
+    vec4  sky_horizon_cloud;   // rgb = sky_horizon, w = cloud_strength
+    vec4  sky_zenith_disc;     // rgb = sky_zenith, w = sun_disc_strength
+    vec4  post_params;         // x = exposure, y = sscs_len, z = sscs_thickness, w = sscs_strength
+    vec4  mat_albedo_override; // rgb = tint or override albedo, w = mode (0=multiply tint, 1=replace)
+    vec4  mat_pbr_override;    // x = rough (<0 keep), y = metal (<0 keep), z = rough_scale, w = metal_scale
+    uvec4 flags;               // x = enable_csm, y = enable_sscs, z = draw_label, w = tile_index
+};
+
+layout(push_constant) uniform SweepShadePC {
+    uint atlas_w;
+    uint atlas_h;
+    uint tile_w;
+    uint tile_h;
+    uint cols;
+    uint candidate_count;
+    uint single_tile_index; // 0xFFFFFFFFu = Fast-Path full atlas, 0..63 = Full-Path single tile
+    uint flags;             // bit0 = draw_labels, bit1 = gbuf_matches_tile
+} pc;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer LightBuf {
+    T1LightGpu lights[];
+};
+layout(std430, set = 0, binding = 2) buffer TileNanBuf {
+    uint tile_nan_counts[64];
+};
+
+layout(set = 0, binding = 3) uniform sampler2D      uAlbedoMetal;
+layout(set = 0, binding = 4) uniform sampler2D      uNormalRough;
+layout(set = 0, binding = 5) uniform sampler2D      uEmissiveAo;
+layout(set = 0, binding = 6) uniform usampler2D     uObjectId;
+layout(set = 0, binding = 7) uniform sampler2D      uDepth;
+layout(set = 0, binding = 8) uniform sampler2DArray uCsmDepth;
+
+layout(rgba8, set = 0, binding = 9)  writeonly uniform image2D uOutPureColor;
+layout(rgba8, set = 0, binding = 10) writeonly uniform image2D uOutLabeledColor;
+layout(rg8,   set = 0, binding = 11) writeonly uniform image2D uOutAux;
+
+layout(std430, set = 0, binding = 12) readonly buffer ClusterGridBuf {
+    vec4  cluster_z_params;
+    uvec4 cluster_dims;
+    uint  cluster_counts[T1_CLUSTER_COUNT];
+    uint  cluster_indices[T1_CLUSTER_COUNT * T1_CLUSTER_MAX_LIGHTS];
+};
+layout(std430, set = 0, binding = 13) readonly buffer SweepCandidateBuf {
+    T1SweepCandidateGpu candidates[64];
+};
+layout(std430, set = 0, binding = 14) readonly buffer LocalShadowTableBuf {
+    uvec4                 ls_header;
+    uint                  ls_light_map[T1_MAX_LIGHTS];
+    T1LocalShadowLightGpu ls_lights[T1_LOCAL_SHADOW_MAX_LIGHTS];
+    T1LocalShadowViewGpu  ls_views[T1_LOCAL_SHADOW_MAX_VIEWS];
+};
+layout(set = 0, binding = 15) uniform sampler2D uLocalShadowAtlas;
+
+const vec2 POISSON9[9] = vec2[9](
+    vec2( 0.0000,  0.0000),
+    vec2(-0.7071, -0.7071),
+    vec2( 0.7071, -0.7071),
+    vec2(-0.7071,  0.7071),
+    vec2( 0.7071,  0.7071),
+    vec2( 0.0000, -1.0000),
+    vec2( 0.0000,  1.0000),
+    vec2(-1.0000,  0.0000),
+    vec2( 1.0000,  0.0000)
+);
+
+// Embedded crisp 5x7 bitmap glyphs for '0'..'9' (0..9) and '#' (10)
+uint sweep_glyph_row(uint ch, uint row) {
+    if (ch == 0u) { const uint r[7] = uint[7](0x0Eu,0x11u,0x13u,0x15u,0x19u,0x11u,0x0Eu); return r[row]; }
+    if (ch == 1u) { const uint r[7] = uint[7](0x04u,0x0Cu,0x04u,0x04u,0x04u,0x04u,0x0Eu); return r[row]; }
+    if (ch == 2u) { const uint r[7] = uint[7](0x0Eu,0x11u,0x01u,0x02u,0x04u,0x08u,0x1Fu); return r[row]; }
+    if (ch == 3u) { const uint r[7] = uint[7](0x1Eu,0x01u,0x01u,0x0Eu,0x01u,0x01u,0x1Eu); return r[row]; }
+    if (ch == 4u) { const uint r[7] = uint[7](0x02u,0x06u,0x0Au,0x12u,0x1Fu,0x02u,0x02u); return r[row]; }
+    if (ch == 5u) { const uint r[7] = uint[7](0x1Fu,0x10u,0x1Eu,0x01u,0x01u,0x11u,0x0Eu); return r[row]; }
+    if (ch == 6u) { const uint r[7] = uint[7](0x06u,0x08u,0x10u,0x1Eu,0x11u,0x11u,0x0Eu); return r[row]; }
+    if (ch == 7u) { const uint r[7] = uint[7](0x1Fu,0x01u,0x02u,0x04u,0x08u,0x08u,0x08u); return r[row]; }
+    if (ch == 8u) { const uint r[7] = uint[7](0x0Eu,0x11u,0x11u,0x0Eu,0x11u,0x11u,0x0Eu); return r[row]; }
+    if (ch == 9u) { const uint r[7] = uint[7](0x0Eu,0x11u,0x11u,0x0Fu,0x01u,0x02u,0x0Cu); return r[row]; }
+    const uint hash_r[7] = uint[7](0x0Au,0x0Au,0x1Fu,0x0Au,0x1Fu,0x0Au,0x0Au);
+    return hash_r[row];
+}
+
+vec3 composite_tile_label(vec3 base_srgb, ivec2 local_px, uint tile_idx) {
+    // 1px dark tile separator border on labeled sheet only
+    if (local_px.x == 0 || local_px.y == 0) {
+        return mix(base_srgb, vec3(0.05, 0.06, 0.08), 0.75);
+    }
+    const int scale  = 2;
+    const int ox     = 4;
+    const int oy     = 4;
+    const int pad    = 3;
+    const int badge_w = 17 * scale + pad * 2; // 3 glyphs * 6 - 1 = 17 logical px
+    const int badge_h = 7 * scale + pad * 2;
+    if (local_px.x < ox || local_px.x >= ox + badge_w ||
+        local_px.y < oy || local_px.y >= oy + badge_h) {
+        return base_srgb;
+    }
+    vec3 out_c = mix(base_srgb, vec3(0.03, 0.035, 0.045), 0.80);
+    int gx = (local_px.x - (ox + pad)) / scale;
+    int gy = (local_px.y - (oy + pad)) / scale;
+    if (gx >= 0 && gx < 17 && gy >= 0 && gy < 7) {
+        int slot = gx / 6;
+        int col  = gx - slot * 6;
+        if (col < 5 && slot < 3) {
+            uint ch = (slot == 0) ? 10u : ((slot == 1) ? ((tile_idx / 10u) % 10u) : (tile_idx % 10u));
+            uint mask = sweep_glyph_row(ch, uint(gy));
+            if (((mask >> uint(4 - col)) & 1u) != 0u) {
+                out_c = vec3(0.98, 0.99, 1.0);
+            }
+        }
+    }
+    return out_c;
+}
+
+vec3 reconstruct_world_pos(vec2 uv, float depth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 wp = ubo.inv_view_proj * clip;
+    return wp.xyz / max(abs(wp.w), 1e-6) * sign(wp.w);
+}
+
+float eval_csm_pcf(vec3 wp, vec3 N, vec3 Lsun, float view_dist, uint enable_csm, bool is_terrain) {
+    if (enable_csm == 0u || ubo.flags_pad.x == 0u) return 1.0;
+
+    int cascade = 2;
+    if (view_dist < ubo.csm_splits.x) cascade = 0;
+    else if (view_dist < ubo.csm_splits.y) cascade = 1;
+
+    float normal_bias = (cascade == 0) ? 0.012 : ((cascade == 1) ? 0.025 : 0.055);
+    if (is_terrain) normal_bias *= 0.5;
+    vec3 biased_wp = wp + N * normal_bias + Lsun * 0.006;
+
+    vec4 lc = ubo.csm_vp[cascade] * vec4(biased_wp, 1.0);
+    vec3 proj = lc.xyz / max(abs(lc.w), 1e-6);
+    vec2 suv = proj.xy * 0.5 + 0.5;
+    float cur_z = proj.z;
+
+    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || cur_z <= 0.0 || cur_z >= 1.0) {
+        return 1.0;
+    }
+
+    float texel = 1.0 / max(float(ubo.flags_pad.z), 256.0);
+    float NoL = max(dot(N, Lsun), 0.0);
+    float bias = ubo.csm_splits.w * (1.0 + (1.0 - NoL) * 2.2) * (1.0 + float(cascade) * 0.5);
+    float radius = (cascade == 0) ? 1.35 : ((cascade == 1) ? 1.50 : 1.75);
+
+    float lit = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 off = POISSON9[i] * texel * radius;
+        float sd = texture(uCsmDepth, vec3(suv + off, float(cascade))).r;
+        lit += ((cur_z - bias) <= sd) ? 1.0 : 0.0;
+    }
+    return lit / 9.0;
+}
+
+float eval_sweep_local_shadow(uint light_idx, vec3 wp, vec3 N, vec3 L, float d,
+                              vec3 light_pos, float light_radius, float rot_rad) {
+    if (ls_header.x == 0u || light_idx >= T1_MAX_LIGHTS) return 1.0;
+    uint entry      = ls_light_map[light_idx];
+    uint first_view = entry & 0xFFFFu;
+    uint view_count = (entry >> 16u) & 0xFFu;
+    if (first_view >= T1_LOCAL_SHADOW_MAX_VIEWS || view_count == 0u) return 1.0;
+
+    float tile_res    = max(float(ls_header.z), 64.0);
+    float tan_half    = ls_views[first_view].depth_params.w;
+    float texel_world = (2.0 * d * tan_half) / tile_res;
+    float NoL         = max(dot(N, L), 0.0);
+    float slope       = clamp(1.0 - NoL, 0.0, 1.0);
+    vec3 biased_wp    = wp + N * (texel_world * (1.25 + 2.25 * slope) + 0.0015)
+                           + L * (texel_world * 0.35 + 0.0005);
+
+    uint view_idx = first_view;
+    if (view_count == 6u) {
+        view_idx += t1_select_cube_face(biased_wp - light_pos);
+    }
+    if (view_idx >= T1_LOCAL_SHADOW_MAX_VIEWS) return 1.0;
+
+    T1LocalShadowViewGpu sv = ls_views[view_idx];
+    vec4 lc = sv.view_proj * vec4(biased_wp, 1.0);
+    if (lc.w <= 1e-5) return 1.0;
+    vec3 proj     = lc.xyz / lc.w;
+    vec2 local_uv = proj.xy * 0.5 + 0.5;
+    float cur_z   = proj.z;
+    if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 ||
+        cur_z <= 0.0 || cur_z >= 1.0) {
+        return 1.0;
+    }
+
+    float z_near     = max(sv.depth_params.x, 1e-4);
+    float z_far      = max(sv.depth_params.y, z_near + 0.1);
+    float inv_atlas  = sv.depth_params.z;
+    float half_texel = 0.5 * inv_atlas;
+    vec2  tile_min   = sv.atlas_uv_rect.xy + vec2(half_texel);
+    vec2  tile_max   = sv.atlas_uv_rect.xy + sv.atlas_uv_rect.zw - vec2(half_texel);
+    vec2  base_uv    = clamp(sv.atlas_uv_rect.xy + local_uv * sv.atlas_uv_rect.zw, tile_min, tile_max);
+    float z_bias     = 3e-6;
+    float z_recv_m   = t1_linearize_stdz(cur_z, z_near, z_far);
+
+    if (light_radius > 1e-4) {
+        mat2 rot = t1_rot2(rot_rad);
+        float z_min_b      = max(z_near, 0.20 * z_recv_m);
+        float search_local = (0.5 * light_radius / max(tan_half, 0.1)) *
+                             max(z_recv_m - z_near, 0.0) / max(z_recv_m * z_min_b, 1e-4);
+        search_local       = clamp(search_local, 2.0 / tile_res, 0.08);
+        float search_uv    = search_local * sv.atlas_uv_rect.z;
+
+        float blocker_m_sum = 0.0;
+        int   blocker_cnt   = 0;
+        float sd_c = texture(uLocalShadowAtlas, base_uv).r;
+        if (sd_c < cur_z - z_bias) {
+            blocker_m_sum += t1_linearize_stdz(sd_c, z_near, z_far);
+            blocker_cnt   += 1;
+        }
+        for (int i = 0; i < 16; ++i) {
+            vec2 suv = clamp(base_uv + (rot * T1_VOGEL16[i]) * search_uv, tile_min, tile_max);
+            float sd = texture(uLocalShadowAtlas, suv).r;
+            if (sd < cur_z - z_bias) {
+                blocker_m_sum += t1_linearize_stdz(sd, z_near, z_far);
+                blocker_cnt   += 1;
+            }
+        }
+        if (blocker_cnt == 0) return 1.0;
+        float avg_blocker_m = blocker_m_sum / float(blocker_cnt);
+        float thick_m       = max(0.0, z_recv_m - avg_blocker_m);
+        float pen_local     = (0.5 * light_radius / max(tan_half, 0.1)) *
+                              thick_m / max(z_recv_m * max(avg_blocker_m, z_near), 1e-4);
+        pen_local           = clamp(pen_local, 1.0 / tile_res, 0.08);
+        float pen_uv        = pen_local * sv.atlas_uv_rect.z;
+
+        float lit = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            vec2 suv = clamp(base_uv + (rot * T1_VOGEL16[i]) * pen_uv, tile_min, tile_max);
+            float sd = texture(uLocalShadowAtlas, suv).r;
+            lit += ((cur_z - z_bias) <= sd) ? 1.0 : 0.0;
+        }
+        return lit / 16.0;
+    }
+
+    float radius = 1.15 * inv_atlas;
+    float lit = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 suv = clamp(base_uv + POISSON9[i] * radius, tile_min, tile_max);
+        float sd = texture(uLocalShadowAtlas, suv).r;
+        lit += ((cur_z - z_bias) <= sd) ? 1.0 : 0.0;
+    }
+    return lit / 9.0;
+}
+
+float eval_sscs_tile_local(vec3 wp, vec3 N, vec3 Lsun, vec3 V_dir, bool is_ortho,
+                           ivec2 local_px, ivec2 gbuf_dim, vec4 post_p, uint enable_sscs) {
+    if (enable_sscs == 0u || ubo.flags_pad.y == 0u) return 1.0;
+
+    float ray_len   = max(post_p.y, 0.05);
+    float thickness = max(post_p.z, 0.01);
+    float strength  = clamp(post_p.w, 0.0, 1.0);
+    if (strength <= 0.001) return 1.0;
+
+    const int STEPS = 20;
+    float step_len = ray_len / float(STEPS);
+    // CRITICAL: Tile-local coordinates ONLY -> 100% Order-Reversal 0-bit Parity!
+    float jitter = fract(52.9829189 * fract(dot(vec2(local_px), vec2(0.06711056, 0.00583715))));
+    vec3 ray_origin = wp + N * 0.005 + Lsun * (0.004 + step_len * jitter * 0.75);
+
+    float occ = 0.0;
+    for (int i = 1; i <= STEPS; ++i) {
+        vec3 sp = ray_origin + Lsun * (step_len * float(i));
+        vec4 clip = ubo.view_proj * vec4(sp, 1.0);
+        if (clip.w <= 1e-5) break;
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+
+        ivec2 px = clamp(ivec2(uv * vec2(gbuf_dim)), ivec2(0), gbuf_dim - ivec2(1));
+        uint hit_obj = texelFetch(uObjectId, px, 0).r;
+        if (hit_obj == 0u || !t1_unpack_cast_shadow(texelFetch(uEmissiveAo, px, 0).a)) continue;
+
+        float scene_d = texelFetch(uDepth, px, 0).r;
+        float ray_d   = ndc.z;
+
+        if (scene_d > ray_d + 1e-5) {
+            vec3 scene_wp = reconstruct_world_pos((vec2(px) + 0.5) / vec2(gbuf_dim), scene_d);
+            float delta_m = is_ortho
+                ? dot(scene_wp - sp, V_dir)
+                : (length(sp - ubo.cam_pos.xyz) - length(scene_wp - ubo.cam_pos.xyz));
+            if (delta_m > 0.004 && delta_m < thickness) {
+                float dist_fade  = 1.0 - float(i - 1) / float(STEPS);
+                float thick_fade = smoothstep(thickness, thickness * 0.25, delta_m);
+                occ = max(occ, dist_fade * thick_fade);
+                if (occ > 0.96) break;
+            }
+        }
+    }
+    return 1.0 - occ * strength;
+}
+
+vec3 eval_sky_cand(vec3 dir, T1SweepCandidateGpu c) {
+    float h = clamp(dir.y, -0.2, 1.0);
+    vec3 col = mix(c.sky_horizon_cloud.rgb, c.sky_zenith_disc.rgb, pow(clamp(h, 0.0, 1.0), 0.55));
+    if (dir.y > 0.01 && c.sky_horizon_cloud.a > 0.001) {
+        vec2 cuv = dir.xz / (dir.y + 0.25) * 1.3;
+        float cl = t1_fbm3(vec3(cuv, ubo.cam_pos.w * 0.03));
+        col += c.sky_horizon_cloud.rgb * c.sky_horizon_cloud.a * smoothstep(0.45, 0.85, cl) * smoothstep(0.01, 0.35, dir.y);
+    }
+    if (c.sky_zenith_disc.a > 0.001) {
+        vec3 key_dir = normalize(ubo.sun_dir.xyz);
+        float md = dot(dir, key_dir);
+        col += c.sun_color_intensity.rgb * c.sky_zenith_disc.a * smoothstep(0.9965, 0.9990, md);
+        col += c.sun_color_intensity.rgb * (0.15 * c.sky_zenith_disc.a) * pow(max(md, 0.0), 32.0);
+    }
+    return col;
+}
+
+void main() {
+    ivec2 atlas_px;
+    ivec2 local_px;
+    uint  cand_idx;
+
+    if (pc.single_tile_index == 0xFFFFFFFFu) {
+        atlas_px = ivec2(gl_GlobalInvocationID.xy);
+        if (atlas_px.x >= int(pc.atlas_w) || atlas_px.y >= int(pc.atlas_h)) return;
+        uint col = uint(atlas_px.x) / pc.tile_w;
+        uint row = uint(atlas_px.y) / pc.tile_h;
+        cand_idx = row * pc.cols + col;
+        local_px = ivec2(atlas_px.x - int(col * pc.tile_w), atlas_px.y - int(row * pc.tile_h));
+    } else {
+        local_px = ivec2(gl_GlobalInvocationID.xy);
+        if (local_px.x >= int(pc.tile_w) || local_px.y >= int(pc.tile_h)) return;
+        cand_idx = pc.single_tile_index;
+        uint col = cand_idx % pc.cols;
+        uint row = cand_idx / pc.cols;
+        atlas_px = ivec2(int(col * pc.tile_w), int(row * pc.tile_h)) + local_px;
+        if (atlas_px.x >= int(pc.atlas_w) || atlas_px.y >= int(pc.atlas_h)) return;
+    }
+
+    if (cand_idx >= pc.candidate_count || cand_idx >= 64u) {
+        vec4 bg = vec4(0.03, 0.032, 0.038, 1.0);
+        imageStore(uOutPureColor,    atlas_px, bg);
+        imageStore(uOutLabeledColor, atlas_px, bg);
+        imageStore(uOutAux,          atlas_px, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    T1SweepCandidateGpu c = candidates[cand_idx];
+    ivec2 gbuf_dim = ((pc.flags & 2u) != 0u) ? ivec2(pc.tile_w, pc.tile_h) : ivec2(ubo.dims_counts.xy);
+    vec2  uv       = (vec2(local_px) + 0.5) / vec2(pc.tile_w, pc.tile_h);
+    ivec2 gbuf_px  = ((pc.flags & 2u) != 0u)
+        ? local_px
+        : clamp(ivec2(uv * vec2(gbuf_dim)), ivec2(0), gbuf_dim - ivec2(1));
+
+    uint  obj_id     = texelFetch(uObjectId, gbuf_px, 0).r;
+    float depth      = texelFetch(uDepth, gbuf_px, 0).r;
+    bool  is_ortho   = (ubo.proj[3][3] > 0.5);
+    uint  shade_mode = uint(max(c.ambient_ground_mode.w, 0.0) + 0.5);
+    uint  eff_mode   = (shade_mode == 3u) ? ((local_px.x < int(pc.tile_w / 2u)) ? 2u : 1u) : shade_mode;
+
+    vec3  ldr     = vec3(0.0);
+    float sun_vis = 1.0;
+    float fg_flag = 0.0;
+
+    if (obj_id == 0u || depth <= 1e-7) {
+        if (eff_mode == 2u) {
+            ldr = vec3(0.0);
+        } else if (eff_mode == 1u) {
+            ldr = vec3(0.11, 0.12, 0.135);
+        } else {
+            vec3 dir;
+            if (is_ortho) {
+                dir = normalize(reconstruct_world_pos(uv, 0.0) - reconstruct_world_pos(uv, 1.0));
+            } else {
+                dir = normalize(reconstruct_world_pos(uv, 0.0001) - ubo.cam_pos.xyz);
+            }
+            vec3 sky = eval_sky_cand(dir, c);
+            float exposure = max(c.post_params.x, 0.01);
+            ldr = t1_linear_to_srgb(t1_aces_tonemap(sky * exposure));
+        }
+    } else if (eff_mode == 2u) {
+        fg_flag = 1.0;
+        ldr     = vec3(1.0);
+    } else {
+        fg_flag = 1.0;
+        vec4 am = texelFetch(uAlbedoMetal, gbuf_px, 0);
+        vec4 nr = texelFetch(uNormalRough, gbuf_px, 0);
+        vec4 ea = texelFetch(uEmissiveAo,  gbuf_px, 0);
+
+        vec3  albedo = (c.mat_albedo_override.w > 0.5)
+            ? c.mat_albedo_override.rgb
+            : (am.rgb * c.mat_albedo_override.rgb);
+        float metal  = (c.mat_pbr_override.y >= 0.0)
+            ? clamp(c.mat_pbr_override.y, 0.0, 1.0)
+            : clamp(am.a * c.mat_pbr_override.w, 0.0, 1.0);
+        vec3  N      = normalize(nr.xyz);
+        float rough  = (c.mat_pbr_override.x >= 0.0)
+            ? clamp(c.mat_pbr_override.x, 0.04, 0.98)
+            : clamp(nr.a * c.mat_pbr_override.z, 0.04, 0.98);
+        vec3  emiss  = ea.rgb;
+        float ao, clearcoat, sss, sheen;
+        bool  cast_sh, recv_sh, is_terrain, is_preshaded;
+        t1_unpack_emissive_ao_aux_ex(ea.a, ao, clearcoat, sss, sheen, cast_sh, recv_sh, is_terrain, is_preshaded);
+
+        vec3 wp = reconstruct_world_pos(uv, depth);
+        vec3 V;
+        float view_dist;
+        if (is_ortho) {
+            V         = normalize(reconstruct_world_pos(uv, 1.0) - reconstruct_world_pos(uv, 0.0));
+            view_dist = max(dot(ubo.cam_pos.xyz - wp, V), 0.1);
+        } else {
+            vec3 to_cam = ubo.cam_pos.xyz - wp;
+            view_dist   = length(to_cam);
+            V           = to_cam / max(view_dist, 1e-5);
+        }
+
+        vec3  Lsun     = normalize(ubo.sun_dir.xyz);
+        float pcss_rot = 6.2831853 * fract(52.9829189 * fract(dot(vec2(local_px), vec2(0.06711056, 0.00583715))));
+        float csm_vis  = recv_sh ? eval_csm_pcf(wp, N, Lsun, view_dist, c.flags.x, is_terrain) : 1.0;
+        float sscs_vis = recv_sh ? eval_sscs_tile_local(wp, N, Lsun, V, is_ortho, local_px, gbuf_dim, c.post_params, c.flags.y) : 1.0;
+        sun_vis        = min(csm_vis, sscs_vis);
+
+        if (eff_mode == 1u) {
+            vec3 clay_albedo = vec3(0.5);
+            vec3 key_dir     = normalize(vec3(0.55, 0.72, 0.42));
+            vec3 fill_dir    = normalize(vec3(-0.60, 0.25, -0.50));
+            vec3 clay_hdr    = t1_shade_brdf_sss(N, V, key_dir, clay_albedo, 0.65, 0.0, 0.0, 0.0) * 2.4 * mix(0.35, 1.0, sun_vis);
+            clay_hdr        += t1_shade_brdf_sss(N, V, fill_dir, clay_albedo, 0.65, 0.0, 0.0, 0.0) * 0.55;
+            clay_hdr        += clay_albedo * mix(0.14, 0.34, N.y * 0.5 + 0.5) * ao * mix(0.65, 1.0, sscs_vis);
+            if (any(isnan(clay_hdr)) || any(isinf(clay_hdr))) {
+                atomicAdd(tile_nan_counts[cand_idx], 1u);
+                clay_hdr = vec3(0.0);
+            }
+            ldr = t1_linear_to_srgb(t1_aces_tonemap(clay_hdr));
+        } else {
+            vec3 hdr = vec3(0.0);
+            if (is_preshaded) {
+                hdr = emiss;
+            } else {
+                hdr = (t1_shade_brdf_sss(N, V, Lsun, albedo, rough, metal, clearcoat, sss) +
+                       t1_eval_sheen(N, V, Lsun, albedo, sheen)) *
+                      c.sun_color_intensity.rgb * c.sun_color_intensity.w * sun_vis;
+
+                float hemi = N.y * 0.5 + 0.5;
+                vec3  amb  = mix(c.ambient_ground_mode.rgb, c.ambient_sky_int.rgb, hemi) * c.ambient_sky_int.w * ao;
+                float amb_contact = mix(0.62, 1.0, sscs_vis);
+                hdr += albedo * amb * (1.0 - metal) * amb_contact;
+
+                if (metal > 0.05 || clearcoat > 0.01) {
+                    vec3  R      = reflect(-V, N);
+                    vec3  envSky = eval_sky_cand(R, c);
+                    float NoV    = max(dot(N, V), 1e-4);
+                    if (metal > 0.05) {
+                        vec3 F0    = mix(vec3(0.04), albedo, metal);
+                        vec3 F_env = t1_F_Schlick(NoV, F0) * (1.0 - rough * 0.72);
+                        hdr += envSky * F_env * metal * ao * 0.55 * amb_contact;
+                    }
+                    if (clearcoat > 0.01) {
+                        vec3 Fc = t1_F_Schlick(NoV, vec3(0.04));
+                        hdr += envSky * Fc * clearcoat * ao * 0.85 * amb_contact;
+                    }
+                }
+
+                uint safe_lc = min(ubo.dims_counts.z, T1_MAX_LIGHTS);
+                if (safe_lc > 0u) {
+                    if (cluster_dims.w != 0u) {
+                        float view_z = -(ubo.view * vec4(wp, 1.0)).z;
+                        uint cid  = t1_cluster_index(uv, view_z, cluster_z_params);
+                        uint cnt  = min(cluster_counts[cid] & 0x7FFFFFFFu, T1_CLUSTER_MAX_LIGHTS);
+                        uint base = cid * T1_CLUSTER_MAX_LIGHTS;
+                        for (uint ci = 0u; ci < cnt; ++ci) {
+                            uint li = cluster_indices[base + ci];
+                            T1LightGpu lg = lights[li];
+                            if (lg.light_type == 0u) {
+                                float dl = length(lg.dir_range.xyz);
+                                vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+                                hdr += (t1_shade_brdf_sss(N, V, Ldir, albedo, rough, metal, clearcoat, sss) +
+                                        t1_eval_sheen(N, V, Ldir, albedo, sheen)) *
+                                       lg.color_intensity.rgb * lg.color_intensity.w;
+                                continue;
+                            }
+                            T1AreaEval ae = t1_eval_area_light(lg, wp, N, V, rough);
+                            if (ae.att > 1e-6 && (ae.NoL_diff > 1e-5 || max(dot(N, ae.L_spec), 0.0) > 1e-5 || sss > 0.01)) {
+                                float lvis = (recv_sh && c.flags.x != 0u)
+                                    ? eval_sweep_local_shadow(li, wp, N, ae.L_diff, ae.d_center,
+                                                              lg.pos_radius.xyz, ae.source_radius, pcss_rot)
+                                    : 1.0;
+                                hdr += (t1_shade_area_brdf_sss(N, V, ae, albedo, rough, metal, clearcoat, sss) +
+                                        t1_eval_sheen(N, V, ae.L_diff, albedo, sheen)) *
+                                       lg.color_intensity.rgb * (lg.color_intensity.w * ae.att * lvis);
+                            }
+                        }
+                    } else {
+                        bool seen_primary_dir = false;
+                        for (uint li = 0u; li < safe_lc; ++li) {
+                            T1LightGpu lg = lights[li];
+                            if (lg.light_type == 0u) {
+                                if (!seen_primary_dir) { seen_primary_dir = true; continue; }
+                                float dl = length(lg.dir_range.xyz);
+                                vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+                                hdr += (t1_shade_brdf_sss(N, V, Ldir, albedo, rough, metal, clearcoat, sss) +
+                                        t1_eval_sheen(N, V, Ldir, albedo, sheen)) *
+                                       lg.color_intensity.rgb * lg.color_intensity.w;
+                                continue;
+                            }
+                            T1AreaEval ae = t1_eval_area_light(lg, wp, N, V, rough);
+                            if (ae.att > 1e-6 && (ae.NoL_diff > 1e-5 || max(dot(N, ae.L_spec), 0.0) > 1e-5 || sss > 0.01)) {
+                                float lvis = (recv_sh && c.flags.x != 0u)
+                                    ? eval_sweep_local_shadow(li, wp, N, ae.L_diff, ae.d_center,
+                                                              lg.pos_radius.xyz, ae.source_radius, pcss_rot)
+                                    : 1.0;
+                                hdr += (t1_shade_area_brdf_sss(N, V, ae, albedo, rough, metal, clearcoat, sss) +
+                                        t1_eval_sheen(N, V, ae.L_diff, albedo, sheen)) *
+                                       lg.color_intensity.rgb * (lg.color_intensity.w * ae.att * lvis);
+                            }
+                        }
+                    }
+                }
+
+                hdr += emiss;
+            }
+            float fog = 1.0 - exp(-view_dist * max(c.fog_color_density.a, 0.0));
+            hdr = mix(hdr, c.fog_color_density.rgb, clamp(fog, 0.0, 1.0));
+
+            if (any(isnan(hdr)) || any(isinf(hdr))) {
+                atomicAdd(tile_nan_counts[cand_idx], 1u);
+                hdr = vec3(0.0);
+            }
+
+            float exposure = max(c.post_params.x, 0.01);
+            ldr = t1_linear_to_srgb(t1_aces_tonemap(hdr * exposure));
+        }
+    }
+
+    imageStore(uOutPureColor, atlas_px, vec4(ldr, 1.0));
+    imageStore(uOutAux,       atlas_px, vec4(clamp(sun_vis, 0.0, 1.0), fg_flag, 0.0, 0.0));
+
+    vec3 labeled = ((pc.flags & 1u) != 0u && c.flags.z != 0u)
+        ? composite_tile_label(ldr, local_px, c.flags.w)
+        : ldr;
+    imageStore(uOutLabeledColor, atlas_px, vec4(labeled, 1.0));
+}

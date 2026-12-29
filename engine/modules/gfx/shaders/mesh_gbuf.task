@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    GpuFrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
+    GpuInstance instances[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer TaskItemsBuf {
+    GpuTaskWorkItem taskItems[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshletsBuf {
+    GpuMeshlet meshlets[];
+};
+layout(std430, set = 0, binding = 7) buffer StatsBuf {
+    GpuCullStats stats;
+};
+
+struct TaskPayload {
+    uint instance_id;
+    uint meshlet_indices[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    GpuTaskWorkItem item = taskItems[gl_WorkGroupID.x];
+    GpuInstance inst = instances[item.instance_id];
+
+    bool active_ml = (tid < item.meshlet_count);
+    bool visible = false;
+    bool frust_cull = false;
+    bool cone_cull = false;
+    uint ml_idx = 0u;
+    uint ml_tris = 0u;
+
+    if (active_ml) {
+        ml_idx = inst.meshlet_offset + item.first_meshlet + tid;
+        GpuMeshlet ml = meshlets[ml_idx];
+        ml_tris = ml.tri_count;
+
+        vec3 ws_center = (inst.model * vec4(ml.bound_sphere.xyz, 1.0)).xyz;
+        float ws_radius = ml.bound_sphere.w * inst.uniform_scale;
+
+        if (!sphere_in_frustum(ubo.frustum, ws_center, ws_radius)) {
+            frust_cull = true;
+        } else {
+            visible = true;
+            if (ubo.enable_cone_cull != 0u && ml.cone_axis_cut.w < 0.99) {
+                vec3 ws_apex = (inst.model * vec4(ml.cone_apex.xyz, 1.0)).xyz;
+                vec3 ws_axis = normalize(mat3(inst.model) * ml.cone_axis_cut.xyz);
+                vec3 view_dir = normalize(ws_apex - ubo.cam_pos.xyz);
+                if (dot(view_dir, ws_axis) >= ml.cone_axis_cut.w) {
+                    visible = false;
+                    cone_cull = true;
+                }
+            }
+        }
+    }
+
+    uvec4 vis_ballot = subgroupBallot(visible);
+    uint survive_count = subgroupBallotBitCount(vis_ballot);
+    if (visible) {
+        uint slot = subgroupBallotExclusiveBitCount(vis_ballot);
+        payload.meshlet_indices[slot] = ml_idx;
+    }
+
+    uint frust_cnt = subgroupBallotBitCount(subgroupBallot(frust_cull));
+    uint cone_cnt  = subgroupBallotBitCount(subgroupBallot(cone_cull));
+    uint wg_tris   = subgroupAdd(visible ? ml_tris : 0u);
+
+    if (tid == 0u) {
+        payload.instance_id = item.instance_id;
+        if (frust_cnt > 0u)     atomicAdd(stats.frustum_culled_meshlets, frust_cnt);
+        if (cone_cnt > 0u)      atomicAdd(stats.cone_culled_meshlets, cone_cnt);
+        if (survive_count > 0u) atomicAdd(stats.visible_meshlets, survive_count);
+        if (wg_tris > 0u)       atomicAdd(stats.visible_triangles, wg_tris);
+    }
+
+    EmitMeshTasksEXT(survive_count, 1u, 1u);
+}

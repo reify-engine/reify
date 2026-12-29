@@ -1,0 +1,104 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_gi_temporal.comp
+// Half-Resolution SVGF-Style Temporal GI Accumulation with Motion-Vector Reprojection & Variance Clamping.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 2) uniform sampler2D uGiRaw;
+layout(set = 0, binding = 3) uniform sampler2D uGiHistPrev;
+layout(set = 0, binding = 4) uniform sampler2D uHalfNormDepth;
+layout(set = 0, binding = 5) uniform sampler2D uPrevHalfNormDepth;
+layout(set = 0, binding = 6) uniform sampler2D uMotionVec;
+layout(set = 0, binding = 7) uniform sampler2D uPrevMoments;
+
+layout(rgba16f, set = 0, binding = 8) writeonly uniform image2D uOutGiHist;
+layout(rg16f,   set = 0, binding = 9) writeonly uniform image2D uOutMoments;
+
+void main() {
+    ivec2 hpx   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    if (hpx.x >= hdims.x || hpx.y >= hdims.y) return;
+
+    vec4 cur_gi = texelFetch(uGiRaw, hpx, 0);
+    vec4 cur_nd = texelFetch(uHalfNormDepth, hpx, 0);
+
+    if (cur_nd.w <= 1e-7 || tier.tier_flags.w != 0u || tier.hiz_dims.w == 0u) {
+        imageStore(uOutGiHist,  hpx, cur_gi);
+        imageStore(uOutMoments, hpx, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 fdims = ivec2(ubo.dims_counts.xy);
+    ivec2 fpx   = min(hpx * 2, fdims - ivec2(1));
+    vec2  mv    = texelFetch(uMotionVec, fpx, 0).xy;
+    vec2  c_uv  = (vec2(hpx) + 0.5) / vec2(hdims);
+    vec2  p_uv  = c_uv + mv;
+
+    vec4  accum    = cur_gi;
+    float hist_len = 1.0;
+
+    if (p_uv.x >= 0.0 && p_uv.x <= 1.0 && p_uv.y >= 0.0 && p_uv.y <= 1.0) {
+        vec3  cN = normalize(cur_nd.xyz);
+        float cD = cur_nd.w;
+
+        vec2  fp = clamp(p_uv * vec2(hdims) - 0.5, vec2(0.0), vec2(hdims - ivec2(1)));
+        ivec2 p0 = ivec2(floor(fp));
+        vec2  fr = fract(fp);
+
+        ivec2 offs[4] = ivec2[4](ivec2(0,0), ivec2(1,0), ivec2(0,1), ivec2(1,1));
+        float bw[4]   = float[4]((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y),
+                                 (1.0 - fr.x) * fr.y,         fr.x * fr.y);
+
+        vec4  h_sum = vec4(0.0);
+        float l_sum = 0.0;
+        float w_sum = 0.0;
+
+        for (int i = 0; i < 4; ++i) {
+            ivec2 q = clamp(p0 + offs[i], ivec2(0), hdims - ivec2(1));
+            vec4 q_nd = texelFetch(uPrevHalfNormDepth, q, 0);
+            if (q_nd.w <= 1e-7) continue;
+            float relD = abs(q_nd.w - cD) / max(cD, 1e-4);
+            if (relD > 0.08) continue;
+            if (dot(normalize(q_nd.xyz), cN) < 0.85) continue;
+            h_sum += texelFetch(uGiHistPrev, q, 0) * bw[i];
+            l_sum += texelFetch(uPrevMoments, q, 0).x * bw[i];
+            w_sum += bw[i];
+        }
+
+        if (w_sum > 0.12) {
+            vec4 hist = h_sum / w_sum;
+            float prev_len = l_sum / w_sum;
+
+            // 3x3 neighborhood variance clamp on current raw GI to kill fireflies & temporal lag
+            vec4 m1 = vec4(0.0), m2 = vec4(0.0);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    ivec2 nb = clamp(hpx + ivec2(dx, dy), ivec2(0), hdims - ivec2(1));
+                    vec4 g = texelFetch(uGiRaw, nb, 0);
+                    m1 += g;
+                    m2 += g * g;
+                }
+            }
+            vec4 mean  = m1 / 9.0;
+            vec4 sigma = sqrt(max(vec4(0.0), m2 / 9.0 - mean * mean));
+            vec4 clamped_hist = clamp(hist, mean - sigma * 1.5, mean + sigma * 1.5);
+
+            hist_len = min(prev_len + 1.0, 24.0);
+            float alpha = max(1.0 / hist_len, 0.10);
+            accum = mix(clamped_hist, cur_gi, alpha);
+        }
+    }
+
+    float luma = dot(accum.rgb, vec3(0.2126, 0.7152, 0.0722));
+    imageStore(uOutGiHist,  hpx, accum);
+    imageStore(uOutMoments, hpx, vec4(hist_len, luma, 0.0, 0.0));
+}

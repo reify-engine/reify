@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "abi_layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "abi_version": {
+      "enum": [
+        1,
+        2,
+        3
+      ]
+    },
+    "artifacts": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "required": [
+        "evidence_json",
+        "input_tape",
+        "plugin_so"
+      ],
+      "type": "object"
+    },
+    "audio_frames": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "config_xxh3_64": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "data_pack_xxh3_64": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "game_id": {
+      "maxLength": 23,
+      "minLength": 1,
+      "type": "string"
+    },
+    "input_tape_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "plugin_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "run_id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "sample_rate": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tick_count": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "version": {
+      "enum": [
+        "ae.bundle/3",
+        "ae.bundle/1"
+      ]
+    }
+  },
+  "required": [
+    "version",
+    "game_id",
+    "run_id",
+    "abi_version",
+    "abi_layout_hash",
+    "plugin_sha256",
+    "input_tape_sha256",
+    "tick_count",
+    "artifacts"
+  ],
+  "title": "ae-gate Sealed Evidence Bundle with Same-Run Provenance Binding (ae.bundle/3 & ae.bundle/1)",
+  "type": "object"
+}

@@ -1,0 +1,229 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_skin_dqs.comp
+// Single-Dispatch Visible-Only Pre-Skinning Morph Targets (up to 64 blendshapes) +
+// 8-Bone (up to 64-Bone skeleton) GPU Dual Quaternion Skinning directly into the unified 64B ReifyVertex buffer.
+// Launched via ONE vkCmdDispatchIndirect for all visible skinned/morphed actors.
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform T1SkinPC {
+    uint prev_bone_stride;
+    uint write_prev;
+};
+
+struct T1SkinBindVertex8 {
+    vec4  pos_u;
+    vec4  norm_v;
+    vec4  tangent;
+    uvec4 joints;
+    vec4  weights;
+    uvec4 joints_hi;
+    vec4  weights_hi;
+    uint  material_index;
+    float rough_scale;
+    float metal_scale;
+    float ao;
+};
+
+struct T1DualQuat {
+    vec4 real;
+    vec4 dual;
+};
+
+struct T1MorphDeltaGpu {
+    vec4 delta_pos;
+    vec4 delta_normal;
+    vec4 delta_tangent;
+};
+
+struct T1SkinMorphMetaGpu {
+    uint morph_delta_offset;
+    uint morph_target_count;
+    uint weight_offset;
+    uint prev_weight_offset;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BindVertsBuf {
+    T1SkinBindVertex8 bindVerts[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BonePaletteBuf {
+    T1DualQuat boneDQ[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer UnifiedOutVertsBuf {
+    ReifyVertexGpu outVerts[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer PrevOutVertsBuf {
+    ReifyVertexGpu prevVerts[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer SkinJobsBuf {
+    AeGpuSkinJobGpu skinJobs[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer CullStatsBuf {
+    AeGpuCullStatsGpu cullStats;
+};
+layout(std430, set = 0, binding = 6) readonly buffer MorphDeltaBuf {
+    T1MorphDeltaGpu morphDeltas[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer SkinMorphMetaBuf {
+    T1SkinMorphMetaGpu skinMorphMeta[];
+};
+layout(std430, set = 0, binding = 8) readonly buffer MorphWeightsBuf {
+    float morphWeights[];
+};
+
+vec4 qmul(vec4 a, vec4 b) {
+    return vec4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 dq_transform_point(vec4 qr, vec4 qd, vec3 p) {
+    vec3 r = qrot(qr, p);
+    vec4 qconj = vec4(-qr.xyz, qr.w);
+    vec4 tq = qmul(2.0 * qd, qconj);
+    return r + tq.xyz;
+}
+
+ReifyVertexGpu eval_morph_and_dqs(T1SkinBindVertex8 v, uint vid, uint vertex_count,
+                                  T1SkinMorphMetaGpu mm, uint weight_off,
+                                  uint base_bone, uint bone_count, bool do_dqs) {
+    vec3 baseP = v.pos_u.xyz;
+    vec3 baseN = v.norm_v.xyz;
+    vec3 baseT = v.tangent.xyz;
+
+    // 1. Pre-skinning morph target evaluation (up to T1_MAX_MORPH_TARGETS = 64 active targets)
+    if (mm.morph_target_count > 0u && weight_off != T1_INVALID_INDEX) {
+        vec3 dP = vec3(0.0);
+        vec3 dN = vec3(0.0);
+        vec3 dT = vec3(0.0);
+        uint mcnt = min(mm.morph_target_count, T1_MAX_MORPH_TARGETS);
+        for (uint m = 0u; m < mcnt; ++m) {
+            float mw = morphWeights[weight_off + m];
+            if (abs(mw) <= 1e-7) continue;
+            T1MorphDeltaGpu md = morphDeltas[mm.morph_delta_offset + m * vertex_count + vid];
+            dP += md.delta_pos.xyz * mw;
+            dN += md.delta_normal.xyz * mw;
+            dT += md.delta_tangent.xyz * mw;
+        }
+        baseP += dP;
+        vec3 nSum = baseN + dN;
+        float nLen = length(nSum);
+        baseN = (nLen > 1e-6) ? (nSum / nLen) : baseN;
+        vec3 tSum = baseT + dT;
+        float tLen = length(tSum);
+        baseT = (tLen > 1e-6) ? (tSum / tLen) : baseT;
+    }
+
+    vec3 outP = baseP;
+    vec3 outN = baseN;
+    vec3 outT = baseT;
+
+    // 2. Deterministic 8-bone Dual Quaternion Skinning with highest-weight anchor hemisphere alignment
+    if (do_dqs && bone_count > 0u) {
+        float wsum   = 0.0;
+        float max_w  = -1.0;
+        uint  ref_bi = 0u;
+        bool  hasRef = false;
+
+        for (int k = 0; k < 8; ++k) {
+            float w  = (k < 4) ? v.weights[k] : v.weights_hi[k - 4];
+            uint  bi = (k < 4) ? v.joints[k]  : v.joints_hi[k - 4];
+            if (w > 0.0 && bi < bone_count) {
+                wsum += w;
+                if (w > max_w) {
+                    max_w  = w;
+                    ref_bi = bi;
+                    hasRef = true;
+                }
+            }
+        }
+
+        if (hasRef && wsum > 1e-8) {
+            float inv_wsum = (abs(wsum - 1.0) > 1e-6) ? (1.0 / wsum) : 1.0;
+            vec4  refQ     = boneDQ[base_bone + ref_bi].real;
+            vec4  bl_real  = vec4(0.0);
+            vec4  bl_dual  = vec4(0.0);
+
+            for (int k = 0; k < 8; ++k) {
+                float w  = (k < 4) ? v.weights[k] : v.weights_hi[k - 4];
+                uint  bi = (k < 4) ? v.joints[k]  : v.joints_hi[k - 4];
+                if (w <= 0.0 || bi >= bone_count) continue;
+                T1DualQuat dq = boneDQ[base_bone + bi];
+                float sgn = (dot(refQ, dq.real) < 0.0) ? -1.0 : 1.0;
+                float wn  = w * inv_wsum * sgn;
+                bl_real += dq.real * wn;
+                bl_dual += dq.dual * wn;
+            }
+
+            float lenR = length(bl_real);
+            if (lenR > 1e-12) {
+                float invL = 1.0 / lenR;
+                bl_real *= invL;
+                bl_dual *= invL;
+                bl_dual -= bl_real * dot(bl_real, bl_dual);
+                outP = dq_transform_point(bl_real, bl_dual, baseP);
+                outN = normalize(qrot(bl_real, baseN));
+                outT = normalize(qrot(bl_real, baseT));
+            }
+        }
+    }
+
+    ReifyVertexGpu rv;
+    rv.pos_u          = vec4(outP, v.pos_u.w);
+    rv.norm_v         = vec4(outN, v.norm_v.w);
+    rv.tangent        = vec4(outT, v.tangent.w);
+    rv.material_index = v.material_index;
+    rv.rough_scale    = v.rough_scale;
+    rv.metal_scale    = v.metal_scale;
+    rv.ao             = v.ao;
+    return rv;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total_verts = cullStats.skin_total_verts;
+    uint job_count   = cullStats.skin_job_count;
+    if (gid >= total_verts || job_count == 0u) return;
+
+    // Binary search monotonic global_vert_base to locate the visible actor job owning gid
+    uint lo = 0u;
+    uint hi = job_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (skinJobs[mid].global_vert_base <= gid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    AeGpuSkinJobGpu job = skinJobs[lo];
+    uint vid = gid - job.global_vert_base;
+    if (vid >= job.vertex_count) return;
+
+    T1SkinBindVertex8 v = bindVerts[job.bind_offset + vid];
+    T1SkinMorphMetaGpu mm = skinMorphMeta[job.pad0];
+    bool do_dqs = (job.bone_offset != T1_MORPH_ONLY_POSE && job.bone_offset != T1_INVALID_INDEX);
+
+    outVerts[job.out_vertex_offset + vid] = eval_morph_and_dqs(
+        v, vid, job.vertex_count, mm, mm.weight_offset, job.bone_offset, job.bone_count, do_dqs);
+
+    if (write_prev != 0u && job.prev_vertex_offset != T1_INVALID_INDEX) {
+        uint prev_w = (mm.prev_weight_offset != T1_INVALID_INDEX) ? mm.prev_weight_offset : mm.weight_offset;
+        prevVerts[job.prev_vertex_offset + vid] = eval_morph_and_dqs(
+            v, vid, job.vertex_count, mm, prev_w,
+            do_dqs ? (job.bone_offset + prev_bone_stride) : T1_MORPH_ONLY_POSE,
+            job.bone_count, do_dqs);
+    }
+}

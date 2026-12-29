@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_scene_delta.comp
+// Applies compact AeSceneDeltaBatch dirty-slot patches (48B AeMat3x4 + 32B AeGpuInstanceMeta)
+// or full-range initial uploads to the persistent GPU SoA scene table.
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform SceneDeltaPC {
+    uint mode;              // 0 = copy curr -> prev; 1 = scatter dirty slots; 2 = full copy [0..count)
+    uint count;
+    uint has_metas;
+    uint has_explicit_prev;
+    uint reset_prev;
+    uint total_instances;
+};
+
+layout(std430, set = 0, binding = 0) buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 1) buffer ScenePrevXformBuf {
+    AeMat3x4Gpu scenePrevXforms[];
+};
+layout(std430, set = 0, binding = 2) buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer DeltaIndexBuf {
+    uint deltaIndices[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer DeltaXformBuf {
+    AeMat3x4Gpu deltaXforms[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer DeltaPrevXformBuf {
+    AeMat3x4Gpu deltaPrevXforms[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer DeltaMetaBuf {
+    AeGpuInstanceMetaGpu deltaMetas[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+
+    if (mode == 0u) {
+        scenePrevXforms[i] = sceneXforms[i];
+    } else if (mode == 1u) {
+        uint slot = deltaIndices[i];
+        if (slot < total_instances) {
+            AeMat3x4Gpu xm = deltaXforms[i];
+            sceneXforms[slot] = xm;
+            if (reset_prev != 0u) {
+                scenePrevXforms[slot] = xm;
+            }
+            if (has_metas != 0u) {
+                sceneMetas[slot] = deltaMetas[i];
+            }
+        }
+    } else {
+        AeMat3x4Gpu xm = deltaXforms[i];
+        sceneXforms[i] = xm;
+        if (has_explicit_prev != 0u) {
+            scenePrevXforms[i] = deltaPrevXforms[i];
+        } else {
+            scenePrevXforms[i] = xm;
+        }
+        if (has_metas != 0u) {
+            sceneMetas[i] = deltaMetas[i];
+        }
+    }
+}

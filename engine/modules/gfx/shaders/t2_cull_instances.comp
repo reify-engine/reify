@@ -1,0 +1,117 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_cull_instances.comp
+// Deterministic single-workgroup instance frustum culling & 32-meshlet task work-item expansion for T2/T3.
+// Preserves strict ascending instance index order (0..inst_count-1) with zero inter-workgroup atomic ordering race.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(std430, set = 0, binding = 2) readonly buffer InstancesBuf {
+    T2InstanceGpu instances[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer TaskItemsBuf {
+    T2TaskWorkItemGpu taskItems[];
+};
+layout(std430, set = 0, binding = 4) buffer IndirectCmdBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+} indirectCmd;
+layout(std430, set = 0, binding = 5) buffer StatsBuf {
+    T2CullStatsGpu stats;
+};
+
+shared uint s_chunks[64];
+shared uint s_offsets[64];
+shared uint s_vis[64];
+shared uint s_fcull[64];
+shared uint s_wave_base;
+shared uint s_total_vis;
+shared uint s_total_fcull;
+
+void main() {
+    const uint tid        = gl_LocalInvocationID.x;
+    const uint inst_count = ubo.dims_counts.w;
+    const uint task_cap   = uint(taskItems.length());
+
+    if (tid == 0u) {
+        s_wave_base   = 0u;
+        s_total_vis   = 0u;
+        s_total_fcull = 0u;
+    }
+    barrier();
+
+    for (uint wave = 0u; wave < inst_count; wave += 64u) {
+        const uint idx = wave + tid;
+        uint chunks = 0u;
+        uint vis    = 0u;
+        uint fcull  = 0u;
+        uint mcnt   = 0u;
+
+        if (idx < inst_count) {
+            T2InstanceGpu inst = instances[idx];
+            mcnt = inst.meshlet_count;
+            if (mcnt > 0u) {
+                if (t2_sphere_in_frustum(tier.frustum, inst.bound_sphere.xyz, inst.bound_sphere.w)) {
+                    vis    = 1u;
+                    chunks = (mcnt + 31u) >> 5u;
+                } else {
+                    fcull  = mcnt;
+                }
+            }
+        }
+
+        s_chunks[tid] = chunks;
+        s_vis[tid]    = vis;
+        s_fcull[tid]  = fcull;
+        barrier();
+
+        if (tid == 0u) {
+            uint off = s_wave_base;
+            uint w_vis = 0u;
+            uint w_fc  = 0u;
+            for (uint i = 0u; i < 64u; ++i) {
+                s_offsets[i] = off;
+                off   += s_chunks[i];
+                w_vis += s_vis[i];
+                w_fc  += s_fcull[i];
+            }
+            s_wave_base   = off;
+            s_total_vis   += w_vis;
+            s_total_fcull += w_fc;
+        }
+        barrier();
+
+        if (chunks > 0u) {
+            const uint base = s_offsets[tid];
+            for (uint c = 0u; c < chunks; ++c) {
+                const uint slot = base + c;
+                if (slot < task_cap) {
+                    const uint first = c << 5u;
+                    const uint cnt   = min(32u, mcnt - first);
+                    taskItems[slot] = T2TaskWorkItemGpu(idx, first, cnt, 0u);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const uint safe_wg = min(s_wave_base, task_cap);
+        indirectCmd.groupCountX       = safe_wg;
+        stats.visible_instances       = s_total_vis;
+        stats.task_workgroups         = safe_wg;
+        stats.frustum_culled_meshlets = s_total_fcull;
+        if (s_wave_base > task_cap) {
+            atomicAdd(stats.overflow_count, s_wave_base - task_cap);
+        }
+    }
+}

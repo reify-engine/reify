@@ -1,0 +1,227 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_gpu_cull_prefix.comp
+// Single-workgroup deterministic prefix sum over mesh buckets (up to 8,192 meshes) and visible skinned actors.
+// Emits compacted VkDrawIndexedIndirectCommand arrays, draw counts, bucket sort indirect args,
+// and monotonic AeGpuSkinJob list + single-dispatch vkCmdDispatchIndirect for visible skinned actors.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 1) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer VisMaskBuf {
+    uint visMasks[];
+};
+layout(std430, set = 0, binding = 5) buffer MeshBucketsBuf {
+    uvec4 meshBuckets[]; // x=mainCnt, y=shadowCnt, z=mainOff, w=shadowOff
+};
+layout(std430, set = 0, binding = 6) writeonly buffer IndirectMainBuf {
+    DrawIndexedIndirectCmd indirectMain[];
+};
+layout(std430, set = 0, binding = 7) writeonly buffer IndirectShadowBuf {
+    DrawIndexedIndirectCmd indirectShadow[];
+};
+layout(std430, set = 0, binding = 8) buffer CullControlBuf {
+    uint  draw_main_count;
+    uint  draw_shadow_count;
+    uint  pad0;
+    uint  pad1;
+    uvec4 sort_main_cmd;
+    uvec4 sort_shadow_cmd;
+    uvec4 skin_cmd;
+};
+layout(std430, set = 0, binding = 9) buffer VisibleMainBuf {
+    uint visibleMainIndices[];
+};
+layout(std430, set = 0, binding = 10) buffer VisibleShadowBuf {
+    uint visibleShadowIndices[];
+};
+layout(std430, set = 0, binding = 11) readonly buffer SkinSlotMeshMapBuf {
+    uint skinSlotToMesh[];
+};
+layout(std430, set = 0, binding = 12) readonly buffer SkinSlotPoseBuf {
+    uint skinSlotPose[];
+};
+layout(std430, set = 0, binding = 13) writeonly buffer SkinJobsBuf {
+    AeGpuSkinJobGpu skinJobs[];
+};
+layout(std430, set = 0, binding = 14) buffer CullStatsBuf {
+    AeGpuCullStatsGpu stats;
+};
+
+shared uint s_m_cnt[256];
+shared uint s_s_cnt[256];
+shared uint s_m_off[256];
+shared uint s_s_off[256];
+shared uint s_m_bkt[256];
+shared uint s_s_bkt[256];
+
+shared uint s_total_main_inst;
+shared uint s_total_shadow_inst;
+shared uint s_total_main_bkt;
+shared uint s_total_shadow_bkt;
+
+shared uint s_sk_vcnt[256];
+shared uint s_sk_voff[256];
+shared uint s_sk_joff[256];
+shared uint s_total_skin_jobs;
+shared uint s_total_skin_verts;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) {
+        s_total_main_inst   = 0u;
+        s_total_shadow_inst = 0u;
+        s_total_main_bkt    = 0u;
+        s_total_shadow_bkt  = 0u;
+        s_total_skin_jobs   = 0u;
+        s_total_skin_verts  = 0u;
+    }
+    barrier();
+
+    // 1. Prefix-sum mesh buckets in ascending mesh_id order
+    for (uint wave = 0u; wave < cull.mesh_count; wave += 256u) {
+        uint m = wave + tid;
+        uint mc = 0u;
+        uint sc = 0u;
+        if (m < cull.mesh_count) {
+            uvec4 b = meshBuckets[m];
+            mc = b.x;
+            sc = b.y;
+        }
+        s_m_cnt[tid] = mc;
+        s_s_cnt[tid] = sc;
+        barrier();
+
+        if (tid == 0u) {
+            uint mo = s_total_main_inst;
+            uint so = s_total_shadow_inst;
+            uint mb = s_total_main_bkt;
+            uint sb = s_total_shadow_bkt;
+            for (uint i = 0u; i < 256u; ++i) {
+                s_m_off[i] = mo;
+                s_s_off[i] = so;
+                s_m_bkt[i] = mb;
+                s_s_bkt[i] = sb;
+                mo += s_m_cnt[i];
+                so += s_s_cnt[i];
+                mb += (s_m_cnt[i] > 0u) ? 1u : 0u;
+                sb += (s_s_cnt[i] > 0u) ? 1u : 0u;
+            }
+            s_total_main_inst   = mo;
+            s_total_shadow_inst = so;
+            s_total_main_bkt    = mb;
+            s_total_shadow_bkt  = sb;
+        }
+        barrier();
+
+        if (m < cull.mesh_count) {
+            // Reset x/y counters to 0 so scatter pass can use them as per-bucket write cursors
+            meshBuckets[m] = uvec4(0u, 0u, s_m_off[tid], s_s_off[tid]);
+            AeGpuMeshDescGpu md = meshTable[m];
+            if (mc > 0u) {
+                DrawIndexedIndirectCmd cmd;
+                cmd.indexCount    = md.index_count;
+                cmd.instanceCount = mc;
+                cmd.firstIndex    = md.index_offset;
+                cmd.vertexOffset  = int(md.vertex_offset);
+                cmd.firstInstance = s_m_off[tid];
+                indirectMain[s_m_bkt[tid]] = cmd;
+            }
+            if (sc > 0u) {
+                DrawIndexedIndirectCmd cmd;
+                cmd.indexCount    = md.index_count;
+                cmd.instanceCount = sc;
+                cmd.firstIndex    = md.index_offset;
+                cmd.vertexOffset  = int(md.vertex_offset);
+                cmd.firstInstance = s_s_off[tid];
+                indirectShadow[s_s_bkt[tid]] = cmd;
+            }
+        }
+        barrier();
+    }
+
+    // 2. Prefix-sum visible skinned actors in strictly ascending skin_slot order
+    for (uint wave = 0u; wave < cull.skin_mesh_count; wave += 256u) {
+        uint s = wave + tid;
+        uint pose = T1_INVALID_INDEX;
+        uint vcnt = 0u;
+        uint mid  = T1_INVALID_INDEX;
+        if (s < cull.skin_mesh_count) {
+            pose = skinSlotPose[s];
+            if (pose != T1_INVALID_INDEX) {
+                mid = skinSlotToMesh[s];
+                if (mid < cull.mesh_count) {
+                    vcnt = meshTable[mid].vertex_count;
+                }
+            }
+        }
+        s_sk_vcnt[tid] = vcnt;
+        barrier();
+
+        if (tid == 0u) {
+            uint vo = s_total_skin_verts;
+            uint jo = s_total_skin_jobs;
+            for (uint i = 0u; i < 256u; ++i) {
+                s_sk_voff[i] = vo;
+                s_sk_joff[i] = jo;
+                if (s_sk_vcnt[i] > 0u) {
+                    vo += s_sk_vcnt[i];
+                    jo += 1u;
+                }
+            }
+            s_total_skin_verts = vo;
+            s_total_skin_jobs  = jo;
+        }
+        barrier();
+
+        if (vcnt > 0u) {
+            AeGpuMeshDescGpu md = meshTable[mid];
+            AeGpuSkinJobGpu job;
+            job.bind_offset        = md.bind_offset;
+            job.out_vertex_offset  = md.vertex_offset;
+            job.prev_vertex_offset = md.prev_vertex_offset;
+            job.vertex_count       = md.vertex_count;
+            job.bone_offset        = pose;
+            job.bone_count         = md.bone_count;
+            job.global_vert_base   = s_sk_voff[tid];
+            job.pad0               = s; // skin_slot index for morph target meta lookup
+            skinJobs[s_sk_joff[tid]] = job;
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        draw_main_count   = s_total_main_bkt;
+        draw_shadow_count = s_total_shadow_bkt;
+        sort_main_cmd     = uvec4(s_total_main_bkt, 1u, 1u, 0u);
+        sort_shadow_cmd   = uvec4(s_total_shadow_bkt, 1u, 1u, 0u);
+        skin_cmd          = uvec4((s_total_skin_verts + 63u) >> 6u, 1u, 1u, 0u);
+
+        stats.main_buckets     = s_total_main_bkt;
+        stats.shadow_buckets   = s_total_shadow_bkt;
+        stats.visible_skinned  = s_total_skin_jobs;
+        stats.skin_job_count   = s_total_skin_jobs;
+        stats.skin_total_verts = s_total_skin_verts;
+    }
+}

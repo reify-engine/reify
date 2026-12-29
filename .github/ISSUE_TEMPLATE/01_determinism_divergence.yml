@@ -1,0 +1,98 @@
+name: "Determinism Divergence (P0)"
+description: "Report a bit-level state, PCM audio, procedural geometry, physics, or replay divergence."
+title: "[DIVERGENCE]: "
+labels: ["bug", "determinism", "P0"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **P0 Determinism Protocol**: Every Zone A divergence is a release-blocking defect.
+        Reports without a reproducible minimal counterexample (`.aei3` tape from `reify fuzz`/`ddmin` or a standalone `<= 100` LOC C++23 harness) and exact compiler/flag metadata cannot be triaged.
+
+  - type: checkboxes
+    id: divergence_axes
+    attributes:
+      label: Divergence Axis
+      description: Select every execution axis along which outputs diverged.
+      options:
+        - label: "x86_64 AVX2 (`-mno-fma`) vs ARM64 NEON"
+        - label: "Clang (18+/AppleClang) vs GCC (13+)"
+        - label: "1-Thread vs N-Thread Work-Stealing (`DeterministicThreadPool` / `reify fuzz --threads` / `reify explore`)"
+        - label: "Dynamic Plugin (`.so`/`.dylib`) vs Static Monolithic (`AE_LINK_MODE_MONOLITHIC=1`)"
+        - label: "Continuous Live Run vs `LSS2` + WAL Save Resume (`reify play --resume-save` / `G_SAVE_MIGRATE`)"
+        - label: "Live / Headless Record vs Canonical Replay Chain (`reify run --mode replay` / `reify play --replay`)"
+        - label: "Same-GPU Repeated Render (`3x` repeat on identical GPU & driver)"
+
+  - type: dropdown
+    id: determinism_zone
+    attributes:
+      label: Determinism Zone
+      description: Select the architectural zone defined in `docs/REIFY_SDK.md` Section 7 and `docs/UNMEASURED_v0.1.0.md`.
+      options:
+        - "Zone A — Cross-ISA / Cross-Compiler Bit-Exact CPU (core, sim, geo::op, anim, audio DSP, scene, ui, session, vfx — 0-bit required)"
+        - "Zone B — Physics/Nav & Container Integrity (Jolt v5.7.0 / Recast same-ISA 0-bit, cross-ISA parity, LSS2+WAL, .aepak)"
+        - "Zone C — Same-GPU Repeat Render (0-bit required on same GPU/driver; cross-vendor GPU bounded by G4 MAE/PSNR)"
+        - "Zone D — Wall-Clock / OS Timing / Async I/O Boundary (distribution-only, quarantined from Zone A)"
+    validations:
+      required: true
+
+  - type: input
+    id: commit_and_abi
+    attributes:
+      label: Engine Commit SHA & ABI Layout Hashes
+      description: Paste output from `reify --version` (or `<SDK>/REIFY_SDK_VERSION.json`).
+      placeholder: "commit=a1b2c3d4e5f6 | abi_v3=0x2aef63a7477ad85e | scene_abi=0xdd55abc5503b9d68"
+    validations:
+      required: true
+
+  - type: textarea
+    id: toolchains
+    attributes:
+      label: Compiler Versions, Target ISAs & Floating-Point Flags
+      description: List both Reference (A) and Diverging (B) toolchains. Confirm `-ffp-contract=off -fno-fast-math` (and `-mno-fma` on x86_64) were active.
+      placeholder: |
+        Reference (A): Ubuntu 24.04 x86_64, GCC 13.3.0, -O3 -ffp-contract=off -fno-fast-math -mno-fma
+        Diverging (B): macOS 15 ARM64 (Apple Silicon), AppleClang 16.0.0, -O3 -ffp-contract=off -fno-fast-math
+    validations:
+      required: true
+
+  - type: textarea
+    id: divergence_hashes
+    attributes:
+      label: First Diverging Tick, Hashes & `reify diff` JSON Summary
+      description: Provide the exact 0-based input tick / 1-based step tick `T`, expected vs actual `xxh3_64` / 2-Level Merkle state hash / `state_chain_sha256` / PCM SHA-256, and the JSON output of `reify diff`.
+      render: json
+      placeholder: |
+        {
+          "first_divergent_tick": 42,
+          "first_divergent_entity_id": 107,
+          "first_divergent_pcm_sample": 33600,
+          "expected_state_xxh3_64": "0x...",
+          "actual_state_xxh3_64": "0x..."
+        }
+    validations:
+      required: true
+
+  - type: textarea
+    id: minimal_counterexample
+    attributes:
+      label: Minimal Counterexample (`.aei3` Tape or `<= 100` LOC C++23 Harness)
+      description: |
+        Attach or base64-encode a `ddmin`-minimized `minimal_counterexample.aei3` (include its SHA-256, `--seed`, `--config`, and `--data-pack` hashes) OR paste a self-contained `<= 100` LOC C++23 reproduction harness.
+      placeholder: |
+        minimal_tape_sha256: <64-hex>
+        repro_cmd: reify run --game libmy_game.so --mode replay --input minimal_counterexample.aei3
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: Mandatory Pre-Flight Verification
+      options:
+        - label: "I ran `bash tools/lint_det_math.sh` and confirmed `0` forbidden `libm` transcendental calls in engine Zone A modules and my reproduction plugin."
+          required: true
+        - label: "I verified plugin state is strictly trivially-copyable POD (`state_align >= 64`, `0` heap pointers, `0` uninitialized padding bytes)."
+          required: true
+        - label: "I confirmed `-ffp-contract=off` and `-fno-fast-math` were not overridden by custom `CXXFLAGS` or LTO flags."
+          required: true

@@ -1,0 +1,23 @@
+#version 460
+// engine/modules/gfx/shaders/t1_wboit_resolve.comp
+// Resolves McGuire-Bavoil Weighted Blended OIT accum + reveal onto rt_color_out.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uAccum;
+layout(set = 0, binding = 1) uniform sampler2D uReveal;
+layout(rgba8, set = 0, binding = 2) uniform image2D uColorOut;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uColorOut);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    float reveal = texelFetch(uReveal, px, 0).r;
+    if (reveal >= 0.9999) return;
+    vec4 accum = texelFetch(uAccum, px, 0);
+    vec3 avg = clamp(accum.rgb / max(accum.a, 1e-5), vec3(0.0), vec3(1.0));
+    vec4 dst = imageLoad(uColorOut, px);
+    vec3 blended = mix(avg, dst.rgb, clamp(reveal, 0.0, 1.0));
+    imageStore(uColorOut, px, vec4(blended, 1.0));
+}

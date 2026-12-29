@@ -1,0 +1,416 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "asset_binding": {
+      "enum": [
+        "MANIFEST_VERIFIED",
+        "SYNTHETIC_UNIT_CUBE_NO_MANIFEST",
+        "NO_3D_DRAWS"
+      ],
+      "type": "string"
+    },
+    "domain": {
+      "enum": [
+        "visual",
+        "audio",
+        "input"
+      ],
+      "type": "string"
+    },
+    "metrics": {
+      "additionalProperties": true,
+      "properties": {
+        "alpha_cutoff": {
+          "type": "number"
+        },
+        "alpha_discarded_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "angle_from_cam_fwd_deg": {
+          "type": "number"
+        },
+        "axis_scales": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "back_facing_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bone_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "border_rgba8": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cam_pos_m": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "clip_rect_px": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "depth_failed_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "depth_passed_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "det_3x3": {
+          "type": "number"
+        },
+        "effective_alpha": {
+          "type": "number"
+        },
+        "entity_present_in_sim": {
+          "type": "boolean"
+        },
+        "failed_frustum_planes": {
+          "items": {
+            "enum": [
+              "LEFT",
+              "RIGHT",
+              "TOP",
+              "BOTTOM",
+              "NEAR",
+              "FAR"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fill_rgba8": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "front_facing_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gpu_probe_executed": {
+          "type": "boolean"
+        },
+        "has_nan_inf": {
+          "type": "boolean"
+        },
+        "image_id": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "in_frustum": {
+          "type": "boolean"
+        },
+        "is_ui_target": {
+          "type": "boolean"
+        },
+        "material_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_global_meshlets": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_instances": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_ui_cmds": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_ui_textures": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mesh_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mesh_index_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "meshlet_budget_used": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "meshlet_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "occluded_ratio": {
+          "type": "number"
+        },
+        "projected_bbox_px": {
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "rasterized_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rect_px": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "registered_material_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registered_mesh_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signed_distance_m": {
+          "type": "number"
+        },
+        "sim_pos_m": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "skin_pose_offset": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "submitted_bones": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "submitted_draws": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "submitted_index": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "surviving_alpha_frags": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t2_cull_flags": {
+          "items": {
+            "enum": [
+              "FRUSTUM",
+              "CONE",
+              "HIZ_P1",
+              "HIZ_FINAL",
+              "EMITTED"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ui_slot_uploaded": {
+          "type": "boolean"
+        },
+        "viewport_px": {
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "world_pos_m": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "occluders": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "draw_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mean_depth_gap_m": {
+            "type": "number"
+          },
+          "mesh_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "occluded_frags": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "occluder_entity_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "share": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "occluder_entity_id",
+          "entity_id",
+          "draw_index",
+          "occluded_frags",
+          "share",
+          "mean_depth_gap_m"
+        ],
+        "type": "object"
+      },
+      "maxItems": 4,
+      "type": "array"
+    },
+    "query": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "entity",
+            "draw",
+            "ui"
+          ],
+          "type": "string"
+        },
+        "raw_spec": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "raw_spec"
+      ],
+      "type": "object"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "resolved": {
+      "additionalProperties": false,
+      "properties": {
+        "draw_index": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "entity_id": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ui_index": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entity_id",
+        "draw_index",
+        "ui_index"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "reify.why_missing/1"
+    },
+    "stage": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "tick": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tier": {
+      "enum": [
+        "T1",
+        "T2",
+        "T3"
+      ],
+      "type": "string"
+    },
+    "visible": {
+      "type": "boolean"
+    },
+    "visible_pixels": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema",
+    "domain",
+    "tier",
+    "tick",
+    "visible",
+    "visible_pixels",
+    "stage",
+    "reason",
+    "summary",
+    "query",
+    "resolved",
+    "metrics",
+    "occluders"
+  ],
+  "title": "reify.why_missing/1 Reverse Causal Missing/Non-Visibility Diagnostic Schema",
+  "type": "object"
+}

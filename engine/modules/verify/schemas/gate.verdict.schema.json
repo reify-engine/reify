@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "checks_run": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "object"
+    },
+    "config_xxh3_64": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "counterexamples": {
+      "type": "object"
+    },
+    "data_pack_xxh3_64": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "error": {
+      "type": "object"
+    },
+    "error_code": {
+      "type": "string"
+    },
+    "exit": {
+      "enum": [
+        0,
+        1,
+        2
+      ]
+    },
+    "gates": {
+      "additionalProperties": {
+        "enum": [
+          "pass",
+          "reject",
+          "skipped_by_capability",
+          "not_run"
+        ]
+      },
+      "type": "object"
+    },
+    "partial_gate_run": {
+      "type": "boolean"
+    },
+    "promotion_authorized": {
+      "type": "boolean"
+    },
+    "protocol": {
+      "const": "ae-gate/v1"
+    },
+    "receipt_written": {
+      "type": "boolean"
+    },
+    "report_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "accept",
+        "reject",
+        "error"
+      ]
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    },
+    "warnings": {
+      "type": "array"
+    }
+  },
+  "required": [
+    "protocol",
+    "status",
+    "exit",
+    "promotion_authorized",
+    "visual_quality",
+    "gates",
+    "report_sha256",
+    "receipt_written"
+  ],
+  "title": "ae-gate Stdout Verdict",
+  "type": "object"
+}

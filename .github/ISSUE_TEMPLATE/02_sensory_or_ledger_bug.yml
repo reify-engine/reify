@@ -1,0 +1,83 @@
+name: "Sensory, Causal Tracer, or Ledger Bug"
+description: "Report a defect in SubmissionLedger, why-invisible, why-silent, why-ignored, scan, sweep, fork-patch, vision-sheet, or scene_manifest binding."
+title: "[SENSORY/LEDGER]: "
+labels: ["bug", "sensory-causal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reify's sensory-causal subsystems (`SubmissionLedger`, `why-*`, `scan`, `sweep`, `fork-patch`, `inspect`, `reify.scene_manifest/1`) must **never** silently drop draws, substitute hidden fallbacks without explicit `asset_binding` tags, or add runtime overhead when `inspect=false`.
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem
+      options:
+        - "SubmissionLedger (capacity overflow, invalid mesh/material/UI slot, silent drop)"
+        - "reify why-invisible (Stage A/B 15+ causes, occluder_entity_id, 32-bit PackedID, T3 translucent, 2D UI sidecar)"
+        - "reify why-silent (AudioTraceRing, voice stealing, attenuation, ring drop, dBFS metering)"
+        - "reify why-ignored (InputFateRing, 7-stage fate, IME guard, UI consume, ACCEPTED_NO_STATE_DIFF)"
+        - "reify scan (Tier-A CPU / Tier-B GPU temporal physical anomaly radar)"
+        - "reify explore (CoW+Merkle BFS reachability / softlock counterexample)"
+        - "reify sweep (Fast-Path / Full-Path 16-64 candidate atlas & physical metrics)"
+        - "reify fork-patch (Mid-tick parallel fork, shader hot-swap, 2x2 diff sheet)"
+        - "reify inspect / vision-sheet (6-channel capture, CausalReverseQuery, turntable / motion-strip)"
+        - "reify.scene_manifest/1 (GLB / skinned clip / KTX2 / PNG / font asset binding)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend_and_tier
+    attributes:
+      label: Graphics Tier & Backend
+      options:
+        - "T1 — Vulkan 1.3/1.4 (Hardware GPU)"
+        - "T2 — Vulkan 1.3/1.4 Mesh-Shader VisBuf + Hi-Z (Hardware GPU)"
+        - "T3 — Vulkan 1.3/1.4 Hybrid RT + Translucent Provenance (Hardware GPU)"
+        - "T1 — Apple Metal 3-Ring TBDR (Apple Silicon macOS)"
+        - "Headless CPU Only (`--no-gpu` / `!AE_CLI_HAS_GFX_INSPECT`)"
+        - "Software Vulkan Rasterizer (`SOFTWARE_RASTER_CPU` — llvmpipe/lavapipe/swiftshader)"
+    validations:
+      required: true
+
+  - type: input
+    id: version_and_gpu
+    attributes:
+      label: Engine Commit, GPU Model & Driver / OS Version
+      placeholder: "commit=a1b2c3d4e5f6 | NVIDIA RTX ... Driver 5xx.xx Vulkan 1.4 | Ubuntu 24.04"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command_and_json
+    attributes:
+      label: Exact CLI Invocation & Diagnostic JSON Output
+      description: Paste the exact command (`reify why-*`, `reify inspect`, `reify scan`, `reify sweep`, `reify fork-patch`) and its full structured JSON output (including `asset_binding`, `render_source`, and `submission_ledger`).
+      render: json
+      placeholder: |
+        // Command:
+        // reify why-invisible --game libmy_game.so --target entity:42 --tier T1 --tick 10 --assets scene_manifest.json --validate
+        {
+          "protocol": "reify.why_missing/1",
+          "asset_binding": "MANIFEST_VERIFIED",
+          "reason": "..."
+        }
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_vs_expected
+    attributes:
+      label: Observed Frame / Audio Artifact vs Expected Causal Truth
+      description: Describe the discrepancy between the diagnostic JSON and the actual rendered pixels, 6-channel inspect buffers, PCM waveform, or simulation state delta. Attach PNG/contact-sheet hashes if relevant.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: zero_overhead_check
+    attributes:
+      label: Zero-Overhead & Validation Invariants
+      options:
+        - label: "I ran with `--validate` (Vulkan Validation Layers / `MTL_DEBUG_LAYER=1`) and included any validation messages above."
+        - label: "If reporting an inactive-path regression: I verified that normal rendering/stepping (`inspect=false` / trace ring `nullptr`) shows a measurable `> 0 B` allocation or `> 0 ms` overhead regression."
+        - label: "I confirmed `reify schema --validate` passes on any input `scene_manifest.json` or `sweep` spec used."

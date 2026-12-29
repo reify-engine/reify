@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_shadow_filter.comp
+// Half-Resolution Depth-Normal Aware 5x5 Joint Bilateral Shadow Spatial Filter.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 1) uniform sampler2D uShadowRaw;
+layout(set = 0, binding = 2) uniform sampler2D uHalfNormDepth;
+layout(rg16f, set = 0, binding = 3) writeonly uniform image2D uOutShadowFilt;
+
+void main() {
+    ivec2 hpx   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    if (hpx.x >= hdims.x || hpx.y >= hdims.y) return;
+
+    vec4 c_nd = texelFetch(uHalfNormDepth, hpx, 0);
+    vec2 c_sh = texelFetch(uShadowRaw, hpx, 0).rg;
+    if (c_nd.w <= 1e-7) {
+        imageStore(uOutShadowFilt, hpx, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3  cN = normalize(c_nd.xyz);
+    float cD = c_nd.w;
+
+    const float k[3] = float[3](0.375, 0.25, 0.0625);
+    float soft_sum    = c_sh.x * (k[0] * k[0]);
+    float soft_w      = k[0] * k[0];
+    float contact_sum = c_sh.y * 0.5;
+    float contact_w   = 0.5;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(hpx + ivec2(dx, dy), ivec2(0), hdims - ivec2(1));
+            vec4 q_nd = texelFetch(uHalfNormDepth, q, 0);
+            if (q_nd.w <= 1e-7) continue;
+
+            vec3  qN = normalize(q_nd.xyz);
+            float wN = pow(max(dot(cN, qN), 0.0), 32.0);
+            float relD = abs(q_nd.w - cD) / max(cD * 0.04, 1e-5);
+            float wD = exp(-relD * 2.5);
+            float w  = k[abs(dx)] * k[abs(dy)] * wN * wD;
+
+            vec2 q_sh = texelFetch(uShadowRaw, q, 0).rg;
+            soft_sum += q_sh.x * w;
+            soft_w   += w;
+
+            if (abs(dx) <= 1 && abs(dy) <= 1) {
+                float wc = 0.08 * wN * wD;
+                contact_sum += q_sh.y * wc;
+                contact_w   += wc;
+            }
+        }
+    }
+
+    imageStore(uOutShadowFilt, hpx, vec4(soft_sum / max(soft_w, 1e-5),
+                                         contact_sum / max(contact_w, 1e-5), 0.0, 0.0));
+}

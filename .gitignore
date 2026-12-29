@@ -1,0 +1,100 @@
+# =============================================================================
+# Reify v0.1.0 — .gitignore (C++23 / CMake / Ninja / Vulkan / Metal / Jolt / SDK)
+# =============================================================================
+
+# --- CMake / Ninja / Build directories ---
+build/
+build-*/
+build_*/
+out/
+_deps/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+install_manifest*.txt
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# --- Compiler, linker, shader & cache artifacts ---
+.cache/
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.dSYM/
+*.spv
+*.air
+*.metallib
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+
+# --- Reify SDK staging, runtime outputs & scratch containers ---
+bin/
+obj/
+sdk-install/
+reify-*-sdk/
+reify-*-sdk-*/
+reify-*-sdk*.tar.zst
+ctest_*_out/
+*.pack
+*.aepak
+*.ysf
+*.ses
+*.aei3
+*.lss2
+*.lss2.wal
+*.wal
+# Preserve committed deterministic test fixtures under tests/fixtures/
+!tests/fixtures/
+!tests/fixtures/**
+
+# --- Crash dumps & sanitizer logs ---
+/core
+core.[0-9]*
+*.core
+*.dmp
+*.mdmp
+vgcore.*
+asan.log*
+ubsan.log*
+
+# --- Python / tooling caches ---
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# --- OS & editor metadata ---
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# --- Local operator secrets & optional scrub denylist overrides ---
+.env
+.env.local
+.scrub-denylist.local

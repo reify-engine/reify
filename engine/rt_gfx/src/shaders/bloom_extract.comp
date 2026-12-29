@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 karisSample(ivec2 p, ivec2 vpMin, ivec2 vpMax) {
+    vec3 c = imageLoad(hdrColor, clamp(p, vpMin, vpMax)).rgb;
+    c = max(c, vec3(0.0));
+    float thresh = ubo.fogColor.w;
+    float lum = luma(c);
+    float soft = clamp((lum - thresh) / max(lum, 0.001), 0.0, 1.0);
+    return c * soft;
+}
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = imageSize(bloomMip0);
+    if (dst.x >= dstSize.x || dst.y >= dstSize.y) return;
+
+    ivec2 srcMax = imageSize(hdrColor) - ivec2(1);
+    ivec2 vpMin = clamp(ivec2(ubo.vpRect.xy), ivec2(0), srcMax);
+    ivec2 vpMax = clamp(ivec2(ubo.vpRect.zw) - ivec2(1), vpMin, srcMax);
+    ivec2 s = dst * 2;
+    if (s.x + 1 < vpMin.x || s.x > vpMax.x || s.y + 1 < vpMin.y || s.y > vpMax.y) {
+        imageStore(bloomMip0, dst, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    vec3 c0 = karisSample(s + ivec2(0, 0), vpMin, vpMax);
+    vec3 c1 = karisSample(s + ivec2(1, 0), vpMin, vpMax);
+    vec3 c2 = karisSample(s + ivec2(0, 1), vpMin, vpMax);
+    vec3 c3 = karisSample(s + ivec2(1, 1), vpMin, vpMax);
+
+    float w0 = 1.0 / (1.0 + luma(c0));
+    float w1 = 1.0 / (1.0 + luma(c1));
+    float w2 = 1.0 / (1.0 + luma(c2));
+    float w3 = 1.0 / (1.0 + luma(c3));
+    vec3 avg = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+    imageStore(bloomMip0, dst, vec4(avg, 1.0));
+}

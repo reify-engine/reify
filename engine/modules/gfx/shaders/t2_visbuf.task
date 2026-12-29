@@ -1,0 +1,245 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_visbuf.task
+// Subgroup-size-agnostic 32-lane Task Shader performing Frustum + Backface Cone + 2-Pass Hi-Z Occlusion Culling.
+
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform PassPC {
+    uint pc_pass_index; // 0 = Pass 1 (vs prev Hi-Z), 1 = Pass 2 (verify occluded candidates vs curr Hi-Z)
+};
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(std430, set = 0, binding = 2) readonly buffer InstancesBuf {
+    T2InstanceGpu instances[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer TaskItemsBuf {
+    T2TaskWorkItemGpu taskItems[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer MeshletsBuf {
+    T2MeshletGpu meshlets[];
+};
+layout(std430, set = 0, binding = 8) buffer StatsBuf {
+    T2CullStatsGpu stats;
+};
+layout(std430, set = 0, binding = 9) buffer Pass2CandidatesBuf {
+    T2Pass2CandidateGpu pass2Candidates[];
+};
+layout(set = 0, binding = 10) uniform sampler2D uHiZ;
+#ifdef AE_INSPECT
+layout(std430, set = 1, binding = 1) buffer InspectCullFlagsBuf {
+    uint instCullFlags[];
+};
+#endif
+
+struct TaskPayload {
+    uint instance_ids[32];
+    uint local_meshlets[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+shared uint s_sg_occ_cnt[32];
+shared uint s_sg_occ_off[32];
+shared uint s_sg_vis_cnt[32];
+shared uint s_sg_vis_off[32];
+shared uint s_sg_frust[32];
+shared uint s_sg_cone[32];
+shared uint s_sg_p2cull[32];
+shared uint s_sg_p2dis[32];
+shared uint s_sg_tris[32];
+shared uint s_wg_occ_base;
+shared uint s_wg_vis_total;
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint sg_id  = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+
+    bool emit_mesh     = false;
+    bool frust_cull    = false;
+    bool cone_cull     = false;
+    bool p1_hiz_occ    = false;
+    bool p2_hiz_culled = false;
+    bool p2_disocc     = false;
+
+    uint inst_id  = 0u;
+    uint local_ml = 0u;
+    uint ml_tris  = 0u;
+
+    if (pc_pass_index == 0u) {
+        T2TaskWorkItemGpu item = taskItems[gl_WorkGroupID.x];
+        if (tid < item.meshlet_count) {
+            inst_id  = item.instance_id;
+            local_ml = item.first_meshlet + tid;
+            T2InstanceGpu inst = instances[inst_id];
+            T2MeshletGpu  ml   = meshlets[inst.meshlet_offset + local_ml];
+            ml_tris = ml.tri_count;
+
+            if (inst.bound_sphere.w > 1000.0) {
+                emit_mesh = true;
+            } else {
+                bool is_skinned = (inst.prev_vertex_offset != 0xFFFFFFFFu);
+                vec3  ws_center = (inst.model * vec4(ml.bound_sphere.xyz, 1.0)).xyz;
+                float ws_radius = (ml.bound_sphere.w + (is_skinned ? 0.35 : 0.0)) * inst.uniform_scale;
+
+                if (!t2_sphere_in_frustum(tier.frustum, ws_center, ws_radius)) {
+                    frust_cull = true;
+                } else {
+                    bool backfaced = false;
+                    if (!is_skinned && tier.tier_flags.z != 0u && ml.cone_axis_cut.w < 0.99) {
+                        vec3 ws_apex  = (inst.model * vec4(ml.cone_apex.xyz, 1.0)).xyz;
+                        vec3 ws_axis  = normalize(mat3(inst.model) * ml.cone_axis_cut.xyz);
+                        vec3 view_dir = normalize(ws_apex - ubo.cam_pos.xyz);
+                        if (dot(view_dir, ws_axis) >= ml.cone_axis_cut.w) {
+                            backfaced = true;
+                            cone_cull = true;
+                        }
+                    }
+                    if (!backfaced) {
+                        bool occluded = false;
+                        if (tier.tier_flags.y != 0u && tier.hiz_dims.w > 0u && tier.tier_flags.w == 0u) {
+                            vec4  aabb_uv;
+                            float z_near_s;
+                            if (t2_project_sphere_revz(ws_center, ws_radius, tier.prev_view, tier.prev_proj,
+                                                       tier.proj_params.x, tier.proj_params.z, tier.proj_params.w,
+                                                       aabb_uv, z_near_s)) {
+                                occluded = t2_hiz_is_occluded(uHiZ, aabb_uv, z_near_s,
+                                                              tier.hiz_dims.x, tier.hiz_dims.y, tier.hiz_dims.z);
+                            }
+                        }
+                        if (occluded) {
+                            p1_hiz_occ = true;
+                        } else {
+                            emit_mesh = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        uint cand_idx = gl_WorkGroupID.x * 32u + tid;
+        if (cand_idx < stats.pass2_candidate_count) {
+            T2Pass2CandidateGpu cand = pass2Candidates[cand_idx];
+            inst_id  = cand.instance_id;
+            local_ml = cand.local_meshlet;
+            T2InstanceGpu inst = instances[inst_id];
+            T2MeshletGpu  ml   = meshlets[inst.meshlet_offset + local_ml];
+            ml_tris = ml.tri_count;
+
+            bool is_skinned = (inst.prev_vertex_offset != 0xFFFFFFFFu);
+            vec3  ws_center = (inst.model * vec4(ml.bound_sphere.xyz, 1.0)).xyz;
+            float ws_radius = (ml.bound_sphere.w + (is_skinned ? 0.35 : 0.0)) * inst.uniform_scale;
+
+            bool occluded = false;
+            vec4  aabb_uv;
+            float z_near_s;
+            if (t2_project_sphere_revz(ws_center, ws_radius, ubo.view, ubo.proj,
+                                       tier.proj_params.x, tier.proj_params.z, tier.proj_params.w,
+                                       aabb_uv, z_near_s)) {
+                occluded = t2_hiz_is_occluded(uHiZ, aabb_uv, z_near_s,
+                                              tier.hiz_dims.x, tier.hiz_dims.y, tier.hiz_dims.z);
+            }
+            if (occluded) {
+                p2_hiz_culled = true;
+            } else {
+                emit_mesh = true;
+                p2_disocc = true;
+            }
+        }
+    }
+
+    uvec4 occ_ballot = subgroupBallot(p1_hiz_occ);
+    uvec4 vis_ballot = subgroupBallot(emit_mesh);
+    uint sg_occ_cnt  = subgroupBallotBitCount(occ_ballot);
+    uint sg_vis_cnt  = subgroupBallotBitCount(vis_ballot);
+    uint sg_frust    = subgroupBallotBitCount(subgroupBallot(frust_cull));
+    uint sg_cone     = subgroupBallotBitCount(subgroupBallot(cone_cull));
+    uint sg_p2cull   = subgroupBallotBitCount(subgroupBallot(p2_hiz_culled));
+    uint sg_p2dis    = subgroupBallotBitCount(subgroupBallot(p2_disocc));
+    uint sg_tris     = subgroupAdd(emit_mesh ? ml_tris : 0u);
+
+    if (subgroupElect()) {
+        s_sg_occ_cnt[sg_id] = sg_occ_cnt;
+        s_sg_vis_cnt[sg_id] = sg_vis_cnt;
+        s_sg_frust[sg_id]   = sg_frust;
+        s_sg_cone[sg_id]    = sg_cone;
+        s_sg_p2cull[sg_id]  = sg_p2cull;
+        s_sg_p2dis[sg_id]   = sg_p2dis;
+        s_sg_tris[sg_id]    = sg_tris;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint total_occ = 0u, total_vis = 0u;
+        uint tot_frust = 0u, tot_cone = 0u, tot_p2cull = 0u, tot_p2dis = 0u, tot_tris = 0u;
+        for (uint s = 0u; s < num_sg; ++s) {
+            s_sg_occ_off[s] = total_occ;
+            total_occ += s_sg_occ_cnt[s];
+            s_sg_vis_off[s] = total_vis;
+            total_vis += s_sg_vis_cnt[s];
+            tot_frust  += s_sg_frust[s];
+            tot_cone   += s_sg_cone[s];
+            tot_p2cull += s_sg_p2cull[s];
+            tot_p2dis  += s_sg_p2dis[s];
+            tot_tris   += s_sg_tris[s];
+        }
+        s_wg_vis_total = total_vis;
+        if (pc_pass_index == 0u && total_occ > 0u) {
+            s_wg_occ_base = atomicAdd(stats.pass2_candidate_count, total_occ);
+            atomicAdd(stats.hiz_pass1_occluded, total_occ);
+        } else {
+            s_wg_occ_base = 0u;
+        }
+        if (tot_frust > 0u)  atomicAdd(stats.frustum_culled_meshlets, tot_frust);
+        if (tot_cone > 0u)   atomicAdd(stats.cone_culled_meshlets, tot_cone);
+        if (tot_p2cull > 0u) atomicAdd(stats.hiz_final_culled, tot_p2cull);
+        if (tot_p2dis > 0u)  atomicAdd(stats.hiz_pass2_disoccluded, tot_p2dis);
+        if (total_vis > 0u)  atomicAdd(stats.visible_meshlets, total_vis);
+        if (tot_tris > 0u)   atomicAdd(stats.visible_triangles, tot_tris);
+    }
+    barrier();
+
+    if (pc_pass_index == 0u && p1_hiz_occ) {
+        uint slot = s_sg_occ_off[sg_id] + subgroupBallotExclusiveBitCount(occ_ballot);
+        if (s_wg_occ_base + slot < uint(pass2Candidates.length())) {
+            pass2Candidates[s_wg_occ_base + slot] = T2Pass2CandidateGpu(inst_id, local_ml);
+        }
+    }
+
+    if (emit_mesh) {
+        uint slot = s_sg_vis_off[sg_id] + subgroupBallotExclusiveBitCount(vis_ballot);
+        payload.instance_ids[slot]   = inst_id;
+        payload.local_meshlets[slot] = local_ml;
+    }
+
+#ifdef AE_INSPECT
+    {
+        uint cf = 0u;
+        if (frust_cull)    cf |= (1u << 0);
+        if (cone_cull)     cf |= (1u << 1);
+        if (p1_hiz_occ)    cf |= (1u << 2);
+        if (p2_hiz_culled) cf |= (1u << 3);
+        if (emit_mesh)     cf |= (1u << 4);
+        if (cf != 0u && inst_id < uint(instances.length())) {
+            uint d_idx = instances[inst_id].draw_index;
+            if (d_idx < uint(instCullFlags.length())) {
+                atomicOr(instCullFlags[d_idx], cf);
+            }
+        }
+    }
+#endif
+
+    EmitMeshTasksEXT(s_wg_vis_total, 1u, 1u);
+}

@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "materials.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.counts.x) || px.y >= int(ubo.counts.y)) return;
+    if (float(px.x) < ubo.vpRect.x || float(px.x) >= ubo.vpRect.z ||
+        float(px.y) < ubo.vpRect.y || float(px.y) >= ubo.vpRect.w) {
+        return;
+    }
+
+    // Halton (2, 3) subpixel jitter when Temporal TAA is active; centered 0.5 for single-frame stills
+    vec2 jitter = (ubo.viewFlags.y != 0u) ? ubo.temporalParams.xy : vec2(0.0);
+    vec3 ro, rd;
+    computeCameraRay(vec2(px) + vec2(0.5) + jitter, ro, rd);
+
+    float zNear = max(ubo.liquidAbsorb.w, 1e-4);
+    float zFar  = max(ubo.liquidScatter.w, zNear + 1.0);
+    HitSurface h = traceRayFirst(ro, rd, zNear, zFar);
+    if (!h.hit) {
+        imageStore(gPosDepth, px, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(gNormRough, px, vec4(0.0, 1.0, 0.0, 1.0));
+        imageStore(gAlbedoMetal, px, vec4(0.0));
+        imageStore(gEmitMat, px, vec4(0.0, 0.0, 0.0, 255.0));
+        return;
+    }
+
+    PbrMaterial mat = evaluateProceduralMaterial(h, ubo.camUp.w);
+    imageStore(gPosDepth, px, vec4(h.pos, h.t));
+    imageStore(gNormRough, px, vec4(mat.normal, mat.roughness));
+    imageStore(gAlbedoMetal, px, vec4(mat.albedo, mat.metallic));
+    imageStore(gEmitMat, px, vec4(mat.emissive, float(h.matId) + 0.01));
+}

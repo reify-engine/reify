@@ -1,0 +1,4 @@
+# Default code owner for the Reify repository.
+# All pull requests affecting constitutional engine boundaries, ABI v3 headers,
+# CI/release workflows, or governance require maintainer review.
+* @moonsunkim

@@ -1,0 +1,413 @@
+// engine/modules/geo/src/gltf_anim_player.cpp — Deterministic Runtime GLB Animation Clip Sampler.
+// Uses ae::core::det_sqrt & ae::core::det_floor (ZERO libm calls, 0-bit GCC 13 == Clang 18 determinism).
+
+#include "ae/geo/gltf_anim_player.hpp"
+#include "ae/core/det_math.hpp"
+#include "ae/core/hash.hpp"
+#include "ae/core/le_codec.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace ae::geo {
+
+namespace {
+
+inline float canonicalizeZero(float v) noexcept {
+    return (v == 0.0f) ? 0.0f : v;
+}
+
+inline Quat detNormalizeQuat(const Quat& q) noexcept {
+    const float l2 = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
+    if (!(l2 > 1e-12f)) return Quat::identity();
+    const float inv = 1.0f / ae::core::det_sqrt(l2);
+    return {
+        canonicalizeZero(q.x * inv),
+        canonicalizeZero(q.y * inv),
+        canonicalizeZero(q.z * inv),
+        canonicalizeZero(q.w * inv)
+    };
+}
+
+inline Mat4 detMat4FromTRS(const Vec3& t, const Quat& rIn, const Vec3& s) noexcept {
+    const Quat r = detNormalizeQuat(rIn);
+    const float xx = r.x * r.x;
+    const float yy = r.y * r.y;
+    const float zz = r.z * r.z;
+    const float xy = r.x * r.y;
+    const float xz = r.x * r.z;
+    const float yz = r.y * r.z;
+    const float wx = r.w * r.x;
+    const float wy = r.w * r.y;
+    const float wz = r.w * r.z;
+
+    Mat4 out{};
+    out.m[0]  = canonicalizeZero((1.0f - 2.0f * (yy + zz)) * s.x);
+    out.m[1]  = canonicalizeZero((2.0f * (xy + wz)) * s.x);
+    out.m[2]  = canonicalizeZero((2.0f * (xz - wy)) * s.x);
+    out.m[3]  = 0.0f;
+
+    out.m[4]  = canonicalizeZero((2.0f * (xy - wz)) * s.y);
+    out.m[5]  = canonicalizeZero((1.0f - 2.0f * (xx + zz)) * s.y);
+    out.m[6]  = canonicalizeZero((2.0f * (yz + wx)) * s.y);
+    out.m[7]  = 0.0f;
+
+    out.m[8]  = canonicalizeZero((2.0f * (xz + wy)) * s.z);
+    out.m[9]  = canonicalizeZero((2.0f * (yz - wx)) * s.z);
+    out.m[10] = canonicalizeZero((1.0f - 2.0f * (xx + yy)) * s.z);
+    out.m[11] = 0.0f;
+
+    out.m[12] = canonicalizeZero(t.x);
+    out.m[13] = canonicalizeZero(t.y);
+    out.m[14] = canonicalizeZero(t.z);
+    out.m[15] = 1.0f;
+    return out;
+}
+
+inline Mat4 detMat4Mul(const Mat4& a, const Mat4& b) noexcept {
+    Mat4 out{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            const float s0 = a.m[0 * 4 + row] * b.m[col * 4 + 0];
+            const float s1 = a.m[1 * 4 + row] * b.m[col * 4 + 1];
+            const float s2 = a.m[2 * 4 + row] * b.m[col * 4 + 2];
+            const float s3 = a.m[3 * 4 + row] * b.m[col * 4 + 3];
+            out.m[col * 4 + row] = canonicalizeZero((s0 + s1) + (s2 + s3));
+        }
+    }
+    return out;
+}
+
+inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
+                                       float timeSec,
+                                       Vec3& ioT,
+                                       Quat& ioR,
+                                       Vec3& ioS) noexcept {
+    if (ch.times.empty() || ch.path == AnimPath::Weights) return false;
+    const uint32_t C = ch.components;
+    if (C == 0u || C > 4u) return false;
+
+    const size_t nK = ch.times.size();
+    const size_t stride = (ch.interpolation == AnimInterpolation::CubicSpline) ? (3u * C) : C;
+    if (ch.values.size() < nK * stride) return false;
+
+    size_t i0 = 0, i1 = 0;
+    float alpha = 0.0f;
+    float dt = 0.0f;
+
+    if (nK == 1u || timeSec <= ch.times.front()) {
+        i0 = i1 = 0u;
+    } else if (timeSec >= ch.times.back()) {
+        i0 = i1 = nK - 1u;
+    } else {
+        auto it = std::upper_bound(ch.times.begin(), ch.times.end(), timeSec);
+        i1 = static_cast<size_t>(std::distance(ch.times.begin(), it));
+        i0 = (i1 > 0u) ? (i1 - 1u) : 0u;
+        dt = ch.times[i1] - ch.times[i0];
+        if (dt > 1e-8f) {
+            alpha = (timeSec - ch.times[i0]) / dt;
+            if (alpha < 0.0f) alpha = 0.0f;
+            if (alpha > 1.0f) alpha = 1.0f;
+        }
+    }
+
+    float res[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (ch.interpolation == AnimInterpolation::Step || i0 == i1) {
+        const size_t valOff = (ch.interpolation == AnimInterpolation::CubicSpline) ? C : 0u;
+        const size_t base = i0 * stride + valOff;
+        for (uint32_t k = 0; k < C; ++k) res[k] = ch.values[base + k];
+    } else if (ch.interpolation == AnimInterpolation::Linear) {
+        const float* v0 = &ch.values[i0 * C];
+        const float* v1 = &ch.values[i1 * C];
+        if (ch.path == AnimPath::Rotation && C == 4u) {
+            const Quat q0{v0[0], v0[1], v0[2], v0[3]};
+            Quat q1{v1[0], v1[1], v1[2], v1[3]};
+            const float d = ((q0.x * q1.x + q0.y * q1.y) + q0.z * q1.z) + q0.w * q1.w;
+            if (d < 0.0f) {
+                q1 = {-q1.x, -q1.y, -q1.z, -q1.w};
+            }
+            const float w0 = 1.0f - alpha;
+            const Quat q = detNormalizeQuat({
+                q0.x * w0 + q1.x * alpha,
+                q0.y * w0 + q1.y * alpha,
+                q0.z * w0 + q1.z * alpha,
+                q0.w * w0 + q1.w * alpha
+            });
+            res[0] = q.x; res[1] = q.y; res[2] = q.z; res[3] = q.w;
+        } else {
+            for (uint32_t k = 0; k < C; ++k) {
+                res[k] = v0[k] + (v1[k] - v0[k]) * alpha;
+            }
+        }
+    } else {
+        // Exact glTF 2.0 CubicSpline Hermite basis (no FMA, explicit parenthesization)
+        const float t   = alpha;
+        const float t2  = t * t;
+        const float t3  = t2 * t;
+        const float h00 = (2.0f * t3 - 3.0f * t2) + 1.0f;
+        const float h10 = ((t3 - 2.0f * t2) + t) * dt;
+        const float h01 = (-2.0f * t3) + (3.0f * t2);
+        const float h11 = (t3 - t2) * dt;
+
+        const float* v0 = &ch.values[i0 * stride + C];
+        const float* b0 = &ch.values[i0 * stride + 2u * C];
+        const float* a1 = &ch.values[i1 * stride + 0u];
+        const float* v1 = &ch.values[i1 * stride + C];
+
+        for (uint32_t k = 0; k < C; ++k) {
+            const float p0 = h00 * v0[k] + h10 * b0[k];
+            const float p1 = h01 * v1[k] + h11 * a1[k];
+            res[k] = p0 + p1;
+        }
+        if (ch.path == AnimPath::Rotation && C == 4u) {
+            const Quat q = detNormalizeQuat({res[0], res[1], res[2], res[3]});
+            res[0] = q.x; res[1] = q.y; res[2] = q.z; res[3] = q.w;
+        }
+    }
+
+    if (ch.path == AnimPath::Translation && C >= 3u) {
+        ioT = {canonicalizeZero(res[0]), canonicalizeZero(res[1]), canonicalizeZero(res[2])};
+        return true;
+    }
+    if (ch.path == AnimPath::Rotation && C == 4u) {
+        ioR = detNormalizeQuat({res[0], res[1], res[2], res[3]});
+        return true;
+    }
+    if (ch.path == AnimPath::Scale && C >= 3u) {
+        ioS = {canonicalizeZero(res[0]), canonicalizeZero(res[1]), canonicalizeZero(res[2])};
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+float GltfAnimPlayer::wrapTimeDeterministic(float timeSec, float durationSec, bool loop) noexcept {
+    if (!(durationSec > 0.0f)) return 0.0f;
+    if (!loop) {
+        if (timeSec <= 0.0f) return 0.0f;
+        if (timeSec >= durationSec) return durationSec;
+        return canonicalizeZero(timeSec);
+    }
+    const float q = ae::core::det_floor(timeSec / durationSec);
+    float w = timeSec - q * durationSec;
+    if (w < 0.0f) w += durationSec;
+    if (w >= durationSec) w = 0.0f;
+    return canonicalizeZero(w);
+}
+
+bool GltfAnimPlayer::bind(const ImportedGltfAsset& asset, int skinIndex) {
+    bound_   = false;
+    hasSkin_ = false;
+    nodes_.clear();
+    topoOrder_.clear();
+    skin_ = ImportedSkin{};
+    clips_.clear();
+    rigSlotMapping_.clear();
+
+    if (!asset.ok || asset.nodes.empty()) return false;
+    if (skinIndex < -1) return false;
+    if (skinIndex > 0 && static_cast<size_t>(skinIndex) >= asset.skins.size()) return false;
+
+    nodes_ = asset.nodes;
+    clips_ = asset.animations;
+
+    // Build deterministic topological order (parents strictly before children)
+    const size_t nNodes = nodes_.size();
+    std::vector<uint8_t> visited(nNodes, 0u);
+    topoOrder_.reserve(nNodes);
+
+    auto visitDfs = [&](auto&& self, int idx) -> void {
+        if (idx < 0 || static_cast<size_t>(idx) >= nNodes) return;
+        if (visited[static_cast<size_t>(idx)] != 0u) return;
+        visited[static_cast<size_t>(idx)] = 1u; // visiting (cycle guard)
+        const int p = nodes_[static_cast<size_t>(idx)].parentIndex;
+        if (p >= 0 && static_cast<size_t>(p) < nNodes && visited[static_cast<size_t>(p)] == 0u) {
+            self(self, p);
+        }
+        visited[static_cast<size_t>(idx)] = 2u;
+        topoOrder_.push_back(idx);
+    };
+    for (size_t i = 0; i < nNodes; ++i) {
+        visitDfs(visitDfs, static_cast<int>(i));
+    }
+
+    if (skinIndex >= 0 && static_cast<size_t>(skinIndex) < asset.skins.size()) {
+        skin_    = asset.skins[static_cast<size_t>(skinIndex)];
+        hasSkin_ = !skin_.jointNodeIndices.empty();
+    }
+
+    // Default 1:1 sequential mapping onto AE-RIG-26 / 32-bone slots [0..31]
+    const size_t mapCount = hasSkin_ ? skin_.jointNodeIndices.size() : nNodes;
+    rigSlotMapping_.resize(mapCount, -1);
+    for (size_t i = 0; i < mapCount && i < kMaxRigBones; ++i) {
+        rigSlotMapping_[i] = static_cast<int>(i);
+    }
+
+    bound_ = true;
+    return true;
+}
+
+void GltfAnimPlayer::setRigSlotMapping(std::vector<int> slotByJointOrNode) {
+    rigSlotMapping_ = std::move(slotByJointOrNode);
+}
+
+float GltfAnimPlayer::clipDuration(int clipIndex) const noexcept {
+    if (clipIndex < 0 || static_cast<size_t>(clipIndex) >= clips_.size()) return 0.0f;
+    return clips_[static_cast<size_t>(clipIndex)].durationSec;
+}
+
+std::string GltfAnimPlayer::clipName(int clipIndex) const {
+    if (clipIndex < 0 || static_cast<size_t>(clipIndex) >= clips_.size()) return {};
+    return clips_[static_cast<size_t>(clipIndex)].name;
+}
+
+AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) const {
+    AnimSamplePose pose;
+    for (uint32_t b = 0; b < kMaxRigBones; ++b) {
+        pose.rigLocalMatrices[b]  = Mat4::identity();
+        pose.rigGlobalMatrices[b] = Mat4::identity();
+        pose.rigSkinMatrices[b]   = Mat4::identity();
+    }
+    if (!bound_) return pose;
+    if (clipIndex < -1) return pose;
+    if (clipIndex >= 0 && static_cast<size_t>(clipIndex) >= clips_.size()) return pose;
+
+    const size_t nNodes = nodes_.size();
+    pose.nodeLocalMatrices.resize(nNodes, Mat4::identity());
+    pose.nodeGlobalMatrices.resize(nNodes, Mat4::identity());
+
+    std::vector<Vec3> curT(nNodes);
+    std::vector<Quat> curR(nNodes);
+    std::vector<Vec3> curS(nNodes);
+    std::vector<uint8_t> animated(nNodes, 0u);
+
+    for (size_t i = 0; i < nNodes; ++i) {
+        curT[i] = nodes_[i].localTranslation;
+        curR[i] = detNormalizeQuat(nodes_[i].localRotation);
+        curS[i] = nodes_[i].localScale;
+    }
+
+    float sampledT = 0.0f;
+    if (clipIndex >= 0 && static_cast<size_t>(clipIndex) < clips_.size()) {
+        const auto& clip = clips_[static_cast<size_t>(clipIndex)];
+        sampledT = wrapTimeDeterministic(timeSec, clip.durationSec, loop);
+        for (const auto& ch : clip.channels) {
+            if (ch.targetNode < 0 || static_cast<size_t>(ch.targetNode) >= nNodes) continue;
+            const size_t ni = static_cast<size_t>(ch.targetNode);
+            if (sampleChannelDeterministic(ch, sampledT, curT[ni], curR[ni], curS[ni])) {
+                animated[ni] = 1u;
+            }
+        }
+    }
+
+    // Compute local matrices (animated nodes via deterministic TRS; unanimated preserve exact localMatrix)
+    for (size_t i = 0; i < nNodes; ++i) {
+        if (animated[i] != 0u) {
+            pose.nodeLocalMatrices[i] = detMat4FromTRS(curT[i], curR[i], curS[i]);
+        } else {
+            Mat4 lm = nodes_[i].localMatrix;
+            for (int k = 0; k < 16; ++k) lm.m[k] = canonicalizeZero(lm.m[k]);
+            pose.nodeLocalMatrices[i] = lm;
+        }
+    }
+
+    // Compute global matrices in guaranteed parent-before-child topological order
+    for (int idx : topoOrder_) {
+        const size_t i = static_cast<size_t>(idx);
+        const int p = nodes_[i].parentIndex;
+        if (p >= 0 && static_cast<size_t>(p) < nNodes) {
+            pose.nodeGlobalMatrices[i] = detMat4Mul(pose.nodeGlobalMatrices[static_cast<size_t>(p)],
+                                                    pose.nodeLocalMatrices[i]);
+        } else {
+            pose.nodeGlobalMatrices[i] = pose.nodeLocalMatrices[i];
+        }
+    }
+
+    // Compute skinning matrices & populate AE-RIG-26 / 32-bone fixed slots
+    uint32_t maxSlotPlusOne = 0u;
+    if (hasSkin_) {
+        const size_t nJ = skin_.jointNodeIndices.size();
+        pose.skinMatrices.resize(nJ, Mat4::identity());
+        for (size_t j = 0; j < nJ; ++j) {
+            const int jNode = skin_.jointNodeIndices[j];
+            if (jNode < 0 || static_cast<size_t>(jNode) >= nNodes) continue;
+            const Mat4& glob = pose.nodeGlobalMatrices[static_cast<size_t>(jNode)];
+            const Mat4& loc  = pose.nodeLocalMatrices[static_cast<size_t>(jNode)];
+            const Mat4 ibm   = (j < skin_.inverseBindMatrices.size())
+                ? skin_.inverseBindMatrices[j]
+                : Mat4::identity();
+            const Mat4 skinM = detMat4Mul(glob, ibm);
+            pose.skinMatrices[j] = skinM;
+
+            if (j < rigSlotMapping_.size()) {
+                const int slot = rigSlotMapping_[j];
+                if (slot >= 0 && static_cast<uint32_t>(slot) < kMaxRigBones) {
+                    const size_t s = static_cast<size_t>(slot);
+                    pose.rigLocalMatrices[s]  = loc;
+                    pose.rigGlobalMatrices[s] = glob;
+                    pose.rigSkinMatrices[s]   = skinM;
+                    if (static_cast<uint32_t>(slot) + 1u > maxSlotPlusOne) {
+                        maxSlotPlusOne = static_cast<uint32_t>(slot) + 1u;
+                    }
+                }
+            }
+        }
+    } else {
+        // Unskinned node-animated GLB (e.g. InterpolationTest.glb): expose nodes in AE-RIG-26/32 slots
+        for (size_t i = 0; i < nNodes && i < rigSlotMapping_.size(); ++i) {
+            const int slot = rigSlotMapping_[i];
+            if (slot >= 0 && static_cast<uint32_t>(slot) < kMaxRigBones) {
+                const size_t s = static_cast<size_t>(slot);
+                pose.rigLocalMatrices[s]  = pose.nodeLocalMatrices[i];
+                pose.rigGlobalMatrices[s] = pose.nodeGlobalMatrices[i];
+                pose.rigSkinMatrices[s]   = pose.nodeGlobalMatrices[i];
+                if (static_cast<uint32_t>(slot) + 1u > maxSlotPlusOne) {
+                    maxSlotPlusOne = static_cast<uint32_t>(slot) + 1u;
+                }
+            }
+        }
+    }
+
+    pose.valid           = true;
+    pose.clipIndex       = clipIndex;
+    pose.sampledTimeSec  = sampledT;
+    pose.activeBoneCount = maxSlotPlusOne;
+    pose.poseHashXxh3    = computePoseHash(pose);
+    return pose;
+}
+
+uint64_t GltfAnimPlayer::computePoseHash(const AnimSamplePose& pose) noexcept {
+    std::vector<uint8_t> buf;
+    buf.reserve(4096u);
+    ae::core::LeWriter w(buf);
+
+    auto writeMat = [&](const Mat4& m) {
+        for (int i = 0; i < 16; ++i) {
+            w.write_f32(canonicalizeZero(m.m[i]));
+        }
+    };
+
+    w.write_i32(pose.clipIndex);
+    w.write_f32(canonicalizeZero(pose.sampledTimeSec));
+    w.write_u32(pose.activeBoneCount);
+
+    w.write_u32(static_cast<uint32_t>(pose.nodeLocalMatrices.size()));
+    for (const auto& m : pose.nodeLocalMatrices) writeMat(m);
+
+    w.write_u32(static_cast<uint32_t>(pose.nodeGlobalMatrices.size()));
+    for (const auto& m : pose.nodeGlobalMatrices) writeMat(m);
+
+    w.write_u32(static_cast<uint32_t>(pose.skinMatrices.size()));
+    for (const auto& m : pose.skinMatrices) writeMat(m);
+
+    for (uint32_t b = 0; b < kMaxRigBones; ++b) {
+        writeMat(pose.rigLocalMatrices[b]);
+        writeMat(pose.rigGlobalMatrices[b]);
+        writeMat(pose.rigSkinMatrices[b]);
+    }
+
+    return ae::core::xxh3_64(buf.data(), buf.size(), 0x414E494D504F5345ULL);
+}
+
+} // namespace ae::geo

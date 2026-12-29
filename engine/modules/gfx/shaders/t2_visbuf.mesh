@@ -1,0 +1,81 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_visbuf.mesh
+// Mesh Shader consuming the EXACT SAME unified 64-byte ReifyVertex buffer as T1!
+// Supports instanced sharing of meshlet topology across 100 uniquely GPU-skinned actors via inst.vertex_offset.
+
+layout(local_size_x = 64) in;
+layout(triangles, max_vertices = 64, max_primitives = 124) out;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(std430, set = 0, binding = 2) readonly buffer InstancesBuf {
+    T2InstanceGpu instances[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer MeshletsBuf {
+    T2MeshletGpu meshlets[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer UnifiedVertsBuf {
+    ReifyVertexGpu vertices[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer MeshletVertsBuf {
+    uint meshletVerts[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer MeshletTrisBuf {
+    uint meshletTris[];
+};
+
+struct TaskPayload {
+    uint instance_ids[32];
+    uint local_meshlets[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+layout(location = 0) perprimitiveEXT flat out uint outVisId[];
+layout(location = 1) out vec2 outUv[];
+layout(location = 2) perprimitiveEXT flat out uint outMatIdx[];
+layout(location = 3) perprimitiveEXT flat out vec4 outInstTint[];
+
+uint unpack_tri_byte(uint base_word, uint byte_idx) {
+    uint word = meshletTris[base_word + (byte_idx >> 2u)];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint inst_id  = payload.instance_ids[gl_WorkGroupID.x];
+    uint local_ml = payload.local_meshlets[gl_WorkGroupID.x];
+
+    T2InstanceGpu inst = instances[inst_id];
+    T2MeshletGpu  ml   = meshlets[inst.meshlet_offset + local_ml];
+
+    SetMeshOutputsEXT(ml.vertex_count, ml.tri_count);
+
+    mat4 mvp = ubo.view_proj * inst.model;
+
+    if (tid < ml.vertex_count) {
+        uint local_v = meshletVerts[ml.vertex_offset + tid];
+        ReifyVertexGpu rv = vertices[inst.vertex_offset + local_v];
+        gl_MeshVerticesEXT[tid].gl_Position = mvp * vec4(rv.pos_u.xyz, 1.0);
+        outUv[tid] = vec2(rv.pos_u.w, rv.norm_v.w);
+    }
+
+    uint global_inst_ml_plus1 = (inst.global_meshlet_base + local_ml) + 1u;
+    for (uint p = tid; p < ml.tri_count; p += 64u) {
+        uint i0 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 0u);
+        uint i1 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 1u);
+        uint i2 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 2u);
+        uint lv0 = meshletVerts[ml.vertex_offset + i0];
+        uint v_mat = vertices[inst.vertex_offset + lv0].material_index;
+        uint eff_mat = (inst.material_override != T1_INVALID_INDEX) ? inst.material_override : v_mat;
+        gl_PrimitiveTriangleIndicesEXT[p] = uvec3(i0, i1, i2);
+        outVisId[p]    = (global_inst_ml_plus1 << 7u) | (p & 0x7Fu);
+        outMatIdx[p]   = eff_mat;
+        outInstTint[p] = inst.color_tint;
+    }
+}

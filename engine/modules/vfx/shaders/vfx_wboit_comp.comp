@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vfx_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    VfxFrameUboGpu ubo;
+};
+layout(set = 0, binding = 1) uniform sampler2D uDecalColor;
+layout(set = 0, binding = 2) uniform sampler2D uDecalRough;
+layout(set = 0, binding = 3) uniform sampler2D uWboitAccum;
+layout(set = 0, binding = 4) uniform sampler2D uWboitReveal;
+layout(rgba8, set = 0, binding = 5) uniform image2D uColorOut;
+#ifdef AE_INSPECT
+layout(r32ui, set = 0, binding = 6) readonly  uniform uimage2D uVfxFrontId;
+layout(r32ui, set = 0, binding = 7) writeonly uniform uimage2D uTransPackedId;
+#endif
+
+// Exact IEC 61966-2-1 piecewise sRGB <-> Linear transfer functions
+vec3 srgb_to_linear(vec3 c) {
+    c = max(c, vec3(0.0));
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + vec3(0.055)) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), c));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - vec3(0.055);
+    return mix(lo, hi, step(vec3(0.0031308), c));
+}
+
+// Smooth ACES filmic shoulder for high-energy HDR VFX sparks/flames/ribbons
+vec3 vfx_aces_tonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.dims_flags.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 base_srgb = imageLoad(uColorOut, px);
+    vec3 base_lin  = srgb_to_linear(base_srgb.rgb);
+
+    // 1. Apply Reversed-Z Projected Decal composite in linear HDR (roughness_mod evaluated physically in vfx_decal.frag)
+    vec4 decal = texelFetch(uDecalColor, px, 0);
+    if (decal.a > 1e-4) {
+        float cov = clamp(decal.a, 0.0, 1.0);
+        base_lin = base_lin * (1.0 - cov) + decal.rgb;
+    }
+
+    // 2. Order-Independent Weighted Blended OIT Composite (McGuire & Bavoil)
+    //    log_reveal stores sum(-ln(1 - alpha_i)), so exp(-log_reveal) == prod(1 - alpha_i)
+    vec4  accum      = texelFetch(uWboitAccum, px, 0);
+    float log_reveal = max(texelFetch(uWboitReveal, px, 0).r, 0.0);
+    float reveal     = clamp(exp(-min(log_reveal, 32.0)), 0.0, 1.0);
+    float total_a    = clamp(1.0 - reveal, 0.0, 1.0);
+
+    vec3 out_lin = base_lin;
+    if (total_a > 1e-4 && accum.a > 1e-5) {
+        vec3 avg_hdr = accum.rgb / max(accum.a, 1e-4);
+        // Soft highlight compression for HDR flames/ribbons while preserving rich midtone smoke
+        vec3 avg_mapped = mix(avg_hdr, vfx_aces_tonemap(avg_hdr), smoothstep(0.65, 1.8, max(avg_hdr.r, max(avg_hdr.g, avg_hdr.b))));
+        out_lin = base_lin * reveal + avg_mapped * total_a;
+    }
+
+    // Guard against any non-finite arithmetic
+    if (any(isnan(out_lin)) || any(isinf(out_lin))) out_lin = base_lin;
+
+    imageStore(uColorOut, px, vec4(linear_to_srgb(out_lin), 1.0));
+
+#ifdef AE_INSPECT
+    uint front_key = imageLoad(uVfxFrontId, px).r;
+    if (front_key != 0u) {
+        uint slot = (front_key & 0xFFFFu) - 1u;
+        uint draw_idx = ubo.dims_flags.z + slot;
+        uint packed = (draw_idx + 1u) & 0x7FFFFFFFu;
+        imageStore(uTransPackedId, px, uvec4(packed, 0u, 0u, 0u));
+    }
+#endif
+}

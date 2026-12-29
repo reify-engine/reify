@@ -1,0 +1,125 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_froxel_inject.comp
+// 160x90x64 Froxel Volumetric Fog & Light-Shaft Single-Scattering Injection.
+// 100% data-driven density, scattering, anisotropy, and dynamic light parameters from UBO!
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 2) uniform accelerationStructureEXT uTlas;
+layout(std430, set = 0, binding = 3) readonly buffer LightBuf {
+    T1LightGpu lights[];
+};
+layout(rgba16f, set = 0, binding = 4) writeonly uniform image3D uFroxelScatter;
+
+bool trace_vol_vis(vec3 origin, vec3 dir, float t_max) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, uTlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0x01u,
+        origin, 0.02, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec3 fid   = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 fdims = ivec3(tier.froxel_dims.xyz);
+    if (fid.x >= fdims.x || fid.y >= fdims.y || fid.z >= fdims.z) return;
+
+    float base_scatter = max(tier.vol_params.x, 0.0);
+    float base_fog     = max(ubo.fog_color_density.a, 0.0);
+    if (base_scatter <= 1e-6 && base_fog <= 1e-6) {
+        imageStore(uFroxelScatter, fid, vec4(0.0));
+        return;
+    }
+
+    float z_near = max(tier.proj_params.x, 0.1);
+    float z_max  = max(tier.vol_params.z, z_near + 5.0);
+    float aniso  = clamp(tier.vol_params.y, -0.85, 0.85);
+
+    // Deterministic sub-slice jitter eliminates depth banding
+    uint  frame_slot = (tier.tier_flags.w != 0u) ? 0u : (tier.hiz_dims.w & 15u);
+    uint  h          = t3_pcg(uint(fid.x) * 73856093u ^ uint(fid.y) * 19349663u ^ uint(fid.z) * 83492791u ^ frame_slot);
+    float jitter     = float(h & 0xFFFFu) / 65536.0;
+
+    float view_z = t3_slice_to_z(float(fid.z) + jitter, z_near, z_max, float(fdims.z));
+    vec2  uv     = (vec2(fid.xy) + 0.5) / vec2(fdims.xy);
+
+    // Reconstruct world-space ray direction from camera through froxel center
+    vec3 far_wp = t3_reconstruct_world_pos(uv, 0.0001, ubo.inv_view_proj);
+    vec3 ray_d  = normalize(far_wp - ubo.cam_pos.xyz);
+    // Align linear view_z along camera forward axis
+    vec3 cam_fwd = normalize(vec3(-ubo.view[0][2], -ubo.view[1][2], -ubo.view[2][2]));
+    float cos_fwd = max(dot(ray_d, cam_fwd), 0.15);
+    vec3 wp = ubo.cam_pos.xyz + ray_d * (view_z / cos_fwd);
+
+    // Data-driven atmospheric density: height falloff & 3D turbulence are strictly parameterized (zero when unset)
+    float h_falloff = (tier.vol_extra.x > 1e-5)
+        ? exp(-max(wp.y - tier.vol_extra.z, 0.0) * tier.vol_extra.x)
+        : 1.0;
+    float turb = (tier.vol_extra.y > 1e-5)
+        ? max(1.0 + (t1_vnoise(wp * 0.18 + vec3(0.0, ubo.cam_pos.w * 0.02, 0.0)) - 0.5) * 2.0 * tier.vol_extra.y, 0.0)
+        : 1.0;
+    float density = (base_scatter + base_fog * 0.65) * h_falloff * turb;
+
+    vec3 in_scatter = ubo.fog_color_density.rgb * (density * 0.55);
+
+    float sun_vol = max(tier.vol_extra.w, 0.0);
+    if (sun_vol > 1e-5 && ubo.sun_dir.w > 1e-6) {
+        vec3 Lsun = normalize(ubo.sun_dir.xyz);
+        bool sun_vis = (ubo.flags_pad.x != 0u) ? trace_vol_vis(wp, Lsun, z_max) : true;
+        if (sun_vis) {
+            float phase = t3_hg_phase(dot(ray_d, Lsun), aniso);
+            in_scatter += ubo.sun_color.rgb * (ubo.sun_dir.w * sun_vol * phase * density * 2.8);
+        }
+    }
+
+    // Dynamic lights volumetric scattering (secondary directional + all local point/spot/area lights)
+    uint lc = min(ubo.dims_counts.z, T1_MAX_LIGHTS);
+    bool seen_primary_dir = false;
+    for (uint li = 0u; li < lc; ++li) {
+        T1LightGpu lg = lights[li];
+        if (lg.light_type == 0u) {
+            if (!seen_primary_dir) { seen_primary_dir = true; continue; }
+            float l_vol = lg.area_dims.z;
+            if (l_vol <= 1e-5 || lg.color_intensity.w <= 1e-6) continue;
+            float dl = length(lg.dir_range.xyz);
+            vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+            float phase = t3_hg_phase(dot(ray_d, Ldir), aniso);
+            in_scatter += lg.color_intensity.rgb * (lg.color_intensity.w * l_vol * phase * density * 2.8);
+            continue;
+        }
+        float l_vol = lg.area_dims.z;
+        if (l_vol <= 1e-5 || lg.color_intensity.w <= 1e-6) continue;
+        vec3  to_l = lg.pos_radius.xyz - wp;
+        float d2   = dot(to_l, to_l);
+        float r    = max(lg.dir_range.w, 0.1);
+        if (d2 < r * r) {
+            float d   = sqrt(max(d2, 1e-4));
+            vec3  L   = to_l / d;
+            float sr  = max(lg.pos_radius.w, 0.0);
+            float att = t1_range_window(d, r) / max(d2, max(sr * sr, 1e-4));
+            if (lg.light_type == 2u) {
+                float cd = dot(-L, normalize(lg.dir_range.xyz));
+                float sp = clamp((cd - lg.cos_outer) / max(lg.cos_inner - lg.cos_outer, 1e-4), 0.0, 1.0);
+                att *= sp * sp;
+            }
+            float phase = t3_hg_phase(dot(ray_d, L), aniso * 0.7);
+            in_scatter += lg.color_intensity.rgb * (lg.color_intensity.w * l_vol * att * phase * density * 3.5);
+        }
+    }
+
+    float extinction = density * 1.15;
+    imageStore(uFroxelScatter, fid, vec4(min(in_scatter, vec3(8.0)), extinction));
+}

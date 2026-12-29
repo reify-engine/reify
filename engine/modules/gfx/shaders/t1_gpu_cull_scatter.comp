@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_gpu_cull_scatter.comp
+// Scatters visible instance slot indices into per-mesh contiguous ranges in visibleMainIndices / visibleShadowIndices.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 1) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer VisMaskBuf {
+    uint visMasks[];
+};
+layout(std430, set = 0, binding = 5) buffer MeshBucketsBuf {
+    uvec4 meshBuckets[]; // x=mainCursor, y=shadowCursor, z=mainOff, w=shadowOff
+};
+layout(std430, set = 0, binding = 6) readonly buffer IndirectMainBuf {
+    DrawIndexedIndirectCmd indirectMain[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer IndirectShadowBuf {
+    DrawIndexedIndirectCmd indirectShadow[];
+};
+layout(std430, set = 0, binding = 8) readonly buffer CullControlBuf {
+    uint  draw_main_count;
+    uint  draw_shadow_count;
+    uint  pad0;
+    uint  pad1;
+    uvec4 sort_main_cmd;
+    uvec4 sort_shadow_cmd;
+    uvec4 skin_cmd;
+};
+layout(std430, set = 0, binding = 9) writeonly buffer VisibleMainBuf {
+    uint visibleMainIndices[];
+};
+layout(std430, set = 0, binding = 10) writeonly buffer VisibleShadowBuf {
+    uint visibleShadowIndices[];
+};
+layout(std430, set = 0, binding = 11) readonly buffer SkinSlotMeshMapBuf {
+    uint skinSlotToMesh[];
+};
+layout(std430, set = 0, binding = 12) readonly buffer SkinSlotPoseBuf {
+    uint skinSlotPose[];
+};
+layout(std430, set = 0, binding = 13) readonly buffer SkinJobsBuf {
+    AeGpuSkinJobGpu skinJobs[];
+};
+layout(std430, set = 0, binding = 14) readonly buffer CullStatsBuf {
+    AeGpuCullStatsGpu stats;
+};
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= cull.instance_count) return;
+
+    uint mask = visMasks[slot];
+    if ((mask & 3u) == 0u) return;
+
+    uint mid = sceneMetas[slot].mesh_id;
+    if ((mask & 1u) != 0u) {
+        uint pos = meshBuckets[mid].z + atomicAdd(meshBuckets[mid].x, 1u);
+        visibleMainIndices[pos] = slot;
+    }
+    if ((mask & 2u) != 0u) {
+        uint pos = meshBuckets[mid].w + atomicAdd(meshBuckets[mid].y, 1u);
+        visibleShadowIndices[pos] = slot;
+    }
+}

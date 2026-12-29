@@ -1,0 +1,148 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba8, set = 0, binding = 0) uniform image2D uTarget;
+layout(set = 0, binding = 1) uniform sampler2D uFontAtlas;
+
+layout(std140, set = 0, binding = 2) uniform HudHeaderUbo {
+    uint  width;
+    uint  height;
+    uint  panel_count;
+    uint  glyph_count;
+    float scale;
+    float heading_rad;
+    float bar_metric_0;
+    float bar_metric_1;
+} hud;
+
+struct HudPanel {
+    vec4 rect;      // x, y, w, h
+    vec4 bg_rgba;
+    vec4 rim_rgba;
+    uint glyph_start;
+    uint glyph_count;
+    uint kind;
+    float bar_fill;
+};
+
+struct HudGlyph {
+    vec4 dst_rect;
+    vec4 uv_rect;
+    vec4 color_rgba;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer PanelsBuf {
+    HudPanel panels[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer GlyphsBuf {
+    HudGlyph glyphs[];
+};
+
+float sdChamferBox(vec2 p, vec2 b, float c) {
+    vec2 q = abs(p) - b;
+    float dBox = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    float dOct = (abs(p.x) + abs(p.y) - (b.x + b.y - c)) * 0.70710678;
+    return max(dBox, dOct);
+}
+
+vec4 blendOver(vec4 dst, vec4 src) {
+    float a = src.a;
+    return vec4(src.rgb * a + dst.rgb * (1.0 - a), 1.0);
+}
+
+void main() {
+    ivec2 ipx = ivec2(gl_GlobalInvocationID.xy);
+    if (ipx.x >= int(hud.width) || ipx.y >= int(hud.height)) return;
+
+    vec2 px = vec2(ipx) + 0.5;
+    float pad = 6.0 * hud.scale;
+
+    // Fast panel bounding-box early-out (>88% of screen pixels exit immediately without touching imageLoad/imageStore!)
+    int hit_panel = -1;
+    for (uint i = 0u; i < hud.panel_count; ++i) {
+        vec4 r = panels[i].rect;
+        if (px.x >= r.x - pad && px.x <= r.x + r.z + pad &&
+            px.y >= r.y - pad && px.y <= r.y + r.w + pad) {
+            hit_panel = int(i);
+            break;
+        }
+    }
+    if (hit_panel < 0) return;
+
+    HudPanel p = panels[hit_panel];
+    vec4 dst = imageLoad(uTarget, ipx);
+
+    vec2 center = p.rect.xy + 0.5 * p.rect.zw;
+    vec2 halfSz = 0.5 * p.rect.zw;
+    vec2 lp = px - center;
+
+    if (p.kind == 2u) {
+        // Circular tactical compass radar
+        float rad = min(halfSz.x, halfSz.y) - 3.0 * hud.scale;
+        float rlen = length(lp);
+        float disc = 1.0 - smoothstep(rad - 1.0, rad + 1.0, rlen);
+        if (disc > 0.001) {
+            vec3 bgc = mix(p.bg_rgba.rgb, p.bg_rgba.rgb * 1.4, 1.0 - clamp(rlen / rad, 0.0, 1.0));
+            // Concentric radar ring + crosshairs
+            float ring = 1.0 - smoothstep(0.6, 1.6, abs(rlen - rad * 0.55));
+            float crossH = 1.0 - smoothstep(0.6, 1.5, min(abs(lp.x), abs(lp.y)));
+            bgc += vec3(0.18, 0.42, 0.40) * (ring * 0.45 + crossH * 0.25);
+            dst = blendOver(dst, vec4(bgc, p.bg_rgba.a * disc));
+            // Heading needle
+            float ca = cos(hud.heading_rad), sa = sin(hud.heading_rad);
+            vec2 rlp = vec2(lp.x * ca - lp.y * sa, lp.x * sa + lp.y * ca);
+            float tri = max(abs(rlp.x) - (rad * 0.26) * clamp(1.0 - (rlp.y + rad * 0.25) / (rad * 0.55), 0.0, 1.0),
+                            max(-rlp.y - rad * 0.30, rlp.y - rad * 0.22));
+            float pm = 1.0 - smoothstep(-0.7, 0.7, tri);
+            dst = blendOver(dst, vec4(0.42, 0.96, 0.88, pm));
+        }
+        float bezel = 1.0 - smoothstep(1.2 * hud.scale, 2.5 * hud.scale, abs(rlen - rad));
+        dst = blendOver(dst, vec4(p.rim_rgba.rgb, bezel * p.rim_rgba.a));
+    } else {
+        // Chamfered obsidian metallic panel + gold bevel rim
+        float d = sdChamferBox(lp, halfSz, 10.0 * hud.scale);
+        if (d > -1.0 && d < 6.0 * hud.scale) {
+            float sh = exp(-max(d, 0.0) * 0.45) * 0.45;
+            dst = blendOver(dst, vec4(0.01, 0.012, 0.018, sh));
+        }
+        float fillM = 1.0 - smoothstep(-0.7, 0.7, d);
+        if (fillM > 0.001) {
+            dst = blendOver(dst, vec4(p.bg_rgba.rgb, p.bg_rgba.a * fillM));
+            if (p.kind == 1u) {
+                // Culling efficiency gauge bar inside bottom half of panel
+                vec2 bmin = p.rect.xy + vec2(16.0, 38.0) * hud.scale;
+                vec2 bsz  = vec2(p.rect.z - 32.0 * hud.scale, 16.0 * hud.scale);
+                if (px.x >= bmin.x && px.x <= bmin.x + bsz.x && px.y >= bmin.y && px.y <= bmin.y + bsz.y) {
+                    float u = (px.x - bmin.x) / max(bsz.x, 1.0);
+                    vec3 barc = (u <= p.bar_fill)
+                                    ? mix(vec3(0.12, 0.62, 0.65), vec3(0.38, 0.96, 0.86), u)
+                                    : vec3(0.08, 0.09, 0.12);
+                    dst = vec4(barc, 1.0);
+                }
+            }
+        }
+        float rimW = 1.5 * hud.scale;
+        float rimM = 1.0 - smoothstep(rimW - 0.6, rimW + 0.6, abs(d));
+        if (rimM > 0.001) {
+            dst = blendOver(dst, vec4(p.rim_rgba.rgb, p.rim_rgba.a * rimM));
+        }
+    }
+
+    // Panel-binned SDF glyph pass (checks ONLY glyphs belonging to this panel!)
+    uint gEnd = p.glyph_start + p.glyph_count;
+    for (uint g = p.glyph_start; g < gEnd; ++g) {
+        vec4 r = glyphs[g].dst_rect;
+        if (px.x < r.x || px.x > r.x + r.z || px.y < r.y || px.y > r.y + r.w) continue;
+        vec2 luv = (px - r.xy) / max(r.zw, vec2(1.0));
+        vec4 uvr = glyphs[g].uv_rect;
+        float sdf = texture(uFontAtlas, mix(uvr.xy, uvr.zw, luv)).r;
+        float aa = clamp(1.1 / max(r.z, 8.0), 0.02, 0.09);
+        float a = smoothstep(0.49 - aa, 0.49 + aa, sdf) * glyphs[g].color_rgba.a;
+        if (a > 0.005) {
+            dst = blendOver(dst, vec4(glyphs[g].color_rgba.rgb, a));
+        }
+    }
+
+    imageStore(uTarget, ipx, clamp(dst, 0.0, 1.0));
+}

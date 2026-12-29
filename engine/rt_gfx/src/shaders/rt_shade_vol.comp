@@ -1,0 +1,492 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "materials.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform ShadePC {
+    int giReadFromPing; // 1 = read giPing, 0 = read giPong
+} pc;
+
+vec3 evaluateSky(vec3 dir) {
+    float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(ubo.skyHorizon.rgb, ubo.skyZenith.rgb, pow(t, 0.65));
+}
+
+vec3 evalGGX(vec3 N, vec3 V, vec3 L, vec3 albedo, float roughness, float metallic) {
+    float ndl = max(dot(N, L), 0.0);
+    float ndv = max(dot(N, V), 0.001);
+    if (ndl <= 0.0) return vec3(0.0);
+
+    vec3 H = normalize(V + L);
+    float ndh = max(dot(N, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+
+    float a = max(0.04, roughness * roughness);
+    float a2 = a * a;
+    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * denom * denom + 1e-6);
+
+    float k = (roughness + 1.0);
+    k = (k * k) * 0.125;
+    float gv = ndv / (ndv * (1.0 - k) + k);
+    float gl = ndl / (ndl * (1.0 - k) + k);
+    float G = gv * gl;
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = F0 + (1.0 - F0) * pow(clamp(1.0 - vdh, 0.0, 1.0), 5.0);
+
+    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo * INV_PI + spec) * ndl;
+}
+
+vec3 evaluateDirectLighting(vec3 pos, vec3 N, vec3 V, vec3 albedo, float roughness, float metallic,
+                            uint shadowSamples, vec2 blueShift, uint frameSlot, inout uint rng) {
+    vec3 total = vec3(0.0);
+    uint lightCount = ubo.counts.z;
+    float zFar = max(ubo.liquidScatter.w, 1.0);
+    for (uint i = 0u; i < lightCount; ++i) {
+        Light L = lights[i];
+        if (L.type == 2u) {
+            // LIGHT_AREA_RECT: stochastic stratified rectangular area light evaluation
+            vec3 lightN = (dot(L.dir, L.dir) > 1e-6) ? normalize(L.dir) : vec3(0.0, -1.0, 0.0);
+            bool oneSided = (dot(L.dir, L.dir) > 1e-6);
+            vec3 uAxis, vAxis;
+            buildOrthonormalBasis(lightN, uAxis, vAxis);
+            vec2 halfExt = max(L.areaSize, vec2(0.01));
+            float area = 4.0 * halfExt.x * halfExt.y;
+            uint samples = (shadowSamples > 0u) ? shadowSamples : 1u;
+            vec3 areaAccum = vec3(0.0);
+            for (uint s = 0u; s < samples; ++s) {
+                vec3 samplePos;
+                if (samples == 1u) {
+                    vec3 rel = pos - L.pos;
+                    vec2 cl = vec2(clamp(dot(rel, uAxis), -halfExt.x, halfExt.x),
+                                   clamp(dot(rel, vAxis), -halfExt.y, halfExt.y));
+                    samplePos = L.pos + uAxis * cl.x + vAxis * cl.y;
+                } else {
+                    vec2 r2 = sampleR2(frameSlot * samples + s + i * 19u, blueShift);
+                    vec2 uv = (r2 * 2.0 - 1.0) * halfExt;
+                    samplePos = L.pos + uAxis * uv.x + vAxis * uv.y;
+                }
+                vec3 diff = samplePos - pos;
+                float sDist = length(diff);
+                if ((L.range > 0.0 && sDist > L.range) || sDist < 0.001) continue;
+                vec3 toS = diff / sDist;
+                if (dot(N, toS) <= 0.0) continue;
+                float cosL = oneSided ? max(dot(-toS, lightN), 0.0) : abs(dot(-toS, lightN));
+                if (cosL <= 1e-4) continue;
+                float atten = computePhysicalAttenuation(sDist, L.range, max(L.radius, 0.05)) * cosL * area;
+                if (atten <= 1e-6) continue;
+                float vis = traceShadowVisibility(pos + N * 0.025, toS, sDist);
+                if (vis > 0.0) {
+                    vec3 brdf = evalGGX(N, V, toS, albedo, roughness, metallic);
+                    areaAccum += brdf * L.color * L.intensity * atten * vis;
+                }
+            }
+            total += areaAccum / float(samples);
+            continue;
+        }
+
+        vec3 baseToL;
+        float baseDist;
+        float atten = 1.0;
+        if (L.type == 3u) {
+            baseToL = normalize(-L.dir);
+            baseDist = zFar;
+        } else {
+            vec3 diff = L.pos - pos;
+            baseDist = length(diff);
+            if ((L.range > 0.0 && baseDist > L.range) || baseDist < 0.001) continue;
+            baseToL = diff / baseDist;
+            atten = computePhysicalAttenuation(baseDist, L.range, L.radius);
+            if (L.type == 1u) {
+                float cd = dot(-baseToL, normalize(L.dir));
+                float spot = smoothstep(L.cosOuter, L.cosInner, cd);
+                atten *= spot * spot;
+            }
+        }
+        if (atten <= 1e-6 || dot(N, baseToL) <= 0.0) continue;
+
+        vec3 brdf = evalGGX(N, V, baseToL, albedo, roughness, metallic);
+        vec3 tAxis, bAxis;
+        buildOrthonormalBasis(baseToL, tAxis, bAxis);
+
+        uint samples = (L.radius > 0.01 && shadowSamples > 0u) ? shadowSamples : 1u;
+        float visSum = 0.0;
+        for (uint s = 0u; s < samples; ++s) {
+            vec3 jitterDir = baseToL;
+            float sDist = baseDist;
+            if (shadowSamples > 0u && L.radius > 0.01) {
+                vec2 r2 = sampleR2(frameSlot * samples + s + i * 13u, blueShift);
+                float r = sqrt(r2.x);
+                float ang = 2.0 * PI * r2.y;
+                if (L.type == 3u) {
+                    jitterDir = normalize(baseToL + (tAxis * cos(ang) + bAxis * sin(ang)) * (L.radius * r * 0.06));
+                } else {
+                    vec3 samplePos = L.pos + (tAxis * cos(ang) + bAxis * sin(ang)) * (L.radius * r);
+                    vec3 d = samplePos - pos;
+                    sDist = length(d);
+                    jitterDir = d / max(sDist, 0.001);
+                }
+            }
+            visSum += traceShadowVisibility(pos + N * 0.025, jitterDir, sDist);
+        }
+        float vis = visSum / float(samples);
+        total += brdf * L.color * L.intensity * atten * vis;
+    }
+    return total;
+}
+
+vec3 shadeSecondaryHit(HitSurface sh, vec3 rd, float timeSec, vec2 blueShift, uint frameSlot, inout uint rng) {
+    if (!sh.hit) return evaluateSky(rd);
+    PbrMaterialDesc smd = fetchMaterialDesc(sh.matId);
+    PbrMaterial m = evaluateProceduralMaterial(sh, timeSec);
+    if (smd.surfaceClass == SURFACE_EMISSIVE) return min(max(m.emissive, vec3(0.0)), vec3(65000.0));
+    if ((smd.flags & MAT_FLAG_UNLIT) != 0u) return min(max(m.albedo + m.emissive, vec3(0.0)), vec3(65000.0));
+    vec3 col = m.emissive + m.albedo * ubo.ambientColor.rgb;
+    col += evaluateDirectLighting(sh.pos, m.normal, -rd, m.albedo, m.roughness, m.metallic, 0u, blueShift, frameSlot, rng);
+    return min(max(col, vec3(0.0)), vec3(65000.0));
+}
+
+float phaseHG(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = 1.0 + g2 - 2.0 * g * cosTheta;
+    return (1.0 - g2) / (4.0 * PI * pow(max(denom, 0.001), 1.5));
+}
+
+vec3 evaluateVolumetrics(vec3 ro, vec3 rd, float maxT, float timeSec, vec2 blueShift, uint frameSlot) {
+    uint steps = max(8u, ubo.quality.z);
+    float marchDist = min(maxT, 48.0);
+    if (marchDist <= 0.05) return vec3(0.0);
+    float dt = marchDist / float(steps);
+    float jitter = fract(blueShift.x + float(frameSlot) * 0.61803398875);
+
+    vec3 accumLight = vec3(0.0);
+    float transmittance = 1.0;
+    uint lightCount = ubo.counts.z;
+    uint zoneCount = ubo.counts.w;
+
+    for (uint s = 0u; s < steps; ++s) {
+        float t = (float(s) + jitter) * dt;
+        if (t >= maxT) break;
+        vec3 p = ro + rd * t;
+
+        for (uint i = 0u; i < lightCount; ++i) {
+            Light L = lights[i];
+            if (L.volumetric <= 0.001) continue;
+            vec3 toLight = L.pos - p;
+            float dist = length(toLight);
+            if (dist > L.range || dist < 0.08) continue;
+            vec3 lDir = toLight / dist;
+
+            float cone = 1.0;
+            if (L.type == 1u) {
+                float cd = dot(-lDir, normalize(L.dir));
+                float rawCone = smoothstep(L.cosOuter, L.cosInner, cd);
+                cone = pow(rawCone, 1.85);
+                if (cone <= 0.001) continue;
+            }
+            float vis = traceShadowVisibility(p, lDir, dist);
+            if (vis <= 0.001) continue;
+
+            float atten = computePhysicalAttenuation(dist, L.range, max(L.radius, 0.1));
+            float swirl = 0.72 + 0.45 * fbm3D(p * 0.55 + vec3(timeSec * 1.4, -timeSec * 0.4, timeSec * 0.9));
+            float phase = mix(0.28, phaseHG(dot(rd, -lDir), 0.52), 0.65);
+            accumLight += transmittance * L.color * L.intensity * L.volumetric * cone * atten * vis * swirl * phase * dt;
+        }
+
+        for (uint z = 0u; z < zoneCount; ++z) {
+            VolumeZone Z = zones[z];
+            if (any(lessThan(p, Z.boxMin)) || any(greaterThan(p, Z.boxMax))) continue;
+
+            vec3 boxCenter = 0.5 * (Z.boxMin + Z.boxMax);
+            vec3 halfSize = max(vec3(0.01), 0.5 * (Z.boxMax - Z.boxMin));
+            vec3 rel = abs(p - boxCenter) / halfSize;
+            float edgeFade = smoothstep(1.0, 0.65, max(rel.x, rel.z));
+            float hFrac = clamp((p.y - Z.boxMin.y) / max(0.01, Z.boxMax.y - Z.boxMin.y), 0.0, 1.0);
+            vec3 np = p * Z.noiseScale + Z.flowDir * timeSec;
+            float n = fbm3D(np);
+            float hMask;
+            float wisp;
+            if (Z.style == 0u) {
+                // Style 0: low ground haze
+                hMask = exp(-hFrac * Z.heightFalloff);
+                wisp = smoothstep(0.24, 0.76, n);
+            } else if (Z.style == 1u) {
+                // Style 1: rising vapor wisps
+                hMask = sin(clamp(hFrac, 0.0, 1.0) * PI) * exp(-hFrac * Z.heightFalloff * 0.5);
+                wisp = smoothstep(0.36, 0.78, n);
+            } else {
+                // Style 2: ground mist / drifting particulate haze
+                float groundBand = exp(-hFrac * max(Z.heightFalloff, 1.5)) * smoothstep(1.0, 0.15, hFrac);
+                float grain = smoothstep(0.38, 0.85, noise3D(np * 3.2 + vec3(0.0, -timeSec * 0.3, 0.0)));
+                hMask = groundBand;
+                wisp = mix(smoothstep(0.20, 0.72, n), grain, 0.45);
+            }
+            float sigma = Z.density * edgeFade * hMask * wisp;
+            if (sigma <= 0.0005) continue;
+
+            vec3 localLight = Z.scatterColor * 0.35;
+            for (uint i = 0u; i < lightCount; ++i) {
+                Light L = lights[i];
+                if (L.type == 3u) continue;
+                vec3 d = L.pos - p;
+                float dist = length(d);
+                if (L.range > 0.0 && dist > L.range) continue;
+                float atten = computePhysicalAttenuation(dist, L.range, max(L.radius, 0.1));
+                localLight += L.color * L.intensity * atten * 0.42;
+            }
+            accumLight += transmittance * localLight * sigma * dt;
+            transmittance *= exp(-sigma * dt * 0.55);
+        }
+    }
+
+    // Data-driven 3D atmospheric drifting particulate streaks
+    if (ubo.miscParams.y > 0.01) {
+        float partStrength = ubo.miscParams.y;
+        for (int layer = 0; layer < 4; ++layer) {
+            float depth = 5.5 + float(layer) * 4.8;
+            if (depth >= maxT) continue;
+            vec3 sp = ro + rd * depth;
+            vec3 wind = vec3(-timeSec * (3.6 + float(layer) * 0.7),
+                              timeSec * (2.4 + float(layer) * 0.5),
+                             -timeSec * (1.8 + float(layer) * 0.4));
+            vec3 cellCoord = (sp + wind) * (1.55 + float(layer) * 0.35);
+            vec3 ci = floor(cellCoord);
+            vec3 cf = fract(cellCoord) - 0.5;
+            vec3 streak = vec3(cf.x * 0.55 + cf.y * 0.35, cf.y * 1.4 - cf.x * 0.5, cf.z);
+            float rnd = hash31(ci + vec3(float(layer) * 19.3));
+            if (rnd > 0.80) {
+                vec3 jitterOff = (vec3(hash31(ci + 1.1), hash31(ci + 2.7), hash31(ci + 5.3)) - 0.5) * 0.55;
+                float d = length(streak - jitterOff);
+                float flake = smoothstep(0.085, 0.018, d) * (0.55 + 0.45 * rnd);
+                accumLight += ubo.particleColor.rgb * flake * partStrength * (0.55 - 0.08 * float(layer));
+            }
+        }
+    }
+
+    return accumLight;
+}
+
+vec3 shadeSurfaceSample(vec3 pos, float hitT, vec3 N, float roughness, vec3 albedo, float metallic,
+                        vec3 emissive, uint matId, vec3 ro, vec3 rd, vec3 indirectIrr, float rtao,
+                        float timeSec, vec2 blueShift, uint frameSlot, inout uint rng) {
+    PbrMaterialDesc md = fetchMaterialDesc(matId);
+    vec3 V = -rd;
+    vec3 color = vec3(0.0);
+
+    if (md.surfaceClass == SURFACE_EMISSIVE) {
+        color = emissive;
+    }
+    else if ((md.flags & MAT_FLAG_UNLIT) != 0u) {
+        color = albedo + emissive;
+    }
+    else if (md.surfaceClass == SURFACE_LIQUID) {
+        float ndv = max(dot(N, V), 0.001);
+        float fresnel = 0.03 + 0.92 * pow(1.0 - ndv, 4.2);
+
+        vec3 reflDir = reflect(rd, N);
+        HitSurface rh = traceRayFirst(pos + N * 0.03, reflDir, 0.01, 45.0);
+        vec3 reflCol = shadeSecondaryHit(rh, reflDir, timeSec, blueShift, frameSlot, rng);
+
+        float ior = max(md.pbrParams.z, 1.05);
+        vec3 refrDir = refract(rd, N, 1.0 / ior);
+        if (length(refrDir) < 0.01) refrDir = rd;
+        HitSurface th = traceRayFirst(pos - N * 0.03, refrDir, 0.01, 18.0);
+        float liquidDepth = th.hit ? th.t : 2.2;
+        if (ubo.miscParams.w > -99.0 && th.hit) {
+            liquidDepth = max(liquidDepth, max(0.0, ubo.miscParams.w - th.pos.y));
+        }
+        vec3 floorCol = shadeSecondaryHit(th, refrDir, timeSec, blueShift, frameSlot, rng);
+
+        float caust = evaluateLiquidCaustics(th.hit ? th.pos.xz : pos.xz, timeSec);
+        floorCol += ubo.liquidCaustic.rgb * caust * 0.68 * exp(-liquidDepth * 0.35);
+
+        vec3 transmit = exp(-ubo.liquidAbsorb.rgb * liquidDepth);
+        vec3 inScatter = ubo.liquidScatter.rgb * (1.0 - exp(-liquidDepth * 0.85));
+        vec3 refrCol = floorCol * transmit + inScatter;
+
+        vec3 specDirect = evaluateDirectLighting(pos, N, V, vec3(0.03), 0.11, 0.0, 1u, blueShift, frameSlot, rng);
+        color = mix(refrCol, reflCol, clamp(fresnel * 0.78 + 0.06, 0.0, 0.84)) + specDirect;
+    }
+    else if (md.surfaceClass == SURFACE_TRANSMISSIVE) {
+        float ndv = max(dot(N, V), 0.001);
+        float fresnel = 0.06 + 0.90 * pow(1.0 - ndv, 4.2);
+
+        vec3 reflDir = reflect(rd, N);
+        HitSurface rh = traceRayFirst(pos + N * 0.03, reflDir, 0.01, 45.0);
+        vec3 reflCol = shadeSecondaryHit(rh, reflDir, timeSec, blueShift, frameSlot, rng);
+
+        vec3 curP = pos + rd * 0.06;
+        vec3 paneTint = clamp(md.secondaryColor.rgb, vec3(0.1), vec3(1.0));
+        vec3 transTint = paneTint;
+        vec3 behindCol = evaluateSky(rd);
+        for (int b = 0; b < 3; ++b) {
+            HitSurface th = traceRayFirst(curP, rd, 0.01, 55.0);
+            if (!th.hit) {
+                behindCol = evaluateSky(rd);
+                break;
+            }
+            PbrMaterialDesc tmd = fetchMaterialDesc(th.matId);
+            if (tmd.surfaceClass == SURFACE_TRANSMISSIVE) {
+                transTint *= paneTint;
+                curP = th.pos + rd * 0.06;
+                continue;
+            }
+            PbrMaterial tm = evaluateProceduralMaterial(th, timeSec);
+            if (tmd.surfaceClass == SURFACE_EMISSIVE) {
+                behindCol = tm.emissive;
+            } else if ((tmd.flags & MAT_FLAG_UNLIT) != 0u) {
+                behindCol = tm.albedo + tm.emissive;
+            } else {
+                vec3 dLit = evaluateDirectLighting(th.pos, tm.normal, -rd, tm.albedo, tm.roughness, tm.metallic, 2u, blueShift, frameSlot, rng);
+                vec3 fillGI = tm.albedo * (ubo.ambientColor.rgb + indirectIrr * 0.85);
+                behindCol = tm.emissive + dLit + fillGI;
+            }
+            break;
+        }
+        vec3 specDirect = evaluateDirectLighting(pos, N, V, vec3(0.05), 0.06, 0.0, 1u, blueShift, frameSlot, rng);
+        color = mix(behindCol * transTint, reflCol, clamp(fresnel * 0.72, 0.08, 0.78)) + specDirect;
+    }
+    else {
+        vec3 direct = evaluateDirectLighting(pos, N, V, albedo, roughness, metallic, ubo.quality.y, blueShift, frameSlot, rng);
+        vec3 diffuseGI = albedo * (1.0 - metallic) * (indirectIrr + ubo.ambientColor.rgb * 0.42 * rtao);
+
+        vec3 specRT = vec3(0.0);
+        if (roughness < 0.48 || metallic > 0.35) {
+            vec3 baseRefl = reflect(rd, N);
+            uint reflSamples = (roughness > 0.06) ? 2u : 1u;
+            vec3 reflAccum = vec3(0.0);
+            float validSamples = 0.0;
+            vec3 tA, bA;
+            buildOrthonormalBasis(baseRefl, tA, bA);
+            float cone = roughness * roughness * 0.42;
+
+            for (uint rs = 0u; rs < reflSamples; ++rs) {
+                vec3 reflDir = baseRefl;
+                if (roughness > 0.06) {
+                    vec2 r2 = sampleR2(frameSlot * reflSamples + rs + 409u, blueShift);
+                    float r = sqrt(r2.x) * cone;
+                    float a = 2.0 * PI * r2.y;
+                    reflDir = normalize(baseRefl + (tA * cos(a) + bA * sin(a)) * r);
+                }
+                if (dot(reflDir, N) > 0.01) {
+                    HitSurface rh = traceRayFirst(pos + N * 0.03, reflDir, 0.01, 40.0);
+                    vec3 reflRad = shadeSecondaryHit(rh, reflDir, timeSec, blueShift, frameSlot, rng);
+                    reflAccum += reflRad;
+                    validSamples += 1.0;
+                }
+            }
+            if (validSamples > 0.0) {
+                vec3 avgRefl = reflAccum / validSamples;
+                float ndv = max(dot(N, V), 0.001);
+                vec3 F0 = mix(vec3(0.04), albedo, metallic);
+                vec3 F = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
+                float glossWeight = clamp(1.0 - roughness * 1.35, 0.0, 1.0);
+                specRT = avgRefl * F * glossWeight * mix(0.65, 1.0, rtao);
+            }
+        }
+
+        color = emissive + direct + diffuseGI + specRT;
+    }
+
+    // Pure Beer-Lambert atmospheric attenuation (no artificial 0.78 cap)
+    if (ubo.skyZenith.w > 0.0001) {
+        float fogT = 1.0 - exp(-hitT * ubo.skyZenith.w);
+        color = mix(color, ubo.fogColor.rgb, clamp(fogT, 0.0, 1.0));
+    }
+    return min(max(color, vec3(0.0)), vec3(65000.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.counts.x) || px.y >= int(ubo.counts.y)) return;
+    if (float(px.x) < ubo.vpRect.x || float(px.x) >= ubo.vpRect.z ||
+        float(px.y) < ubo.vpRect.y || float(px.y) >= ubo.vpRect.w) {
+        return;
+    }
+
+    vec2 jitter = (ubo.viewFlags.y != 0u) ? ubo.temporalParams.xy : vec2(0.0);
+    vec3 ro, rd;
+    computeCameraRay(vec2(px) + vec2(0.5) + jitter, ro, rd);
+    float timeSec = ubo.camUp.w;
+    uint rng = seedPixel(uvec2(px), ubo.quality.w, 89u);
+    vec2 blueShift = pixelBlueShift(uvec2(px), 89u);
+    uint frameSlot = (ubo.viewFlags.y != 0u) ? (ubo.quality.w % 32u) : 0u;
+    float zNear = max(ubo.liquidAbsorb.w, 1e-4);
+    float zFar  = max(ubo.liquidScatter.w, zNear + 1.0);
+
+    vec4 posDepth = imageLoad(gPosDepth, px);
+    vec4 giSample = (pc.giReadFromPing != 0) ? imageLoad(giPing, px) : imageLoad(giPong, px);
+    vec3 indirectIrr = giSample.rgb;
+    float rtao = giSample.a;
+
+    vec3 primaryColor = vec3(0.0);
+    float volMaxT = zFar;
+
+    if (posDepth.w < 0.0) {
+        primaryColor = evaluateSky(rd);
+    } else {
+        vec3 pos = posDepth.xyz;
+        float hitT = posDepth.w;
+        volMaxT = hitT;
+        vec4 normRough = imageLoad(gNormRough, px);
+        vec3 N = normalize(normRough.xyz);
+        float roughness = clamp(normRough.w, 0.03, 0.98);
+        vec4 albedoMetal = imageLoad(gAlbedoMetal, px);
+        vec3 albedo = albedoMetal.rgb;
+        float metallic = clamp(albedoMetal.a, 0.0, 1.0);
+        vec4 emitMat = imageLoad(gEmitMat, px);
+        vec3 emissive = emitMat.rgb;
+        uint matId = uint(emitMat.w);
+
+        primaryColor = shadeSurfaceSample(pos, hitT, N, roughness, albedo, metallic, emissive, matId,
+                                          ro, rd, indirectIrr, rtao, timeSec, blueShift, frameSlot, rng);
+
+        float creaseStr = ubo.miscParams.x;
+        if (creaseStr > 0.001) {
+            ivec2 pR = min(px + ivec2(1, 0), ivec2(ubo.vpRect.zw) - ivec2(1));
+            ivec2 pD = min(px + ivec2(0, 1), ivec2(ubo.vpRect.zw) - ivec2(1));
+            vec4 dR = imageLoad(gPosDepth, pR);
+            vec4 dD = imageLoad(gPosDepth, pD);
+            vec3 nR = normalize(imageLoad(gNormRough, pR).xyz);
+            vec3 nD = normalize(imageLoad(gNormRough, pD).xyz);
+            float depthEdge = max(abs(dR.w - hitT), abs(dD.w - hitT)) / max(1.0, hitT * 0.06);
+            float normEdge = max(1.0 - max(0.0, dot(N, nR)), 1.0 - max(0.0, dot(N, nD)));
+            float crease = clamp(smoothstep(0.35, 1.1, depthEdge) * 0.75 + smoothstep(0.28, 0.75, normEdge) * 0.5, 0.0, 1.0);
+            primaryColor *= (1.0 - crease * creaseStr);
+        }
+    }
+
+    // Stratified subpixel AA controlled by RenderQuality::aaSamples (1 = 1spp, 2 = 2x rotated, 4 = 2x2 RGSS)
+    uint aaSamples = clamp(uint(ubo.liquidCaustic.w + 0.5), 1u, 4u);
+    vec3 color = primaryColor;
+    if (aaSamples > 1u) {
+        const vec2 kOffsets2[2] = vec2[2](vec2(-0.25, -0.25), vec2(0.25, 0.25));
+        const vec2 kOffsets4[4] = vec2[4](vec2(-0.375, -0.125), vec2(0.125, -0.375),
+                                          vec2(0.375, 0.125), vec2(-0.125, 0.375));
+        uint extraCount = (aaSamples >= 4u) ? 4u : 2u;
+        vec3 aaSum = primaryColor;
+        for (uint s = 1u; s < extraCount; ++s) {
+            vec2 off = (extraCount == 4u) ? kOffsets4[s] : kOffsets2[s];
+            vec3 sRo, sRd;
+            computeCameraRay(vec2(px) + vec2(0.5) + jitter + off, sRo, sRd);
+            HitSurface sh = traceRayFirst(sRo, sRd, zNear, zFar);
+            if (!sh.hit) {
+                aaSum += evaluateSky(sRd);
+            } else {
+                PbrMaterial sm = evaluateProceduralMaterial(sh, timeSec);
+                aaSum += shadeSurfaceSample(sh.pos, sh.t, sm.normal, sm.roughness, sm.albedo, sm.metallic,
+                                            sm.emissive, sh.matId, sRo, sRd, indirectIrr, rtao,
+                                            timeSec, blueShift, frameSlot + s, rng);
+            }
+        }
+        color = aaSum / float(extraCount);
+    }
+
+    color += evaluateVolumetrics(ro, rd, volMaxT, timeSec, blueShift, frameSlot);
+
+    imageStore(hdrColor, px, vec4(min(max(color, vec3(0.0)), vec3(65000.0)), 1.0));
+}

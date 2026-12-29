@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    GpuFrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
+    GpuInstance instances[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer TaskItemsBuf {
+    GpuTaskWorkItem taskItems[];
+};
+layout(std430, set = 0, binding = 3) buffer IndirectCmdBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+} indirectCmd;
+layout(std430, set = 0, binding = 4) buffer StatsBuf {
+    GpuCullStats stats;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ubo.instance_count) return;
+
+    GpuInstance inst = instances[idx];
+    if (!sphere_in_frustum(ubo.frustum, inst.bound_sphere.xyz, inst.bound_sphere.w)) {
+        atomicAdd(stats.frustum_culled_meshlets, inst.meshlet_count);
+        return;
+    }
+
+    atomicAdd(stats.visible_instances, 1u);
+    uint chunks = (inst.meshlet_count + 31u) >> 5u;
+    uint base = atomicAdd(indirectCmd.groupCountX, chunks);
+    atomicAdd(stats.task_workgroups, chunks);
+
+    for (uint c = 0u; c < chunks; ++c) {
+        uint first = c << 5u;
+        uint cnt = min(32u, inst.meshlet_count - first);
+        taskItems[base + c] = GpuTaskWorkItem(idx, first, cnt, 0u);
+    }
+}

@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform DenoisePC {
+    int stepSize;
+    int pingToPong; // 1 = read giPing write giPong, 0 = read giPong write giPing
+} pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.counts.x) || px.y >= int(ubo.counts.y)) return;
+    if (float(px.x) < ubo.vpRect.x || float(px.x) >= ubo.vpRect.z ||
+        float(px.y) < ubo.vpRect.y || float(px.y) >= ubo.vpRect.w) {
+        return;
+    }
+
+    vec4 centerPosD = imageLoad(gPosDepth, px);
+    vec4 centerGi = (pc.pingToPong != 0) ? imageLoad(giPing, px) : imageLoad(giPong, px);
+    if (centerPosD.w < 0.0) {
+        if (pc.pingToPong != 0) imageStore(giPong, px, centerGi);
+        else imageStore(giPing, px, centerGi);
+        return;
+    }
+
+    vec3 cPos = centerPosD.xyz;
+    float cDepth = centerPosD.w;
+    vec3 cNorm = normalize(imageLoad(gNormRough, px).xyz);
+    uint cMat = uint(imageLoad(gEmitMat, px).w);
+
+    // 5x5 B3-spline A-Trous wavelet kernel weights
+    const float k[3] = float[3](0.375, 0.25, 0.0625);
+
+    vec4 sum = centerGi * (k[0] * k[0]);
+    float wSum = k[0] * k[0];
+
+    ivec2 minP = ivec2(ubo.vpRect.xy);
+    ivec2 maxP = ivec2(ubo.vpRect.zw) - ivec2(1);
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(px + ivec2(dx, dy) * pc.stepSize, minP, maxP);
+            vec4 qPosD = imageLoad(gPosDepth, q);
+            if (qPosD.w < 0.0) continue;
+
+            vec3 qNorm = normalize(imageLoad(gNormRough, q).xyz);
+            uint qMat = uint(imageLoad(gEmitMat, q).w);
+
+            // Edge-stopping weights: normal similarity, plane distance, depth, material
+            float wNorm = pow(max(0.0, dot(cNorm, qNorm)), 48.0);
+            float planeDist = abs(dot(qPosD.xyz - cPos, cNorm));
+            float wPlane = exp(-planeDist * 4.5);
+            float wDepth = exp(-abs(qPosD.w - cDepth) * 0.45);
+            float wMat = (qMat == cMat) ? 1.0 : 0.35;
+
+            float kw = k[abs(dx)] * k[abs(dy)];
+            float w = kw * wNorm * wPlane * wDepth * wMat;
+            if (w > 1e-5) {
+                vec4 qGi = (pc.pingToPong != 0) ? imageLoad(giPing, q) : imageLoad(giPong, q);
+                sum += qGi * w;
+                wSum += w;
+            }
+        }
+    }
+
+    vec4 res = sum / max(wSum, 1e-5);
+    if (pc.pingToPong != 0) imageStore(giPong, px, res);
+    else imageStore(giPing, px, res);
+}

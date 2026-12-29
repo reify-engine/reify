@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_local_shadow_scatter.comp
+// Scatters packed (view_idx << 24) | instance_slot pairs into per-mesh contiguous ranges.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 1) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer LocalShadowTableBuf {
+    uvec4                 ls_header;
+    uint                  ls_light_map[T1_MAX_LIGHTS];
+    T1LocalShadowLightGpu ls_lights[T1_LOCAL_SHADOW_MAX_LIGHTS];
+    T1LocalShadowViewGpu  ls_views[T1_LOCAL_SHADOW_MAX_VIEWS];
+};
+layout(std430, set = 0, binding = 5) readonly buffer LocalVisMaskBuf {
+    uvec2 localVisMasks[];
+};
+layout(std430, set = 0, binding = 6) buffer LocalMeshBucketsBuf {
+    uvec2 localMeshBuckets[]; // x=cursor, y=offset
+};
+layout(std430, set = 0, binding = 7) readonly buffer LocalIndirectBuf {
+    DrawIndexedIndirectCmd localIndirect[];
+};
+layout(std430, set = 0, binding = 8) readonly buffer LocalControlBuf {
+    uint  draw_count;
+    uint  total_pairs;
+    uint  max_pairs;
+    uint  pad0;
+    uvec4 sort_cmd;
+};
+layout(std430, set = 0, binding = 9) writeonly buffer LocalShadowPairsBuf {
+    uint localShadowPairs[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer SkinSlotPoseBuf {
+    uint skinSlotPose[];
+};
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= cull.instance_count) return;
+
+    uvec2 mask = localVisMasks[slot];
+    if ((mask.x | mask.y) == 0u) return;
+
+    uint mid  = sceneMetas[slot].mesh_id;
+    uint base = localMeshBuckets[mid].y;
+    uint cap  = max_pairs;
+
+    uint lo = mask.x;
+    while (lo != 0u) {
+        uint v = uint(findLSB(lo));
+        lo &= (lo - 1u);
+        uint dst = base + atomicAdd(localMeshBuckets[mid].x, 1u);
+        if (dst < cap) {
+            localShadowPairs[dst] = (v << 24u) | (slot & 0x00FFFFFFu);
+        }
+    }
+
+    uint hi = mask.y;
+    while (hi != 0u) {
+        uint v = 32u + uint(findLSB(hi));
+        hi &= (hi - 1u);
+        uint dst = base + atomicAdd(localMeshBuckets[mid].x, 1u);
+        if (dst < cap) {
+            localShadowPairs[dst] = (v << 24u) | (slot & 0x00FFFFFFu);
+        }
+    }
+}

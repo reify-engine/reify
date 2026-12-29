@@ -1,0 +1,406 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_shade_hdr.comp
+// Unified T3 Hybrid RT Deferred PBR Shading using the EXACT SAME t1_shade_brdf() & t1_eval_sky() as T1/T2!
+// Bilateral-upsamples Half-Res Hardware RQ Shadows + Half-Res SVGF 1-Bounce GI + Froxel Volumetrics -> HDR RGBA16F.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(std430, set = 0, binding = 2) readonly buffer LightBuf {
+    T1LightGpu lights[];
+};
+layout(std430, set = 0, binding = 3) buffer DiagBuf {
+    T1DiagStatsGpu diag;
+};
+
+layout(set = 0, binding = 4)  uniform sampler2D  uAlbedoMetal;
+layout(set = 0, binding = 5)  uniform sampler2D  uNormalRough;
+layout(set = 0, binding = 6)  uniform sampler2D  uEmissiveAo;
+layout(set = 0, binding = 7)  uniform usampler2D uObjectId;
+layout(set = 0, binding = 8)  uniform sampler2D  uDepth;
+layout(set = 0, binding = 9)  uniform sampler2D  uShadowFilt;
+layout(set = 0, binding = 10) uniform sampler2D  uGiDenoised;
+layout(set = 0, binding = 11) uniform sampler2D  uHalfNormDepth;
+layout(set = 0, binding = 12) uniform sampler3D  uFroxelAccum;
+
+layout(rgba16f, set = 0, binding = 13) writeonly uniform image2D uOutHdr;
+layout(r32f,    set = 0, binding = 14) writeonly uniform image2D uOutShadowMask;
+layout(std430,  set = 0, binding = 15) readonly buffer ClusterGridBuf {
+    vec4  cluster_z_params;
+    uvec4 cluster_dims;
+    uint  cluster_counts[T1_CLUSTER_COUNT];
+    uint  cluster_indices[T1_CLUSTER_COUNT * T1_CLUSTER_MAX_LIGHTS];
+};
+layout(std430,  set = 0, binding = 16) readonly buffer LocalShadowTableBuf {
+    uvec4                 ls_header;
+    uint                  ls_light_map[T1_MAX_LIGHTS];
+    T1LocalShadowLightGpu ls_lights[T1_LOCAL_SHADOW_MAX_LIGHTS];
+    T1LocalShadowViewGpu  ls_views[T1_LOCAL_SHADOW_MAX_VIEWS];
+};
+layout(set = 0, binding = 17) uniform sampler2D uLocalShadowAtlas;
+
+float eval_t3_local_shadow_pcss(uint light_idx, vec3 wp, vec3 N, vec3 L, float d,
+                                vec3 light_pos, float light_radius, float rot_rad) {
+    if (ls_header.x == 0u || light_idx >= T1_MAX_LIGHTS) return 1.0;
+    uint entry      = ls_light_map[light_idx];
+    uint first_view = entry & 0xFFFFu;
+    uint view_count = (entry >> 16u) & 0xFFu;
+    if (first_view >= T1_LOCAL_SHADOW_MAX_VIEWS || view_count == 0u) return 1.0;
+
+    float tile_res    = max(float(ls_header.z), 64.0);
+    float tan_half    = ls_views[first_view].depth_params.w;
+    float texel_world = (2.0 * d * tan_half) / tile_res;
+    float NoL         = max(dot(N, L), 0.0);
+    float slope       = clamp(1.0 - NoL, 0.0, 1.0);
+    vec3 biased_wp    = wp + N * (texel_world * (1.25 + 2.25 * slope) + 0.0015)
+                           + L * (texel_world * 0.35 + 0.0005);
+
+    uint view_idx = first_view;
+    if (view_count == 6u) {
+        view_idx += t1_select_cube_face(biased_wp - light_pos);
+    }
+    if (view_idx >= T1_LOCAL_SHADOW_MAX_VIEWS) return 1.0;
+
+    T1LocalShadowViewGpu sv = ls_views[view_idx];
+    vec4 lc = sv.view_proj * vec4(biased_wp, 1.0);
+    if (lc.w <= 1e-5) return 1.0;
+    vec3 proj     = lc.xyz / lc.w;
+    vec2 local_uv = proj.xy * 0.5 + 0.5;
+    float cur_z   = proj.z;
+    if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 ||
+        cur_z <= 0.0 || cur_z >= 1.0) {
+        return 1.0;
+    }
+
+    float z_near     = max(sv.depth_params.x, 1e-4);
+    float z_far      = max(sv.depth_params.y, z_near + 0.1);
+    float inv_atlas  = sv.depth_params.z;
+    float half_texel = 0.5 * inv_atlas;
+    vec2  tile_min   = sv.atlas_uv_rect.xy + vec2(half_texel);
+    vec2  tile_max   = sv.atlas_uv_rect.xy + sv.atlas_uv_rect.zw - vec2(half_texel);
+    vec2  base_uv    = clamp(sv.atlas_uv_rect.xy + local_uv * sv.atlas_uv_rect.zw, tile_min, tile_max);
+    float z_bias     = 3e-6;
+    float z_recv_m   = t1_linearize_stdz(cur_z, z_near, z_far);
+
+    if (light_radius > 1e-4) {
+        float z_min_b      = max(z_near, 0.20 * z_recv_m);
+        float search_local = (0.5 * light_radius / max(tan_half, 0.1)) *
+                             max(z_recv_m - z_near, 0.0) / max(z_recv_m * z_min_b, 1e-4);
+        search_local       = clamp(search_local, 2.0 / tile_res, 0.08);
+        float search_uv    = search_local * sv.atlas_uv_rect.z;
+
+        float blocker_m_sum = 0.0;
+        int   blocker_cnt   = 0;
+        float sd_c = texture(uLocalShadowAtlas, base_uv).r;
+        if (sd_c < cur_z - z_bias) {
+            blocker_m_sum += t1_linearize_stdz(sd_c, z_near, z_far);
+            blocker_cnt   += 1;
+        }
+        for (int i = 0; i < 16; ++i) {
+            vec2 suv = clamp(base_uv + t1_vogel_disk(i, 16, rot_rad) * search_uv, tile_min, tile_max);
+            float sd = texture(uLocalShadowAtlas, suv).r;
+            if (sd < cur_z - z_bias) {
+                blocker_m_sum += t1_linearize_stdz(sd, z_near, z_far);
+                blocker_cnt   += 1;
+            }
+        }
+        if (blocker_cnt == 0) return 1.0;
+        float avg_blocker_m = blocker_m_sum / float(blocker_cnt);
+        float thick_m       = max(0.0, z_recv_m - avg_blocker_m);
+        float pen_local     = (0.5 * light_radius / max(tan_half, 0.1)) *
+                              thick_m / max(z_recv_m * max(avg_blocker_m, z_near), 1e-4);
+        pen_local           = clamp(pen_local, 1.0 / tile_res, 0.08);
+        float pen_uv        = pen_local * sv.atlas_uv_rect.z;
+
+        float lit = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            vec2 suv = clamp(base_uv + t1_vogel_disk(i, 16, rot_rad) * pen_uv, tile_min, tile_max);
+            float sd = texture(uLocalShadowAtlas, suv).r;
+            lit += ((cur_z - z_bias) <= sd) ? 1.0 : 0.0;
+        }
+        return lit / 16.0;
+    }
+
+    float radius = 1.15 * inv_atlas;
+    float lit = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        vec2 suv = clamp(base_uv + t1_vogel_disk(i, 16, rot_rad) * radius, tile_min, tile_max);
+        float sd = texture(uLocalShadowAtlas, suv).r;
+        lit += ((cur_z - z_bias) <= sd) ? 1.0 : 0.0;
+    }
+    return lit / 16.0;
+}
+#ifdef AE_INSPECT
+layout(rgba16f, set = 1, binding = 0)  writeonly uniform image2D uInspectShadowContact;
+
+float t3_eval_surface_contact_3d(ivec2 px, ivec2 dims, vec3 wp, uint self_obj_id) {
+    float min_dist = 1e6;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), dims - ivec2(1));
+            uint q_obj = texelFetch(uObjectId, q, 0).r;
+            if (q_obj == 0u || q_obj == self_obj_id) continue;
+            float q_d = texelFetch(uDepth, q, 0).r;
+            if (q_d <= 1e-7) continue;
+            vec3 q_wp = t3_reconstruct_world_pos((vec2(q) + 0.5) / vec2(dims), q_d, ubo.inv_view_proj);
+            min_dist = min(min_dist, length(q_wp - wp));
+        }
+    }
+    return clamp(smoothstep(0.032, 0.005, min_dist), 0.0, 1.0);
+}
+
+float t3_eval_inter_obj_sscs(vec3 wp, vec3 N, vec3 Lsun, uint self_obj_id, ivec2 cur_px, ivec2 dims) {
+    float ray_len   = max(ubo.post_params.y, 0.05);
+    float thickness = max(ubo.post_params.z, 0.01);
+    float strength  = clamp(ubo.post_params.w, 0.0, 1.0);
+    if (strength <= 0.001) return 0.0;
+    const int STEPS = 16;
+    float step_len = ray_len / float(STEPS);
+    float jitter = fract(52.9829189 * fract(dot(vec2(cur_px), vec2(0.06711056, 0.00583715))));
+    vec3 ray_origin = wp + N * 0.005 + Lsun * (0.004 + step_len * jitter * 0.75);
+    float other_occ = 0.0;
+    for (int i = 1; i <= STEPS; ++i) {
+        vec3 sp = ray_origin + Lsun * (step_len * float(i));
+        vec4 clip = ubo.view_proj * vec4(sp, 1.0);
+        if (clip.w <= 1e-5) break;
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+        ivec2 qpx = clamp(ivec2(uv * vec2(dims)), ivec2(0), dims - ivec2(1));
+        uint hit_obj = texelFetch(uObjectId, qpx, 0).r;
+        if (hit_obj == 0u || !t1_unpack_cast_shadow(texelFetch(uEmissiveAo, qpx, 0).a)) continue;
+        if (hit_obj == self_obj_id) continue;
+        float scene_d = texelFetch(uDepth, qpx, 0).r;
+        if (scene_d > ndc.z + 1e-5) {
+            vec3 scene_wp = t3_reconstruct_world_pos((vec2(qpx) + 0.5) / vec2(dims), scene_d, ubo.inv_view_proj);
+            float delta_m = length(sp - ubo.cam_pos.xyz) - length(scene_wp - ubo.cam_pos.xyz);
+            if (delta_m > 0.004 && delta_m < thickness) {
+                float dist_fade  = 1.0 - float(i - 1) / float(STEPS);
+                float thick_fade = smoothstep(thickness, thickness * 0.25, delta_m);
+                other_occ = max(other_occ, dist_fade * thick_fade);
+                if (other_occ > 0.96) break;
+            }
+        }
+    }
+    return clamp(other_occ * strength, 0.0, 1.0);
+}
+#endif
+
+void bilateral_upsample_half(ivec2 fpx, vec3 N, float depth, out vec2 out_sh, out vec4 out_gi) {
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    vec2  hf    = (vec2(fpx) + 0.5) * 0.5 - 0.5;
+    ivec2 h0    = clamp(ivec2(floor(hf)), ivec2(0), hdims - ivec2(1));
+    vec2  fr    = clamp(hf - vec2(h0), vec2(0.0), vec2(1.0));
+
+    ivec2 offs[4] = ivec2[4](ivec2(0,0), ivec2(1,0), ivec2(0,1), ivec2(1,1));
+    float bw[4]   = float[4]((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y),
+                             (1.0 - fr.x) * fr.y,         fr.x * fr.y);
+
+    vec2  sh_sum = vec2(0.0);
+    vec4  gi_sum = vec4(0.0);
+    float w_sum  = 0.0;
+
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = clamp(h0 + offs[i], ivec2(0), hdims - ivec2(1));
+        vec4 q_nd = texelFetch(uHalfNormDepth, q, 0);
+        if (q_nd.w <= 1e-7) continue;
+        float wN   = pow(max(dot(N, normalize(q_nd.xyz)), 0.0), 16.0);
+        float relD = abs(q_nd.w - depth) / max(depth * 0.05, 1e-5);
+        float wD   = exp(-relD * 2.5);
+        float w    = bw[i] * wN * wD + 1e-5;
+        sh_sum += texelFetch(uShadowFilt, q, 0).rg * w;
+        gi_sum += texelFetch(uGiDenoised, q, 0) * w;
+        w_sum  += w;
+    }
+
+    if (w_sum > 1e-4) {
+        out_sh = sh_sum / w_sum;
+        out_gi = gi_sum / w_sum;
+    } else {
+        ivec2 q = clamp(fpx / 2, ivec2(0), hdims - ivec2(1));
+        out_sh = texelFetch(uShadowFilt, q, 0).rg;
+        out_gi = texelFetch(uGiDenoised, q, 0);
+    }
+}
+
+void main() {
+    ivec2 px   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.dims_counts.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    if (px.x == 0 && px.y == 0 && cluster_dims.w != 0u) {
+        uint ovf = 0u;
+        for (uint c = 0u; c < T1_CLUSTER_COUNT; ++c) {
+            if ((cluster_counts[c] & 0x80000000u) != 0u) ++ovf;
+        }
+        if (ovf > 0u) atomicAdd(diag.overflow_count, ovf);
+    }
+
+    vec2  uv     = (vec2(px) + 0.5) / vec2(dims);
+    uint  obj_id = texelFetch(uObjectId, px, 0).r;
+    float depth  = texelFetch(uDepth, px, 0).r;
+
+    float z_near = max(tier.proj_params.x, 0.1);
+    float z_max  = max(tier.vol_params.z, z_near + 5.0);
+
+    if (obj_id == 0u || depth <= 1e-7) {
+        vec3 far_wp = t3_reconstruct_world_pos(uv, 0.0001, ubo.inv_view_proj);
+        vec3 dir    = normalize(far_wp - ubo.cam_pos.xyz);
+        vec3 sky    = t1_eval_sky(dir, ubo);
+        vec4 vol    = texture(uFroxelAccum, vec3(uv, 1.0));
+        vec3 hdr    = sky * vol.a + vol.rgb;
+        imageStore(uOutHdr,        px, vec4(hdr, 1.0));
+        imageStore(uOutShadowMask, px, vec4(1.0, 0.0, 0.0, 0.0));
+#ifdef AE_INSPECT
+        imageStore(uInspectShadowContact, px, vec4(1.0, 0.0, 1.0, 0.0));
+#endif
+        return;
+    }
+
+    vec4 am = texelFetch(uAlbedoMetal, px, 0);
+    vec4 nr = texelFetch(uNormalRough, px, 0);
+    vec4 ea = texelFetch(uEmissiveAo,  px, 0);
+
+    vec3  albedo = am.rgb;
+    float metal  = clamp(am.a, 0.0, 1.0);
+    vec3  N      = normalize(nr.xyz);
+    float rough  = clamp(nr.a, 0.04, 0.98);
+    vec3  emiss  = ea.rgb;
+    float ao, clearcoat, sss, sheen;
+    bool  cast_sh, recv_sh, is_terrain, is_preshaded;
+    t1_unpack_emissive_ao_aux_ex(ea.a, ao, clearcoat, sss, sheen, cast_sh, recv_sh, is_terrain, is_preshaded);
+
+    vec3  wp        = t3_reconstruct_world_pos(uv, depth, ubo.inv_view_proj);
+    vec3  to_cam    = ubo.cam_pos.xyz - wp;
+    float view_dist = length(to_cam);
+    vec3  V         = to_cam / max(view_dist, 1e-5);
+    vec3  Lsun      = normalize(ubo.sun_dir.xyz);
+
+    vec2 rq_sh;
+    vec4 gi_val;
+    bilateral_upsample_half(px, N, depth, rq_sh, gi_val);
+    if (!recv_sh) {
+        rq_sh = vec2(1.0, 1.0);
+    }
+
+    float sun_vis = min(rq_sh.x, rq_sh.y);
+
+    vec3 hdr = vec3(0.0);
+    if (is_preshaded) {
+        hdr = emiss;
+    } else {
+        // 1. Direct sun lighting via IDENTICAL t1_shade_brdf_sss() equation!
+        hdr = (t1_shade_brdf_sss(N, V, Lsun, albedo, rough, metal, clearcoat, sss) +
+               t1_eval_sheen(N, V, Lsun, albedo, sheen)) *
+              ubo.sun_color.rgb * ubo.sun_dir.w * sun_vis;
+
+        // 2. Indirect 1-Bounce Ray-Traced GI + RTAO + specular environment sheen + clearcoat glaze
+        float gi_str = max(tier.vol_params.w, 0.0);
+        float rtao   = clamp(gi_val.a, 0.06, 1.0);
+        float amb_contact = mix(0.55, 1.0, rq_sh.y);
+        vec3  F0     = mix(vec3(0.04), albedo, metal);
+        float NoV    = max(dot(N, V), 1e-4);
+        vec3  F_env  = t1_F_Schlick(NoV, F0) * (1.0 - rough * 0.72);
+        vec3  kD_env = (1.0 - F_env) * (1.0 - metal);
+
+        float hemi   = N.y * 0.5 + 0.5;
+        vec3  amb_lo = mix(ubo.ambient_ground.rgb, ubo.ambient_sky.rgb, hemi) * ubo.sun_color.w;
+        vec3  indirect_diff = gi_val.rgb * gi_str + amb_lo * 0.35;
+        vec3  refl_dir      = reflect(-V, N);
+        vec3  sky_refl      = t1_eval_sky(refl_dir, ubo);
+        vec3  indirect_spec = mix(sky_refl * 0.55, gi_val.rgb, 0.55) * F_env * (1.0 - rough * 0.55);
+        if (clearcoat > 0.01) {
+            indirect_spec += sky_refl * t1_F_Schlick(NoV, vec3(0.04)) * clearcoat * 0.85;
+        }
+
+        hdr += (kD_env * albedo * indirect_diff + indirect_spec) * ao * rtao * amb_contact;
+
+        // 3. Deterministic Clustered Dynamic Lights (secondary Directional + Point / Spot / Area, up to 2,048 lights)
+        uint safe_lc = min(ubo.dims_counts.z, T1_MAX_LIGHTS);
+        if (safe_lc > 0u) {
+            float pcss_rot = 6.2831853 * fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+            if (cluster_dims.w != 0u) {
+                float vz_c = -(ubo.view * vec4(wp, 1.0)).z;
+                uint cid   = t1_cluster_index(uv, vz_c, cluster_z_params);
+                uint cnt   = min(cluster_counts[cid] & 0x7FFFFFFFu, T1_CLUSTER_MAX_LIGHTS);
+                uint base  = cid * T1_CLUSTER_MAX_LIGHTS;
+                for (uint ci = 0u; ci < cnt; ++ci) {
+                    uint li = cluster_indices[base + ci];
+                    T1LightGpu lg = lights[li];
+                    if (lg.light_type == 0u) {
+                        float dl = length(lg.dir_range.xyz);
+                        vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+                        hdr += (t1_shade_brdf_sss(N, V, Ldir, albedo, rough, metal, clearcoat, sss) +
+                                t1_eval_sheen(N, V, Ldir, albedo, sheen)) *
+                               lg.color_intensity.rgb * lg.color_intensity.w;
+                        continue;
+                    }
+                    T1AreaEval ae = t1_eval_area_light(lg, wp, N, V, rough);
+                    if (ae.att > 1e-6 && (ae.NoL_diff > 1e-5 || max(dot(N, ae.L_spec), 0.0) > 1e-5 || sss > 0.01)) {
+                        float lvis = recv_sh ? eval_t3_local_shadow_pcss(li, wp, N, ae.L_diff, ae.d_center,
+                                                                         lg.pos_radius.xyz, ae.source_radius, pcss_rot)
+                                             : 1.0;
+                        hdr += (t1_shade_area_brdf_sss(N, V, ae, albedo, rough, metal, clearcoat, sss) +
+                                t1_eval_sheen(N, V, ae.L_diff, albedo, sheen)) *
+                               lg.color_intensity.rgb * (lg.color_intensity.w * ae.att * lvis);
+                    }
+                }
+            } else {
+                bool seen_primary_dir = false;
+                for (uint li = 0u; li < safe_lc; ++li) {
+                    T1LightGpu lg = lights[li];
+                    if (lg.light_type == 0u) {
+                        if (!seen_primary_dir) { seen_primary_dir = true; continue; }
+                        float dl = length(lg.dir_range.xyz);
+                        vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+                        hdr += (t1_shade_brdf_sss(N, V, Ldir, albedo, rough, metal, clearcoat, sss) +
+                                t1_eval_sheen(N, V, Ldir, albedo, sheen)) *
+                               lg.color_intensity.rgb * lg.color_intensity.w;
+                        continue;
+                    }
+                    T1AreaEval ae = t1_eval_area_light(lg, wp, N, V, rough);
+                    if (ae.att > 1e-6 && (ae.NoL_diff > 1e-5 || max(dot(N, ae.L_spec), 0.0) > 1e-5 || sss > 0.01)) {
+                        float lvis = recv_sh ? eval_t3_local_shadow_pcss(li, wp, N, ae.L_diff, ae.d_center,
+                                                                         lg.pos_radius.xyz, ae.source_radius, pcss_rot)
+                                             : 1.0;
+                        hdr += (t1_shade_area_brdf_sss(N, V, ae, albedo, rough, metal, clearcoat, sss) +
+                                t1_eval_sheen(N, V, ae.L_diff, albedo, sheen)) *
+                               lg.color_intensity.rgb * (lg.color_intensity.w * ae.att * lvis);
+                    }
+                }
+            }
+        }
+
+        hdr += emiss;
+    }
+
+    // 4. Froxel Volumetric Fog & God-Rays composite
+    float view_z  = max(-(ubo.view * vec4(wp, 1.0)).z, z_near);
+    float slice_w = t3_z_to_slice(view_z, z_near, z_max);
+    vec4  vol     = texture(uFroxelAccum, vec3(uv, slice_w));
+    hdr = hdr * vol.a + vol.rgb;
+
+    if (any(isnan(hdr)) || any(isinf(hdr))) {
+        atomicAdd(diag.nan_inf_count, 1u);
+        hdr = vec3(0.0);
+    }
+
+    imageStore(uOutHdr,        px, vec4(hdr, 1.0));
+    imageStore(uOutShadowMask, px, vec4(sun_vis, rq_sh.x, rq_sh.y, 1.0));
+#ifdef AE_INSPECT
+    float surf_contact  = t3_eval_surface_contact_3d(px, dims, wp, obj_id);
+    float inter_sscs    = t3_eval_inter_obj_sscs(wp, N, Lsun, obj_id, px, dims);
+    float rq_contact    = (inter_sscs > 0.01) ? max(inter_sscs, clamp(1.0 - rq_sh.y, 0.0, 1.0)) : 0.0;
+    float contact_term  = clamp(max(surf_contact, rq_contact), 0.0, 1.0);
+    imageStore(uInspectShadowContact, px, vec4(clamp(rq_sh.x, 0.0, 1.0), contact_term, clamp(sun_vis, 0.0, 1.0), 1.0));
+#endif
+}

@@ -1,0 +1,1264 @@
+// tests/verify/ae_c05_schema_wal_test.cpp
+// Wave 1 C05 Unforgeable Exit Gate Suite:
+//   (1) `reify new-game` -> build generated plugin -> validate game.spec.json, policy.json, bundle.json
+//       through single entry-point schema validator with 0 violations + CLI `--help` parity +
+//       embedded schemas == repo verify/schemas/*.json 0-line diff.
+//   (2) Bogus fields, type mismatches, empty obligations / 0-check gates, unregistered gate names
+//       (`G_NONEXISTENT`) -> 0 "pass", exact structured error codes (`SCHEMA_VIOLATION`,
+//       `UNKNOWN_GATE`, `ZERO_CHECKS_REJECT`), unexecuted gates == "not_run".
+//   (3) `game_id` max length SSOT (`abi_v3.h` == JSON schemas == CLI validator == scaffolder == 23 bytes):
+//       23 bytes passes everywhere; 24 bytes immediately rejected everywhere.
+//   (4) Non-combat resource deduction (`damage > 0`, 0 audio events) passes G3 without combat-genre
+//       false rejection, AND V3 plugin passes tight G2 area-ratio policy (`[0.95, 1.05]`) without fake
+//       `0.85`/`1.15` stub poisoning.
+//   (5) 10,000 ticks -> LSS2 save + 120-tick `.aei3` WAL tail -> atomic restore+WAL replay matches
+//       continuous 0 -> 10,120 ticks with 0-bit identical final state hash & event sequence (both
+//       C++ API and `reify play --resume-save --replay`), AND 6 corrupt/foreign save/WAL attacks cause
+//       atomic rejection with 0-byte mutation of live state.
+
+#include "ae/abi_v3.h"
+#include "ae/core/hash.hpp"
+#include "ae/core/save_format.hpp"
+#include "ae/json.hpp"
+#include "ae/session/session.hpp"
+#include "ae/sha256.hpp"
+#include "ae/verify.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using namespace ae;
+
+namespace {
+
+static_assert(sizeof(AeGameSpecV3::game_id) - 1u == 23u, "abi_v3.h AeGameSpecV3::game_id max bytes must be 23");
+static_assert(sizeof(AeInputTapeHeaderV3::game_id) - 1u == 23u, "abi_v3.h AeInputTapeHeaderV3::game_id max bytes must be 23");
+static_assert(ae::kMaxGameIdBytes == 23u, "ae::kMaxGameIdBytes must equal abi_v3.h SSOT (23)");
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+struct CmdResult {
+    int         rc = -1;
+    std::string out;
+};
+
+CmdResult runCmd(const std::vector<std::string>& argv) {
+    CmdResult r;
+#if defined(_WIN32)
+    (void)argv;
+    throw std::runtime_error("POSIX subprocess helper required");
+#else
+    int pipefd[2]{-1, -1};
+    require(::pipe(pipefd) == 0, "pipe() failed");
+    pid_t pid = ::fork();
+    require(pid >= 0, "fork() failed");
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[1]);
+        std::vector<char*> cargs;
+        cargs.reserve(argv.size() + 1u);
+        for (const auto& s : argv) cargs.push_back(const_cast<char*>(s.c_str()));
+        cargs.push_back(nullptr);
+        ::execvp(cargs[0], cargs.data());
+        _exit(127);
+    }
+    ::close(pipefd[1]);
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n <= 0) break;
+        r.out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) r.rc = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) r.rc = 128 + WTERMSIG(status);
+    return r;
+#endif
+}
+
+std::string readTextFile(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    require(static_cast<bool>(f), "Cannot read file: " + p.string());
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void writeTextFile(const fs::path& p, const std::string& content) {
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    require(static_cast<bool>(f), "Cannot write file: " + p.string());
+    f << content;
+    f.flush();
+    require(static_cast<bool>(f), "Failed flushing file: " + p.string());
+}
+
+Json parseFirstJsonObject(const std::string& text, const std::string& ctx) {
+    const auto pos = text.find('{');
+    require(pos != std::string::npos, ctx + ": no JSON object in output:\n" + text);
+    return Json::parse(text.substr(pos));
+}
+
+Json artifactEntry(const fs::path& dir, const std::string& rel) {
+    const fs::path p = dir / rel;
+    std::ifstream f(p, std::ios::binary);
+    require(static_cast<bool>(f), "artifactEntry: missing " + p.string());
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    Json e = Json::object();
+    e["path"]   = rel;
+    e["sha256"] = Sha256::hex(bytes.data(), bytes.size());
+    e["bytes"]  = static_cast<int64_t>(bytes.size());
+    return e;
+}
+
+std::string sha256File(const fs::path& p) {
+    const std::string data = readTextFile(p);
+    return Sha256::hex(data);
+}
+
+void writeWatertightCubeAemesh(const fs::path& path) {
+    // 8 vertices, 12 CCW outward-facing congruent right triangles on unit cube [0,1]^3 (area_ratio == 1.0).
+    SimpleMesh m;
+    m.vertices = {
+        0,0,0,  1,0,0,  1,1,0,  0,1,0,
+        0,0,1,  1,0,1,  1,1,1,  0,1,1
+    };
+    m.indices = {
+        0,2,1,  0,3,2, // -Z
+        4,5,6,  4,6,7, // +Z
+        0,1,5,  0,5,4, // -Y
+        2,3,7,  2,7,6, // +Y
+        0,4,7,  0,7,3, // -X
+        1,2,6,  1,6,5  // +X
+    };
+    writeAemesh(path.string(), m);
+}
+
+void writeNonDegeneratePng(const fs::path& path, uint32_t w, uint32_t h) {
+    std::vector<uint8_t> rgb(size_t(w) * size_t(h) * 3u, 0u);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t checker = ((x / 8u) ^ (y / 8u)) & 1u;
+            const uint32_t hash = (x * 73u + y * 137u + ((x * y) % 97u)) & 0xFFu;
+            const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * 3u;
+            rgb[idx + 0u] = static_cast<uint8_t>(checker ? (40u + (hash % 180u)) : (20u + (hash % 90u)));
+            rgb[idx + 1u] = static_cast<uint8_t>(checker ? (120u + ((x * 5u) % 110u)) : (30u + ((y * 7u) % 140u)));
+            rgb[idx + 2u] = static_cast<uint8_t>(checker ? (60u + ((y * 3u) % 160u)) : (140u + ((x * 9u) % 100u)));
+        }
+    }
+    writePngRgb24(path.string(), w, h, rgb.data());
+}
+
+void assertZeroPassAllNotRun(const Json& gateSummary, const std::string& label) {
+    require(gateSummary.has("gates") && gateSummary.at("gates").isObject(), label + ": missing gates");
+    for (const auto& [gk, gv] : gateSummary.at("gates").asObject()) {
+        require(gv.asString() != "pass", label + ": gate " + gk + " must NEVER be 'pass'");
+        require(gv.asString() == "not_run", label + ": unexecuted gate " + gk + " must be 'not_run', got " + gv.asString());
+    }
+    require(!gateSummary.at("promotion_authorized").asBool(), label + ": promotion_authorized must be false");
+    require(!gateSummary.at("receipt_written").asBool(), label + ": receipt_written must be false");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::cerr << "Usage: ae_c05_schema_wal_test <reify_bin> <game_v3_full.so> <game_c05_noncombat.so> <repo_root> <cxx_compiler>\n";
+        return 2;
+    }
+    const std::string reifyBin     = argv[1];
+    const std::string gameFullSo   = argv[2];
+    const std::string gameNonComSo = argv[3];
+    const fs::path    repoRoot     = fs::path(argv[4]);
+    const std::string cxxCompiler  = argv[5];
+
+    const fs::path workRoot = fs::temp_directory_path() / ("ae_c05_schema_wal_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(workRoot, ec);
+    fs::create_directories(workRoot);
+
+    // =========================================================================
+    // [1] Embedded Schemas == Repo verify/schemas/*.json 0-Line Diff + CLI `--help` Audit
+    // =========================================================================
+    {
+        const fs::path dumpedDir = workRoot / "dumped_schemas";
+        auto rs = runCmd({reifyBin, "schema", "--out", dumpedDir.string()});
+        require(rs.rc == 0, "[1] reify schema --out failed: " + rs.out);
+
+        const fs::path repoSchemasDir = repoRoot / "engine" / "modules" / "verify" / "schemas";
+        int compared = 0;
+        for (const auto& entry : fs::directory_iterator(repoSchemasDir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+            const std::string fname = entry.path().filename().string();
+            const fs::path dumped = dumpedDir / fname;
+            require(fs::exists(dumped), "[1] Missing embedded schema for repo file: " + fname);
+            const std::string repoTxt   = readTextFile(entry.path());
+            const std::string dumpedTxt = readTextFile(dumped);
+            require(repoTxt == dumpedTxt, "[1] Embedded schema differs from repo verify/schemas/" + fname);
+            ++compared;
+        }
+        require(compared >= 7, "[1] Expected >= 7 canonical schemas compared");
+
+        // Verify `reify --help` and `reify inspect --help` expose C02/C03/C05 flags
+        for (const std::vector<std::string>& hcmd : std::vector<std::vector<std::string>>{
+                 {reifyBin, "--help"}, {reifyBin, "inspect", "--help"}}) {
+            auto hr = runCmd(hcmd);
+            require(hr.rc == 0, "[1] help command failed");
+            require(hr.out.find("--assets <scene_manifest.json>") != std::string::npos, "[1] help missing --assets");
+            require(hr.out.find("--max-instances <n>") != std::string::npos, "[1] help missing --max-instances");
+            require(hr.out.find("--inject-mouse") != std::string::npos, "[1] help missing --inject-mouse");
+            require(hr.out.find("--inject-cmd") != std::string::npos, "[1] help missing --inject-cmd");
+            require(hr.out.find("--validate <file.json>") != std::string::npos, "[1] help missing schema --validate");
+            require(hr.out.find("--gates <G1,G2,...>") != std::string::npos, "[1] help missing gate --gates");
+            require(hr.out.find("--resume-save <save.lss2>") != std::string::npos, "[1] help missing play --resume-save");
+        }
+        std::cout << "[PASS] [1a] Embedded schemas == repo schemas (" << compared << " files, 0-line diff) & CLI --help parity\n";
+    }
+
+    // =========================================================================
+    // [1b] `reify new-game` -> Build -> Validate spec/policy/bundle (0 violations) -> Gate PASS
+    // =========================================================================
+    fs::path validPolicyPath;
+    std::string validPolicySha;
+    fs::path validBundlePath;
+    {
+        const fs::path projDir = workRoot / "c05_scaf_game";
+        auto ng = runCmd({reifyBin, "new-game", "--name", "c05_scaf_game", "--out", projDir.string()});
+        require(ng.rc == 0, "[1b] reify new-game failed: " + ng.out);
+
+        // Single entry-point schema validation on generated game.spec.json & policy.json (0 edits!)
+        auto vs = runCmd({reifyBin, "schema", "--validate", (projDir / "game.spec.json").string(),
+                          "--schema", "game.spec.schema.json"});
+        require(vs.rc == 0, "[1b] new-game game.spec.json failed schema validation: " + vs.out);
+        Json vsj = parseFirstJsonObject(vs.out, "[1b] game.spec validate");
+        require(vsj.at("valid").asBool() && vsj.at("issues").asArray().empty(),
+                "[1b] new-game game.spec.json must have 0 issues");
+
+        auto vp = runCmd({reifyBin, "schema", "--validate", (projDir / "policy.json").string(),
+                          "--schema", "policy.schema.json"});
+        require(vp.rc == 0, "[1b] new-game policy.json failed schema validation: " + vp.out);
+        Json vpj = parseFirstJsonObject(vp.out, "[1b] policy validate");
+        require(vpj.at("valid").asBool() && vpj.at("issues").asArray().empty(),
+                "[1b] new-game policy.json must have 0 issues");
+
+        // `reify plan --spec` also runs entry-point schema validation on game.spec.json
+        auto pl = runCmd({reifyBin, "plan", "--spec", (projDir / "game.spec.json").string()});
+        require(pl.rc == 0, "[1b] reify plan failed on new-game spec: " + pl.out);
+
+        // Immediately compile generated src/game_v3.cpp -> build/bin/libc05_scaf_game.so
+        const fs::path buildBinDir = projDir / "build" / "bin";
+        fs::create_directories(buildBinDir);
+        const fs::path builtPlugin = buildBinDir / "libc05_scaf_game.so";
+        const std::string coreInc = (repoRoot / "engine" / "modules" / "core" / "include").string();
+        const std::string hashCpp = (repoRoot / "engine" / "modules" / "core" / "src" / "core" / "hash.cpp").string();
+        auto cc = runCmd({cxxCompiler, "-shared", "-fPIC", "-std=c++23", "-O2",
+                          "-I" + coreInc,
+                          (projDir / "src" / "game_v3.cpp").string(),
+                          hashCpp,
+                          "-o", builtPlugin.string()});
+        require(cc.rc == 0 && fs::exists(builtPlugin), "[1b] Compiling generated new-game plugin failed: " + cc.out);
+
+        // Run generated verify.py end-to-end against reify CLI
+        const fs::path verifyOut = projDir / "verify_out";
+        auto vr = runCmd({"python3", (projDir / "verify.py").string(),
+                          "--build-dir", (projDir / "build").string(),
+                          "--reify-bin", reifyBin,
+                          "--out-dir", verifyOut.string(),
+                          "--ticks", "60",
+                          "--fuzz-ticks", "10000"});
+        require(vr.rc == 0, "[1b] new-game verify.py failed: " + vr.out);
+        Json vrj = parseFirstJsonObject(vr.out, "[1b] verify.py output");
+        require(vrj.at("receipt_written").asBool(), "[1b] verify.py must write receipt");
+        require(vrj.at("gate").at("gates").at("G1").asString() == "pass", "[1b] G1 must pass");
+        require(vrj.at("gate").at("gates").at("G5").asString() == "pass", "[1b] G5 must pass");
+        require(vrj.at("gate").at("checks_run").at("G1").asInt() > 0, "[1b] G1 checks_run must be > 0");
+        require(vrj.at("gate").at("checks_run").at("G5").asInt() > 0, "[1b] G5 checks_run must be > 0");
+
+        // Validate generated bundle.json through single entry-point schema validator -> 0 violations!
+        const fs::path runDir = fs::path(vrj.at("run_dir").asString());
+        validBundlePath = runDir / "bundle" / "bundle.json";
+        validPolicyPath = projDir / "policy.json";
+        validPolicySha  = sha256File(validPolicyPath);
+        auto vb = runCmd({reifyBin, "schema", "--validate", validBundlePath.string(),
+                          "--schema", "bundle.schema.json"});
+        require(vb.rc == 0, "[1b] new-game bundle.json failed schema validation: " + vb.out);
+        Json vbj = parseFirstJsonObject(vb.out, "[1b] bundle validate");
+        require(vbj.at("valid").asBool() && vbj.at("issues").asArray().empty(),
+                "[1b] new-game bundle.json must have 0 issues");
+
+        std::cout << "[PASS] [1b] new-game build + game.spec/policy/bundle 0-violation validation + verify.py PASS\n";
+    }
+
+    // =========================================================================
+    // [2] Hostile Schema, Type Mismatch, Zero-Check, Unregistered Gate (`G_NONEXISTENT`) & `"not_run"`
+    // =========================================================================
+    {
+        const fs::path badDir = workRoot / "bad_cases";
+        fs::create_directories(badDir);
+        const Json basePolicy = Json::parseFile(validPolicyPath.string());
+
+        // 2a. Bogus field in game.spec.json -> SCHEMA_VIOLATION
+        {
+            Json sp = Json::parseFile((workRoot / "c05_scaf_game" / "game.spec.json").string());
+            sp["bogus_field"] = 1;
+            const fs::path spPath = badDir / "bogus_spec.json";
+            writeTextFile(spPath, sp.dump(2) + "\n");
+            auto r = runCmd({reifyBin, "schema", "--validate", spPath.string(), "--schema", "game.spec.schema.json"});
+            require(r.rc == 1, "[2a] bogus_field in game.spec must exit 1");
+            Json j = parseFirstJsonObject(r.out, "[2a]");
+            require(!j.at("valid").asBool() && j.at("error_code").asString() == "SCHEMA_VIOLATION",
+                    "[2a] expected SCHEMA_VIOLATION");
+        }
+
+        // 2b. Bogus field in policy (top-level & nested inside G1) -> SCHEMA_VIOLATION, 0 pass, all not_run
+        for (int variant = 0; variant < 2; ++variant) {
+            Json p = basePolicy;
+            if (variant == 0) p["bogus_field"] = 1;
+            else p["G1"]["bogus_nested"] = 1;
+            const fs::path pPath = badDir / ("policy_bogus_" + std::to_string(variant) + ".json");
+            writeTextFile(pPath, p.dump(2) + "\n");
+            auto r = runCmd({reifyBin, "gate",
+                             "--policy", pPath.string(), "--policy-sha", sha256File(pPath),
+                             "--bundle", validBundlePath.string(),
+                             "--out", (badDir / ("out_bogus_" + std::to_string(variant))).string()});
+            require(r.rc == 1, "[2b] bogus policy must exit 1: " + r.out);
+            Json j = parseFirstJsonObject(r.out, "[2b]");
+            require(j.at("error_code").asString() == "SCHEMA_VIOLATION",
+                    "[2b] expected SCHEMA_VIOLATION, got: " + r.out);
+            assertZeroPassAllNotRun(j, "[2b]");
+        }
+
+        // 2c. Type mismatch in policy (G1.min_ticks = "not_an_int") -> SCHEMA_VIOLATION, 0 pass, all not_run
+        {
+            Json p = basePolicy;
+            p["G1"]["min_ticks"] = "not_an_int";
+            const fs::path pPath = badDir / "policy_type_mismatch.json";
+            writeTextFile(pPath, p.dump(2) + "\n");
+            auto r = runCmd({reifyBin, "gate",
+                             "--policy", pPath.string(), "--policy-sha", sha256File(pPath),
+                             "--bundle", validBundlePath.string(),
+                             "--out", (badDir / "out_type_mismatch").string()});
+            require(r.rc == 1, "[2c] type mismatch policy must exit 1: " + r.out);
+            Json j = parseFirstJsonObject(r.out, "[2c]");
+            require(j.at("error_code").asString() == "SCHEMA_VIOLATION",
+                    "[2c] expected SCHEMA_VIOLATION, got: " + r.out);
+            assertZeroPassAllNotRun(j, "[2c]");
+        }
+
+        // 2d. Empty obligation / zero-check gate -> ZERO_CHECKS_REJECT, 0 pass, all not_run
+        {
+            // (i) required_l3_cells: [] with require_all_l3_cells: true
+            Json p1 = basePolicy;
+            p1["G1"].asObject().erase("required_l3_cells_by_game");
+            p1["G1"]["required_l3_cells"] = Json::array();
+            const fs::path p1Path = badDir / "policy_empty_l3.json";
+            writeTextFile(p1Path, p1.dump(2) + "\n");
+            auto r1 = runCmd({reifyBin, "gate",
+                              "--policy", p1Path.string(), "--policy-sha", sha256File(p1Path),
+                              "--bundle", validBundlePath.string(),
+                              "--out", (badDir / "out_empty_l3").string()});
+            require(r1.rc == 1, "[2d-i] empty required_l3_cells must exit 1");
+            Json j1 = parseFirstJsonObject(r1.out, "[2d-i]");
+            require(j1.at("error_code").asString() == "ZERO_CHECKS_REJECT",
+                    "[2d-i] expected ZERO_CHECKS_REJECT, got: " + r1.out);
+            assertZeroPassAllNotRun(j1, "[2d-i]");
+
+            // (ii) capabilities: []
+            Json p2 = basePolicy;
+            p2["capabilities"] = Json::array();
+            const fs::path p2Path = badDir / "policy_empty_caps.json";
+            writeTextFile(p2Path, p2.dump(2) + "\n");
+            auto r2 = runCmd({reifyBin, "gate",
+                              "--policy", p2Path.string(), "--policy-sha", sha256File(p2Path),
+                              "--bundle", validBundlePath.string(),
+                              "--out", (badDir / "out_empty_caps").string()});
+            require(r2.rc == 1, "[2d-ii] empty capabilities must exit 1");
+            Json j2 = parseFirstJsonObject(r2.out, "[2d-ii]");
+            require(j2.at("error_code").asString() == "ZERO_CHECKS_REJECT",
+                    "[2d-ii] expected ZERO_CHECKS_REJECT, got: " + r2.out);
+            assertZeroPassAllNotRun(j2, "[2d-ii]");
+
+            // (iii) `--gates G6` when versus_balance is disabled -> 0 active checks -> ZERO_CHECKS_REJECT
+            auto r3 = runCmd({reifyBin, "gate",
+                              "--policy", validPolicyPath.string(), "--policy-sha", validPolicySha,
+                              "--bundle", validBundlePath.string(),
+                              "--gates", "G6",
+                              "--out", (badDir / "out_zero_active_gates").string()});
+            require(r3.rc == 1, "[2d-iii] requesting only disabled gate must exit 1");
+            Json j3 = parseFirstJsonObject(r3.out, "[2d-iii]");
+            require(j3.at("error_code").asString() == "ZERO_CHECKS_REJECT",
+                    "[2d-iii] expected ZERO_CHECKS_REJECT, got: " + r3.out);
+            assertZeroPassAllNotRun(j3, "[2d-iii]");
+        }
+
+        // 2e. Unregistered gate name (`G_NONEXISTENT`) in BOTH policy AND `--gates` -> UNKNOWN_GATE
+        {
+            Json p = basePolicy;
+            p["G_NONEXISTENT"] = Json::object();
+            const fs::path pPath = badDir / "policy_unknown_gate.json";
+            writeTextFile(pPath, p.dump(2) + "\n");
+            auto r1 = runCmd({reifyBin, "gate",
+                              "--policy", pPath.string(), "--policy-sha", sha256File(pPath),
+                              "--bundle", validBundlePath.string(),
+                              "--out", (badDir / "out_unknown_gate_policy").string()});
+            require(r1.rc == 1, "[2e-i] unknown gate in policy must exit 1");
+            Json j1 = parseFirstJsonObject(r1.out, "[2e-i]");
+            require(j1.at("error_code").asString() == "UNKNOWN_GATE",
+                    "[2e-i] expected UNKNOWN_GATE, got: " + r1.out);
+            assertZeroPassAllNotRun(j1, "[2e-i]");
+
+            auto r2 = runCmd({reifyBin, "gate",
+                              "--policy", validPolicyPath.string(), "--policy-sha", validPolicySha,
+                              "--bundle", validBundlePath.string(),
+                              "--gates", "G1,G_NONEXISTENT",
+                              "--out", (badDir / "out_unknown_gate_cli").string()});
+            require(r2.rc == 1, "[2e-ii] unknown gate in --gates must exit 1");
+            Json j2 = parseFirstJsonObject(r2.out, "[2e-ii]");
+            require(j2.at("error_code").asString() == "UNKNOWN_GATE",
+                    "[2e-ii] expected UNKNOWN_GATE, got: " + r2.out);
+            assertZeroPassAllNotRun(j2, "[2e-ii]");
+        }
+
+        // 2f. Selective `--gates G1`: G1 passes (checks_run > 0), unrequested enabled G5 is "not_run" (checks_run == 0)
+        {
+            auto r = runCmd({reifyBin, "gate",
+                             "--policy", validPolicyPath.string(), "--policy-sha", validPolicySha,
+                             "--bundle", validBundlePath.string(),
+                             "--gates", "G1",
+                             "--out", (badDir / "out_only_g1").string()});
+            require(r.rc == 0, "[2f] selective --gates G1 should pass: " + r.out);
+            Json j = parseFirstJsonObject(r.out, "[2f]");
+            require(j.at("gates").at("G1").asString() == "pass", "[2f] G1 must pass");
+            require(j.at("gates").at("G5").asString() == "not_run", "[2f] unrequested G5 must be 'not_run'");
+            require(j.at("checks_run").at("G1").asInt() > 0, "[2f] G1 checks_run must be > 0");
+            require(j.at("checks_run").at("G5").asInt() == 0, "[2f] G5 checks_run must be 0");
+        }
+
+        // 2g. Missing or null candidate `evidence.G1` when policy requires `G1` -> fail-closed reject (no policy bypass!)
+        for (int variant = 0; variant < 2; ++variant) {
+            const std::string tag = (variant == 0) ? "omitted" : "null";
+            const fs::path evBDir = badDir / ("bundle_g1_" + tag);
+            fs::copy(validBundlePath.parent_path(), evBDir, fs::copy_options::recursive);
+            Json evDoc = Json::parseFile((evBDir / "evidence.json").string());
+            if (variant == 0) evDoc.asObject().erase("G1");
+            else evDoc["G1"] = Json(nullptr);
+            writeTextFile(evBDir / "evidence.json", evDoc.dump(2) + "\n");
+            Json bDoc = Json::parseFile((evBDir / "bundle.json").string());
+            bDoc["artifacts"]["evidence_json"] = artifactEntry(evBDir, "evidence.json");
+            const fs::path bPath = evBDir / "bundle.json";
+            writeTextFile(bPath, bDoc.dump(2) + "\n");
+
+            Json pReq = basePolicy;
+            pReq["G1"]["min_ticks"] = 999999;
+            pReq["G1"].asObject().erase("required_l3_cells_by_game");
+            pReq["G1"]["required_l3_cells"] = Json(Json::Array{"absent_required_cell"});
+            const fs::path pReqPath = badDir / ("policy_g1_" + tag + ".json");
+            writeTextFile(pReqPath, pReq.dump(2) + "\n");
+
+            const fs::path outDir = badDir / ("out_g1_" + tag);
+            auto r = runCmd({reifyBin, "gate",
+                             "--policy", pReqPath.string(), "--policy-sha", sha256File(pReqPath),
+                             "--bundle", bPath.string(),
+                             "--out", outDir.string()});
+            require(r.rc == 1, "[2g-" + tag + "] missing/null evidence.G1 must exit 1: " + r.out);
+            Json j = parseFirstJsonObject(r.out, "[2g-" + tag + "]");
+            require(j.at("gates").at("G1").asString() == "reject", "[2g-" + tag + "] G1 must reject");
+            require(!j.at("promotion_authorized").asBool(), "[2g-" + tag + "] promotion_authorized must be false");
+            require(!j.at("receipt_written").asBool(), "[2g-" + tag + "] receipt_written must be false");
+            require(!fs::exists(outDir / "receipt.sha256"), "[2g-" + tag + "] receipt.sha256 must not exist");
+            require(j.at("error_code").asString() == "MISSING_CANDIDATE_EVIDENCE",
+                    "[2g-" + tag + "] expected MISSING_CANDIDATE_EVIDENCE, got: " + r.out);
+            // Verify policy floor & required L3 cell violations were ALSO evaluated despite absent candidate G1
+            const Json rep = Json::parseFile((outDir / "report.json").string());
+            bool sawMissing = false, sawFloor = false, sawCell = false;
+            for (const auto& f : rep.at("failures").asArray()) {
+                const std::string rl = f.at("rule").asString();
+                if (rl == "g1.missing_candidate_evidence") sawMissing = true;
+                if (rl == "fuzz_ticks") sawFloor = true;
+                if (rl == "l3_required.absent_required_cell") sawCell = true;
+            }
+            require(sawMissing && sawFloor && sawCell,
+                    "[2g-" + tag + "] expected missing_candidate_evidence + fuzz_ticks + absent_required_cell failures");
+        }
+
+        // 2h. `text_ui`-only policy + `--gates G1` with invariant-hook plugin -> plugin activates G1 (no premature ZERO_CHECKS_REJECT)
+        {
+            Json pUi = Json::object();
+            pUi["version"]      = basePolicy.at("version");
+            pUi["capabilities"] = Json(Json::Array{"text_ui"});
+            pUi["G5"]           = basePolicy.at("G5");
+            const fs::path pUiPath = badDir / "policy_ui_only.json";
+            writeTextFile(pUiPath, pUi.dump(2) + "\n");
+            const fs::path outDir = badDir / "out_ui_only_g1";
+            auto r = runCmd({reifyBin, "gate",
+                             "--policy", pUiPath.string(), "--policy-sha", sha256File(pUiPath),
+                             "--bundle", validBundlePath.string(),
+                             "--gates", "G1",
+                             "--out", outDir.string()});
+            require(r.rc == 0, "[2h] text_ui policy + --gates G1 with invariant plugin must exit 0: " + r.out);
+            Json j = parseFirstJsonObject(r.out, "[2h]");
+            require(j.at("gates").at("G1").asString() == "pass", "[2h] G1 must pass");
+            require(j.at("gates").at("G5").asString() == "not_run", "[2h] G5 must be not_run");
+            require(j.at("partial_gate_run").asBool(), "[2h] partial_gate_run must be true");
+            require(!j.at("promotion_authorized").asBool(), "[2h] promotion_authorized must be false");
+            require(!j.at("receipt_written").asBool(), "[2h] receipt_written must be false");
+            require(!fs::exists(outDir / "receipt.sha256"), "[2h] receipt.sha256 must not exist");
+        }
+
+        std::cout << "[PASS] [2] Bogus fields, type mismatch, zero-check, UNKNOWN_GATE, evidence omission & plugin-G1 verified\n";
+    }
+
+    // =========================================================================
+    // [3] `game_id` Boundary Length SSOT = 23 Bytes (`abi_v3.h` == Schemas == CLI == Scaffolder)
+    // =========================================================================
+    {
+        const fs::path gidDir = workRoot / "game_id_ssot";
+        fs::create_directories(gidDir);
+
+        // Verify schema JSON files literally encode maxLength == 23
+        const Json specSchema = Json::parseFile((repoRoot / "engine/modules/verify/schemas/game.spec.schema.json").string());
+        const Json bndlSchema = Json::parseFile((repoRoot / "engine/modules/verify/schemas/bundle.schema.json").string());
+        require(specSchema.at("properties").at("game_id").at("maxLength").asInt() == 23,
+                "[3] game.spec.schema.json game_id.maxLength must be 23");
+        require(bndlSchema.at("properties").at("game_id").at("maxLength").asInt() == 23,
+                "[3] bundle.schema.json game_id.maxLength must be 23");
+
+        const std::string id23 = "g_123456789012345678901";  // 23 bytes
+        const std::string id24 = "g_1234567890123456789012"; // 24 bytes
+        require(id23.size() == 23u && id24.size() == 24u, "[3] id length sanity");
+
+        // Scaffolder: 23 passes, 24 rejected
+        auto ng23 = runCmd({reifyBin, "new-game", "--name", id23, "--out", (gidDir / "p23").string()});
+        require(ng23.rc == 0, "[3] new-game with 23-byte game_id must pass: " + ng23.out);
+        auto ng24 = runCmd({reifyBin, "new-game", "--name", id24, "--out", (gidDir / "p24").string()});
+        require(ng24.rc != 0, "[3] new-game with 24-byte game_id must be rejected");
+
+        // Single entry-point validator on game.spec.json: 23 passes, 24 rejected
+        auto vs23 = runCmd({reifyBin, "schema", "--validate", (gidDir / "p23" / "game.spec.json").string(),
+                            "--schema", "game.spec.schema.json"});
+        require(vs23.rc == 0, "[3] 23-byte game_id spec must pass schema validation");
+        Json sp24 = Json::parseFile((gidDir / "p23" / "game.spec.json").string());
+        sp24["game_id"] = id24;
+        const fs::path sp24Path = gidDir / "spec24.json";
+        writeTextFile(sp24Path, sp24.dump(2) + "\n");
+        auto vs24 = runCmd({reifyBin, "schema", "--validate", sp24Path.string(), "--schema", "game.spec.schema.json"});
+        require(vs24.rc == 1, "[3] 24-byte game_id spec must fail schema validation");
+
+        // Single entry-point validator & `reify gate` on bundle.json: 23 passes schema, 24 rejected
+        Json b23 = Json::parseFile(validBundlePath.string());
+        b23["game_id"] = id23;
+        const fs::path b23Path = gidDir / "bundle23.json";
+        writeTextFile(b23Path, b23.dump(2) + "\n");
+        auto vb23 = runCmd({reifyBin, "schema", "--validate", b23Path.string(), "--schema", "bundle.schema.json"});
+        require(vb23.rc == 0, "[3] 23-byte game_id bundle must pass schema validation");
+
+        Json b24 = b23;
+        b24["game_id"] = id24;
+        const fs::path b24Path = gidDir / "bundle24.json";
+        writeTextFile(b24Path, b24.dump(2) + "\n");
+        auto vb24 = runCmd({reifyBin, "schema", "--validate", b24Path.string(), "--schema", "bundle.schema.json"});
+        require(vb24.rc == 1, "[3] 24-byte game_id bundle must fail schema validation");
+
+        auto g24 = runCmd({reifyBin, "gate",
+                           "--policy", validPolicyPath.string(), "--policy-sha", validPolicySha,
+                           "--bundle", b24Path.string(),
+                           "--out", (gidDir / "out_b24").string()});
+        require(g24.rc == 1, "[3] gate must reject 24-byte game_id bundle");
+        Json g24j = parseFirstJsonObject(g24.out, "[3] gate b24");
+        require(g24j.at("error_code").asString() == "SCHEMA_VIOLATION", "[3] expected SCHEMA_VIOLATION on 24-byte game_id");
+        assertZeroPassAllNotRun(g24j, "[3] gate b24");
+
+        std::cout << "[PASS] [3] game_id SSOT=23 bytes verified across abi_v3.h, schemas, scaffolder, validator & gate\n";
+    }
+
+    // =========================================================================
+    // [4] Genre-Neutral Non-Combat Resource Deduction (damage > 0, 0 Audio Events) + No Fake 0.85/1.15 Stub
+    // =========================================================================
+    {
+        const fs::path ncDir = workRoot / "noncombat_gate";
+        const fs::path bDir  = ncDir / "bundle";
+        fs::create_directories(bDir);
+
+        const fs::path tapePath = bDir / "input.aei3";
+        const fs::path wavPath  = bDir / "audio.wav";
+        const fs::path prePath  = bDir / "audio.f32";
+        const uint32_t kTicks   = 60u;
+
+        auto bot = runCmd({reifyBin, "run", "--game", gameNonComSo, "--mode", "bot",
+                           "--seed", "20261228", "--ticks", std::to_string(kTicks),
+                           "--record", tapePath.string(),
+                           "--write-wav", wavPath.string(),
+                           "--write-prewrite", prePath.string(),
+                           "--out", (ncDir / "bot_out").string()});
+        require(bot.rc == 0, "[4] non-combat bot run failed: " + bot.out);
+        Json botj = parseFirstJsonObject(bot.out, "[4] non-combat bot");
+        require(botj.at("contacts").asInt() == static_cast<int64_t>(kTicks), "[4] expected positive non-combat deductions");
+        require(botj.at("audio_events").asInt() == 0, "[4] expected 0 audio events");
+        require(botj.at("contact_without_sound").asInt() == 0,
+                "[4] non-combat deduction without audio MUST NOT increment contact_without_sound");
+
+        auto rep = runCmd({reifyBin, "run", "--game", gameNonComSo, "--mode", "replay",
+                           "--input", tapePath.string(),
+                           "--out", (ncDir / "rep_out").string()});
+        require(rep.rc == 0, "[4] non-combat replay failed: " + rep.out);
+        Json repj = parseFirstJsonObject(rep.out, "[4] non-combat replay");
+        require(repj.at("state_chain_sha256").asString() == botj.at("state_chain_sha256").asString(),
+                "[4] bot vs replay state chain mismatch");
+        require(repj.at("contact_without_sound").asInt() == 0,
+                "[4] replay contact_without_sound must be 0");
+
+        auto fz = runCmd({reifyBin, "fuzz", "--game", gameNonComSo,
+                          "--seed", "20261228", "--ticks", "1000", "--require-l3",
+                          "--out", (ncDir / "fuzz_out").string()});
+        require(fz.rc == 0, "[4] non-combat fuzz failed: " + fz.out);
+        Json fzj = parseFirstJsonObject(fz.out, "[4] non-combat fuzz");
+
+        fs::copy_file(gameNonComSo, bDir / "plugin.so", fs::copy_options::overwrite_existing);
+        writeWatertightCubeAemesh(bDir / "mesh.aemesh");
+        writeNonDegeneratePng(bDir / "frame_actual.png", 64u, 64u);
+        fs::copy_file(bDir / "frame_actual.png", bDir / "frame_ref.png", fs::copy_options::overwrite_existing);
+        fs::copy_file(bDir / "frame_actual.png", bDir / "frame_repeat.png", fs::copy_options::overwrite_existing);
+
+        Json ev = Json::object();
+        ev["run_id"] = "c05-noncombat-run";
+        {
+            Json e1 = Json::object();
+            e1["fuzz_ticks"]          = fzj.at("ticks_executed");
+            e1["violations_total"]    = 0;
+            e1["snapshot_checks"]     = fzj.at("snapshot_checks");
+            e1["snapshot_mismatches"] = fzj.at("snapshot_mismatches");
+            e1["live_equals_replay"]  = true;
+            e1["state_chain_sha256"]  = botj.at("state_chain_sha256");
+            e1["l3_event_mask"]       = botj.at("l3_event_mask");
+            e1["l3_coverage"]         = fzj.at("l3_matrix").at("hits");
+            ev["G1"] = e1;
+        }
+        {
+            Json e2 = Json::object();
+            e2["max_penetration_mm"] = 0.0;
+            e2["min_area_ratio"]     = 1.0;
+            e2["max_area_ratio"]     = 1.0;
+            e2["worst_pose"]         = "rest";
+            ev["G2"] = e2;
+        }
+        {
+            Json e3 = Json::object();
+            e3["contact_sample_offset_max"] = 0;
+            e3["contact_without_sound"]     = 0;
+            ev["G3"] = e3;
+        }
+        {
+            Json e4 = Json::object();
+            e4["nan_pixels"]              = 0;
+            e4["inf_pixels"]              = 0;
+            e4["repeat_frame_mismatches"] = 0;
+            ev["G4"] = e4;
+        }
+        {
+            Json e5 = Json::object();
+            e5["hud_overlap_pairs"]     = botj.at("hud_overlap_pairs");
+            e5["hud_out_of_safe_area"]  = botj.at("hud_out_of_safe_area");
+            e5["hud_min_wcag_contrast"] = botj.at("hud_min_wcag_contrast");
+            ev["G5"] = e5;
+        }
+        writeTextFile(bDir / "evidence.json", ev.dump(2) + "\n");
+
+        Json arts = Json::object();
+        arts["evidence_json"]  = artifactEntry(bDir, "evidence.json");
+        arts["input_tape"]     = artifactEntry(bDir, "input.aei3");
+        arts["plugin_so"]      = artifactEntry(bDir, "plugin.so");
+        arts["mesh_aemesh"]    = artifactEntry(bDir, "mesh.aemesh");
+        arts["frame_actual"]   = artifactEntry(bDir, "frame_actual.png");
+        arts["frame_ref"]      = artifactEntry(bDir, "frame_ref.png");
+        arts["frame_repeat"]   = artifactEntry(bDir, "frame_repeat.png");
+        arts["audio_wav"]      = artifactEntry(bDir, "audio.wav");
+        arts["audio_prewrite"] = artifactEntry(bDir, "audio.f32");
+
+        Json bndl = Json::object();
+        bndl["version"]           = "ae.bundle/3";
+        bndl["game_id"]           = "c05_noncombat";
+        bndl["run_id"]            = "c05-noncombat-run";
+        bndl["abi_version"]       = 3;
+        bndl["abi_layout_hash"]   = hexU64(ae_abi_v3_compute_layout_hash());
+        bndl["plugin_sha256"]     = arts.at("plugin_so").at("sha256");
+        bndl["input_tape_sha256"] = arts.at("input_tape").at("sha256");
+        bndl["tick_count"]        = static_cast<int64_t>(kTicks);
+        bndl["sample_rate"]       = 48000;
+        bndl["audio_frames"]      = static_cast<int64_t>(kTicks * 800u);
+        bndl["artifacts"]         = arts;
+        const fs::path bndlPath   = bDir / "bundle.json";
+        writeTextFile(bndlPath, bndl.dump(2) + "\n");
+
+        // Tight G2 area ratio [0.95, 1.05] would have FAILED if fake 0.85/1.15 stub still existed!
+        // Audio capability enabled on a non-combat plugin with damage>0 and 0 audio events would have FAILED G3 before C05!
+        Json pol = Json::object();
+        pol["version"]      = "ae.policy/2";
+        pol["capabilities"] = Json(Json::Array{"custom_invariants", "text_ui", "audio", "3d_scene"});
+        {
+            Json g1 = Json::object();
+            g1["min_ticks"]              = 1000;
+            g1["independent_fuzz_ticks"] = 1000;
+            g1["require_all_l3_cells"]   = true;
+            g1["required_l3_cells"]      = Json(Json::Array{"ledger_tick"});
+            pol["G1"] = g1;
+        }
+        {
+            Json g2 = Json::object();
+            g2["min_triangles"]      = 12;
+            g2["max_penetration_mm"] = 1.0;
+            g2["min_area_ratio"]     = 0.95;
+            g2["max_area_ratio"]     = 1.05;
+            pol["G2"] = g2;
+        }
+        {
+            Json g3 = Json::object();
+            g3["max_sample_offset"] = 0;
+            pol["G3"] = g3;
+        }
+        {
+            Json g4 = Json::object();
+            g4["max_rgb_mae8"]            = 0.5;
+            g4["pinned_ref_frame_sha256"] = arts.at("frame_ref").at("sha256");
+            pol["G4"] = g4;
+        }
+        {
+            Json g5 = Json::object();
+            g5["lufs_min"]          = -36.0;
+            g5["lufs_max"]          = -10.0;
+            g5["max_dbtp"]          = -1.5;
+            g5["max_abs_dc"]        = 0.001;
+            g5["min_wcag_contrast"] = 4.5;
+            pol["G5"] = g5;
+        }
+        const fs::path polPath = ncDir / "policy.json";
+        writeTextFile(polPath, pol.dump(2) + "\n");
+
+        auto gr = runCmd({reifyBin, "gate",
+                          "--policy", polPath.string(), "--policy-sha", sha256File(polPath),
+                          "--bundle", bndlPath.string(),
+                          "--out", (ncDir / "gate_out").string(),
+                          "--timeout-ms", "30000"});
+        require(gr.rc == 0, "[4] Non-combat + tight G2 gate must PASS: " + gr.out);
+        Json gj = parseFirstJsonObject(gr.out, "[4] gate");
+        require(gj.at("gates").at("G1").asString() == "pass", "[4] G1 must pass");
+        require(gj.at("gates").at("G2").asString() == "pass", "[4] G2 tight [0.95,1.05] must pass without fake 0.85/1.15");
+        require(gj.at("gates").at("G3").asString() == "pass", "[4] G3 must pass for non-combat 0-audio deductions");
+        require(gj.at("gates").at("G4").asString() == "pass", "[4] G4 must pass");
+        require(gj.at("gates").at("G5").asString() == "pass", "[4] G5 must pass");
+        require(gj.at("receipt_written").asBool(), "[4] receipt must be written");
+
+        // [4b] Architectural closure regressions (64-bit G4 no-wrap, strict evidence fields, root run_id,
+        //      iteration ceilings, capability policy schema-runtime parity, audio-only vs text_ui-only G5).
+        {
+            const fs::path regDir = ncDir / "reg_closure";
+            fs::create_directories(regDir);
+
+            auto writeMutatedBundle = [&](const std::string& tag, const Json& newEv,
+                                          bool corruptRepeatFrame = false) -> fs::path {
+                const fs::path mb = regDir / ("b_" + tag);
+                fs::copy(bDir, mb, fs::copy_options::recursive);
+                writeTextFile(mb / "evidence.json", newEv.dump(2) + "\n");
+                if (corruptRepeatFrame) {
+                    const fs::path alt = mb / "frame_repeat.png";
+                    std::vector<uint8_t> rgb(64u * 64u * 3u, 0u);
+                    for (uint32_t y = 0; y < 64u; ++y) {
+                        for (uint32_t x = 0; x < 64u; ++x) {
+                            const size_t idx = (static_cast<size_t>(y) * 64u + x) * 3u;
+                            rgb[idx + 0u] = static_cast<uint8_t>(((x * 7u + y * 13u) ^ 0x5Au) & 0xFFu);
+                            rgb[idx + 1u] = static_cast<uint8_t>(((x * 11u + y * 5u) ^ 0xA5u) & 0xFFu);
+                            rgb[idx + 2u] = static_cast<uint8_t>(((x * 3u + y * 17u) ^ 0x3Cu) & 0xFFu);
+                        }
+                    }
+                    writePngRgb24(alt.string(), 64u, 64u, rgb.data());
+                }
+                Json bm = Json::parseFile((mb / "bundle.json").string());
+                bm["artifacts"]["evidence_json"] = artifactEntry(mb, "evidence.json");
+                if (corruptRepeatFrame) {
+                    bm["artifacts"]["frame_repeat"] = artifactEntry(mb, "frame_repeat.png");
+                }
+                const fs::path bmp = mb / "bundle.json";
+                writeTextFile(bmp, bm.dump(2) + "\n");
+                return bmp;
+            };
+
+            // (i) P0-1: 64-bit G4 wrap-around (2^32 on nan_pixels and 2^32-1 + 1 on repeat_frame_mismatches) -> REJECT
+            {
+                Json evWrap = ev;
+                evWrap["G4"]["nan_pixels"] = static_cast<int64_t>(4294967296LL);
+                const fs::path bp = writeMutatedBundle("g4_nan_2p32", evWrap);
+                auto r = runCmd({reifyBin, "gate",
+                                 "--policy", polPath.string(), "--policy-sha", sha256File(polPath),
+                                 "--bundle", bp.string(), "--out", (regDir / "out_g4_nan").string()});
+                require(r.rc == 1, "[4b-i] G4 nan_pixels=2^32 must exit 1: " + r.out);
+                Json rj = parseFirstJsonObject(r.out, "[4b-i]");
+                require(rj.at("gates").at("G4").asString() == "reject", "[4b-i] G4 must reject");
+                require(!rj.at("receipt_written").asBool(), "[4b-i] no receipt");
+            }
+            {
+                Json evWrap = ev;
+                evWrap["G4"]["repeat_frame_mismatches"] = static_cast<int64_t>(4294967295LL);
+                const fs::path bp = writeMutatedBundle("g4_rep_2p32m1", evWrap, true);
+                auto r = runCmd({reifyBin, "gate",
+                                 "--policy", polPath.string(), "--policy-sha", sha256File(polPath),
+                                 "--bundle", bp.string(), "--out", (regDir / "out_g4_rep").string()});
+                require(r.rc == 1, "[4b-i2] G4 repeat_frame_mismatches=2^32-1 + indep=1 must exit 1: " + r.out);
+                Json rj = parseFirstJsonObject(r.out, "[4b-i2]");
+                require(rj.at("gates").at("G4").asString() == "reject", "[4b-i2] G4 must reject");
+                require(!rj.at("receipt_written").asBool(), "[4b-i2] no receipt");
+            }
+
+            // (ii) P0-2: Omitted l3_event_mask (no silent fallback) & empty G2/G4/G5 & no-G3-block-or-evidence -> REJECT
+            {
+                Json evNoMask = ev;
+                evNoMask["G1"].asObject().erase("l3_event_mask");
+                const fs::path bp = writeMutatedBundle("g1_no_mask", evNoMask);
+                auto r = runCmd({reifyBin, "gate",
+                                 "--policy", polPath.string(), "--policy-sha", sha256File(polPath),
+                                 "--bundle", bp.string(), "--out", (regDir / "out_no_mask").string()});
+                require(r.rc == 1, "[4b-ii] omitted l3_event_mask must exit 1: " + r.out);
+            }
+            for (const char* gname : {"G2", "G4", "G5"}) {
+                Json evEmpty = ev;
+                evEmpty[gname] = Json::object();
+                const fs::path bp = writeMutatedBundle(std::string("empty_") + gname, evEmpty);
+                auto r = runCmd({reifyBin, "gate",
+                                 "--policy", polPath.string(), "--policy-sha", sha256File(polPath),
+                                 "--bundle", bp.string(), "--out", (regDir / (std::string("out_empty_") + gname)).string()});
+                require(r.rc == 1, std::string("[4b-ii] empty ") + gname + " must exit 1: " + r.out);
+                Json rj = parseFirstJsonObject(r.out, std::string("[4b-ii-") + gname + "]");
+                require(rj.at("gates").at(gname).asString() == "reject", std::string("[4b-ii] ") + gname + " must reject");
+            }
+            {
+                Json polNoG3 = pol;
+                polNoG3.asObject().erase("G3");
+                const fs::path pNoG3 = regDir / "pol_no_g3.json";
+                writeTextFile(pNoG3, polNoG3.dump(2) + "\n");
+                Json evNoG3 = ev;
+                evNoG3.asObject().erase("G3");
+                const fs::path bp = writeMutatedBundle("no_g3_ev", evNoG3);
+                auto r = runCmd({reifyBin, "gate",
+                                 "--policy", pNoG3.string(), "--policy-sha", sha256File(pNoG3),
+                                 "--bundle", bp.string(), "--out", (regDir / "out_no_g3").string()});
+                require(r.rc == 1, "[4b-ii] missing G3 evidence with audio capability must exit 1: " + r.out);
+            }
+
+            // (iii) P0-3: Unconditional root evidence object & run_id match even on text_ui-only policy
+            {
+                Json pUiOnly = Json::object();
+                pUiOnly["version"]      = "ae.policy/2";
+                pUiOnly["capabilities"] = Json(Json::Array{"text_ui"});
+                Json g5u = Json::object();
+                g5u["min_wcag_contrast"] = 4.5;
+                pUiOnly["G5"] = g5u;
+                const fs::path pUiPath = regDir / "pol_ui_only.json";
+                writeTextFile(pUiPath, pUiOnly.dump(2) + "\n");
+
+                const fs::path bpNull = writeMutatedBundle("ev_null", Json(nullptr));
+                auto rNull = runCmd({reifyBin, "gate",
+                                     "--policy", pUiPath.string(), "--policy-sha", sha256File(pUiPath),
+                                     "--bundle", bpNull.string(), "--out", (regDir / "out_ev_null").string()});
+                require(rNull.rc == 1, "[4b-iii] evidence=null on text_ui policy must exit 1: " + rNull.out);
+
+                Json evBadId = ev;
+                evBadId["run_id"] = "wrong-run-id";
+                const fs::path bpBadId = writeMutatedBundle("ev_wrong_id", evBadId);
+                auto rId = runCmd({reifyBin, "gate",
+                                   "--policy", pUiPath.string(), "--policy-sha", sha256File(pUiPath),
+                                   "--bundle", bpBadId.string(), "--out", (regDir / "out_ev_wrong_id").string()});
+                require(rId.rc == 1, "[4b-iii] mismatched run_id on text_ui policy must exit 1: " + rId.out);
+            }
+
+            // (iv) P0-5 & P1-1: Iteration ceilings + capability-required policy blocks + audio-only without min_wcag_contrast
+            {
+                Json pWrap = pol;
+                pWrap["G1"]["min_ticks"] = static_cast<int64_t>(4294967297LL);
+                const fs::path pWrapPath = regDir / "pol_g1_ceil.json";
+                writeTextFile(pWrapPath, pWrap.dump(2) + "\n");
+                auto rs = runCmd({reifyBin, "schema", "--validate", pWrapPath.string(), "--schema", "policy"});
+                require(rs.rc == 1, "[4b-iv] schema must reject G1.min_ticks > 1e8");
+                auto rg = runCmd({reifyBin, "gate",
+                                  "--policy", pWrapPath.string(), "--policy-sha", sha256File(pWrapPath),
+                                  "--bundle", bndlPath.string(), "--out", (regDir / "out_g1_ceil").string()});
+                require(rg.rc == 1, "[4b-iv] gate must reject G1.min_ticks > 1e8 with rc=1");
+                require(parseFirstJsonObject(rg.out, "[4b-iv]").at("error_code").asString() == "SCHEMA_VIOLATION",
+                        "[4b-iv] expected SCHEMA_VIOLATION");
+            }
+            {
+                Json pNoG2 = pol;
+                pNoG2.asObject().erase("G2");
+                const fs::path pNoG2Path = regDir / "pol_no_g2.json";
+                writeTextFile(pNoG2Path, pNoG2.dump(2) + "\n");
+                auto rs = runCmd({reifyBin, "schema", "--validate", pNoG2Path.string(), "--schema", "policy"});
+                require(rs.rc == 1, "[4b-iv] schema must reject 3d_scene policy without G2");
+                auto rg = runCmd({reifyBin, "gate",
+                                  "--policy", pNoG2Path.string(), "--policy-sha", sha256File(pNoG2Path),
+                                  "--bundle", bndlPath.string(), "--out", (regDir / "out_no_g2").string()});
+                require(rg.rc == 1, "[4b-iv] gate must reject missing G2 with rc=1 (never exit 2): " + rg.out);
+                require(parseFirstJsonObject(rg.out, "[4b-iv-g2]").at("error_code").asString() == "SCHEMA_VIOLATION",
+                        "[4b-iv] expected SCHEMA_VIOLATION for missing G2");
+            }
+            {
+                Json pAudOnly = Json::object();
+                pAudOnly["version"]      = "ae.policy/2";
+                pAudOnly["capabilities"] = Json(Json::Array{"audio"});
+                pAudOnly["G3"]           = pol.at("G3");
+                Json g5a = pol.at("G5");
+                g5a.asObject().erase("min_wcag_contrast");
+                pAudOnly["G5"] = g5a;
+                const fs::path pAudPath = regDir / "pol_audio_no_wcag.json";
+                writeTextFile(pAudPath, pAudOnly.dump(2) + "\n");
+                auto rs = runCmd({reifyBin, "schema", "--validate", pAudPath.string(), "--schema", "policy"});
+                require(rs.rc == 0, "[4b-iv] schema must accept audio-only policy without min_wcag_contrast: " + rs.out);
+                auto rg = runCmd({reifyBin, "gate",
+                                  "--policy", pAudPath.string(), "--policy-sha", sha256File(pAudPath),
+                                  "--bundle", bndlPath.string(), "--out", (regDir / "out_audio_no_wcag").string()});
+                require(rg.rc == 0, "[4b-iv] gate must accept audio-only policy without min_wcag_contrast: " + rg.out);
+                Json rj = parseFirstJsonObject(rg.out, "[4b-iv-aud]");
+                require(rj.at("gates").at("G5").asString() == "pass", "[4b-iv] G5 must pass");
+                require(rj.at("receipt_written").asBool(), "[4b-iv] receipt must be written");
+            }
+            {
+                Json pUiEmpty = Json::object();
+                pUiEmpty["version"]      = "ae.policy/2";
+                pUiEmpty["capabilities"] = Json(Json::Array{"text_ui"});
+                pUiEmpty["G5"]           = Json::object();
+                const fs::path pUiEPath = regDir / "pol_ui_no_wcag.json";
+                writeTextFile(pUiEPath, pUiEmpty.dump(2) + "\n");
+                auto rs = runCmd({reifyBin, "schema", "--validate", pUiEPath.string(), "--schema", "policy"});
+                require(rs.rc == 1, "[4b-iv] schema must reject text_ui policy with empty G5");
+                auto rg = runCmd({reifyBin, "gate",
+                                  "--policy", pUiEPath.string(), "--policy-sha", sha256File(pUiEPath),
+                                  "--bundle", bndlPath.string(), "--out", (regDir / "out_ui_no_wcag").string()});
+                require(rg.rc == 1, "[4b-iv] gate must reject text_ui policy with empty G5 (rc=1, never exit 2)");
+                require(parseFirstJsonObject(rg.out, "[4b-iv-ui]").at("error_code").asString() == "SCHEMA_VIOLATION",
+                        "[4b-iv] expected SCHEMA_VIOLATION for text_ui empty G5");
+            }
+        }
+
+        std::cout << "[PASS] [4] Non-combat 0-audio G3 PASS, tight G2 PASS & C25 closure regressions PASS\n";
+    }
+
+    // =========================================================================
+    // [5] 10,000-Tick LSS2 Save + 120-Tick WAL Tail Recovery (0-Bit Match) & Atomic 0-Byte Rejection
+    // =========================================================================
+    {
+        const fs::path walDir = workRoot / "save_wal";
+        fs::create_directories(walDir);
+
+        auto plugin = ae::session::PluginV3::load(gameFullSo);
+        const uint64_t kSeed       = 20261228ULL;
+        const uint64_t kBaseTicks  = 10000ULL;
+        const uint64_t kWalTicks   = 120ULL;
+        const uint64_t kTotalTicks = kBaseTicks + kWalTicks;
+        const AeHostSpeedV3 kSpeed = ae_host_speed_v3_make(1u, 1u);
+
+        auto makeEventForTick = [](uint64_t t) -> AeInputEventV3 {
+            AeInputEventV3 ev{};
+            ev.tick       = t;
+            ev.command_id = t + 1u;
+            ev.source     = 1u;
+            // Deterministic varied actions across 10,120 ticks
+            const uint64_t mod = t % 17u;
+            if (mod == 0u)      { ev.action = 1u; ev.v[0] = 1; }
+            else if (mod == 5u) { ev.action = 2u; ev.v[0] = -1; }
+            else if (mod == 9u) { ev.action = 3u; ev.v[1] = 2; }
+            else if (mod == 13u){ ev.action = 4u; ev.v[0] = 1; ev.v[1] = 1; }
+            else                { ev.action = 0u; }
+            return ev;
+        };
+
+        // 5a. Continuous 0 -> 10,120 baseline run
+        ae::session::StepperV3 contStepper(plugin, kSeed);
+        Sha256 tailStateChain;
+        Sha256 tailCmdChain;
+        Sha256 tailAudioChain;
+        Sha256 tailPcmChain;
+        std::vector<AeCommandResultV3> contTailCmds;
+        std::vector<std::vector<AeAudioEventV3>> contTailAudio;
+        for (uint64_t t = 0u; t < kTotalTicks; ++t) {
+            std::vector<AeInputEventV3> evs;
+            AeInputEventV3 ev = makeEventForTick(t);
+            if (ev.action != 0u) evs.push_back(ev);
+            contStepper.begin(evs, {}, kSpeed);
+            auto cs = contStepper.commit();
+            if (t >= kBaseTicks) {
+                tailStateChain.update(&cs.summary, sizeof(cs.summary));
+                for (const auto& r : cs.commandResults) {
+                    tailCmdChain.update(&r, sizeof(r));
+                    contTailCmds.push_back(r);
+                }
+                if (!cs.audioEvents.empty()) {
+                    tailAudioChain.update(cs.audioEvents.data(), cs.audioEvents.size() * sizeof(AeAudioEventV3));
+                }
+                if (!cs.audioPcm.empty()) {
+                    tailPcmChain.update(cs.audioPcm.data(), cs.audioPcm.size() * sizeof(float));
+                }
+                contTailAudio.push_back(cs.audioEvents);
+            }
+        }
+        const uint64_t contFinalTick = contStepper.lastCommitted().tick;
+        const uint64_t contFinalHash = contStepper.lastCommitted().state_hash_64;
+        require(contFinalTick == kTotalTicks, "[5a] Continuous run must end at tick 10120");
+        const std::string contTailStateHex = Sha256::toHex(tailStateChain.finalBytes().data());
+        const std::string contTailCmdHex   = Sha256::toHex(tailCmdChain.finalBytes().data());
+        const std::string contTailAudioHex = Sha256::toHex(tailAudioChain.finalBytes().data());
+        const std::string contTailPcmHex   = Sha256::toHex(tailPcmChain.finalBytes().data());
+
+        // 5b. Split run: 0 -> 10,000 save LSS2 + 120-tick WAL (.aei3 in both absolute & relative tick modes)
+        ae::session::StepperV3 baseStepper(plugin, kSeed);
+        for (uint64_t t = 0u; t < kBaseTicks; ++t) {
+            std::vector<AeInputEventV3> evs;
+            AeInputEventV3 ev = makeEventForTick(t);
+            if (ev.action != 0u) evs.push_back(ev);
+            baseStepper.begin(evs, {}, kSpeed);
+            (void)baseStepper.commit();
+        }
+        const fs::path save10kPath = walDir / "save_10000.lss2";
+        const ae::session::SaveV3 save10k = baseStepper.save();
+        require(save10k.tick == kBaseTicks, "[5b] Baseline save tick must be 10000");
+        save10k.write(save10kPath.string());
+
+        auto makeWalTape = [&](bool relativeTicks) -> ae::session::TapeV3 {
+            ae::session::TapeV3 tape{};
+            std::memcpy(tape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+            tape.header.version           = AE_INPUT_TAPE_V3_VERSION;
+            tape.header.tick_hz           = plugin->tickHz();
+            tape.header.seed              = kSeed;
+            tape.header.layout_hash       = ae_abi_v3_compute_layout_hash();
+            tape.header.config_xxh3_64    = baseStepper.configHash();
+            tape.header.data_pack_xxh3_64 = baseStepper.dataPackHash();
+            tape.header.tick_count        = static_cast<uint32_t>(relativeTicks ? kWalTicks : kTotalTicks);
+            tape.header.speed_num         = kSpeed.speed_num;
+            tape.header.speed_den         = kSpeed.speed_den;
+            std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "%.*s",
+                          static_cast<int>(sizeof(tape.header.game_id) - 1), plugin->spec().game_id);
+            for (uint64_t dt = 0u; dt < kWalTicks; ++dt) {
+                AeInputEventV3 ev = makeEventForTick(kBaseTicks + dt);
+                if (ev.action != 0u) {
+                    ev.tick = relativeTicks ? dt : (kBaseTicks + dt);
+                    tape.events.push_back(ev);
+                }
+            }
+            tape.header.event_count   = static_cast<uint32_t>(tape.events.size());
+            tape.header.payload_bytes = 0u;
+            return tape;
+        };
+
+        const fs::path walAbsPath = walDir / "wal_abs.aei3";
+        const fs::path walRelPath = walDir / "wal_rel.aei3";
+        makeWalTape(false).write(walAbsPath.string());
+        makeWalTape(true).write(walRelPath.string());
+
+        // 5c. Restore + WAL replay (both Absolute & Relative modes) -> 0-bit match with continuous 10,120!
+        for (const auto& [label, wpath] : std::vector<std::pair<std::string, fs::path>>{
+                 {"abs", walAbsPath}, {"rel", walRelPath}}) {
+            ae::session::SaveWalReplayOptions ropts{};
+            ropts.capture_observables = true;
+            const auto res = ae::session::replaySaveWithWalFilesV3(
+                plugin, save10kPath.string(), wpath.string(), {}, {}, ropts, nullptr);
+            require(res.ok, "[5c-" + label + "] replaySaveWithWalFilesV3 failed: " + res.error_code + ": " + res.message);
+            require(res.base_tick == kBaseTicks, "[5c-" + label + "] base_tick must be 10000");
+            require(res.replayed_ticks == kWalTicks, "[5c-" + label + "] replayed_ticks must be 120");
+            require(res.final_tick == contFinalTick, "[5c-" + label + "] final_tick must be 10120");
+            require(res.final_state_hash == contFinalHash,
+                    "[5c-" + label + "] 0-BIT MISMATCH: final_state_hash != continuous 10120 run");
+            require(res.state_chain_sha256 == contTailStateHex,
+                    "[5c-" + label + "] 0-BIT MISMATCH: state_chain_sha256");
+            require(res.command_results_sha256 == contTailCmdHex,
+                    "[5c-" + label + "] 0-BIT MISMATCH: command_results_sha256");
+            require(res.audio_events_sha256 == contTailAudioHex,
+                    "[5c-" + label + "] 0-BIT MISMATCH: audio_events_sha256");
+            require(res.reference_pcm_sha256 == contTailPcmHex,
+                    "[5c-" + label + "] 0-BIT MISMATCH: reference_pcm_sha256");
+            require(res.command_results.size() == contTailCmds.size(),
+                    "[5c-" + label + "] command_results count mismatch");
+            for (size_t i = 0; i < contTailCmds.size(); ++i) {
+                require(std::memcmp(&res.command_results[i], &contTailCmds[i], sizeof(AeCommandResultV3)) == 0,
+                        "[5c-" + label + "] command_results element mismatch at " + std::to_string(i));
+            }
+            require(res.audio_events_per_tick.size() == contTailAudio.size(),
+                    "[5c-" + label + "] audio_events_per_tick size mismatch");
+            for (size_t t = 0; t < contTailAudio.size(); ++t) {
+                require(res.audio_events_per_tick[t].size() == contTailAudio[t].size(),
+                        "[5c-" + label + "] audio events count mismatch at tick " + std::to_string(t));
+                if (!contTailAudio[t].empty()) {
+                    require(std::memcmp(res.audio_events_per_tick[t].data(), contTailAudio[t].data(),
+                                        contTailAudio[t].size() * sizeof(AeAudioEventV3)) == 0,
+                            "[5c-" + label + "] audio events byte mismatch at tick " + std::to_string(t));
+                }
+            }
+        }
+
+        // Also test CLI `reify play --headless-window --resume-save ... --replay ...`
+        {
+            auto pr = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window",
+                              "--resume-save", save10kPath.string(),
+                              "--replay", walAbsPath.string()});
+            require(pr.rc == 0, "[5c-cli] reify play --resume-save --replay failed: " + pr.out);
+            Json pj = parseFirstJsonObject(pr.out, "[5c-cli]");
+            require(pj.at("mode").asString() == "save_wal_replay", "[5c-cli] mode must be save_wal_replay");
+            require(pj.at("base_tick").asU64() == kBaseTicks, "[5c-cli] base_tick must be 10000");
+            require(pj.at("replayed_ticks").asU64() == kWalTicks, "[5c-cli] replayed_ticks must be 120");
+            require(pj.at("final_tick").asU64() == contFinalTick, "[5c-cli] final_tick must be 10120");
+            require(pj.at("final_state_hash_64").asString() == hexU64(contFinalHash),
+                    "[5c-cli] final_state_hash_64 must 0-bit match continuous run");
+            require(pj.at("state_chain_sha256").asString() == contTailStateHex,
+                    "[5c-cli] state_chain_sha256 mismatch");
+        }
+
+        // 5d. Atomic 0-byte live state mutation check under 6 hostile save/WAL attacks
+        {
+            ae::session::StepperV3 liveStepper(plugin, kSeed);
+            for (uint64_t t = 0u; t < 50u; ++t) {
+                std::vector<AeInputEventV3> evs;
+                AeInputEventV3 ev = makeEventForTick(t);
+                if (ev.action != 0u) evs.push_back(ev);
+                liveStepper.begin(evs, {}, kSpeed);
+                (void)liveStepper.commit();
+            }
+
+            const size_t sb = liveStepper.stateBytes();
+            std::vector<uint8_t> snapBase(sb), snapPrev(sb), snapLive(sb);
+            std::memcpy(snapBase.data(), liveStepper.baseState(), sb);
+            std::memcpy(snapPrev.data(), liveStepper.prevState(), sb);
+            std::memcpy(snapLive.data(), liveStepper.liveState(), sb);
+            const uint64_t snapTick = liveStepper.lastCommitted().tick;
+            const uint64_t snapHash = liveStepper.lastCommitted().state_hash_64;
+
+            auto readRaw = [](const fs::path& p) -> std::vector<uint8_t> {
+                std::ifstream f(p, std::ios::binary);
+                return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            };
+            const std::vector<uint8_t> goodSave = readRaw(save10kPath);
+            const std::vector<uint8_t> goodWal  = readRaw(walAbsPath);
+
+            auto assertZeroMutation = [&](const std::string& name, const ae::session::SaveWalReplayResult& r) {
+                require(!r.ok, "[5d-" + name + "] hostile input MUST fail");
+                require(!r.error_code.empty() && r.error_code != "OK", "[5d-" + name + "] must set error_code");
+                require(std::memcmp(liveStepper.baseState(), snapBase.data(), sb) == 0,
+                        "[5d-" + name + "] baseState mutated!");
+                require(std::memcmp(liveStepper.prevState(), snapPrev.data(), sb) == 0,
+                        "[5d-" + name + "] prevState mutated!");
+                require(std::memcmp(liveStepper.liveState(), snapLive.data(), sb) == 0,
+                        "[5d-" + name + "] liveState mutated!");
+                require(liveStepper.lastCommitted().tick == snapTick, "[5d-" + name + "] committed tick mutated!");
+                require(liveStepper.lastCommitted().state_hash_64 == snapHash, "[5d-" + name + "] committed hash mutated!");
+            };
+
+            // Attack 1: Truncated save
+            {
+                std::vector<uint8_t> badSave(goodSave.begin(), goodSave.begin() + goodSave.size() / 2u);
+                assertZeroMutation("trunc_save",
+                    ae::session::replaySaveWithWalBytesV3(plugin, badSave.data(), badSave.size(),
+                                                          goodWal.data(), goodWal.size(), {}, {}, {}, &liveStepper));
+            }
+            // Attack 2: Corrupted/bit-flipped save payload
+            {
+                std::vector<uint8_t> badSave = goodSave;
+                badSave[badSave.size() - 5u] ^= 0xA5u;
+                assertZeroMutation("corrupt_save",
+                    ae::session::replaySaveWithWalBytesV3(plugin, badSave.data(), badSave.size(),
+                                                          goodWal.data(), goodWal.size(), {}, {}, {}, &liveStepper));
+            }
+            // Attack 3: Foreign game_id save
+            {
+                ae::session::SaveV3 foreignSave = save10k;
+                foreignSave.game_identity = "foreign_other_game 1.0.0";
+                foreignSave.game_id_hash  = ae::core::computeSaveGameIdHash("foreign_other_game");
+                const std::vector<uint8_t> badSave = foreignSave.encode();
+                const auto r = ae::session::replaySaveWithWalBytesV3(
+                    plugin, badSave.data(), badSave.size(),
+                    goodWal.data(), goodWal.size(), {}, {}, {}, &liveStepper);
+                assertZeroMutation("foreign_game_id", r);
+                require(r.error_code == "GAME_ID_MISMATCH",
+                        "[5d-foreign_game_id] expected GAME_ID_MISMATCH, got " + r.error_code);
+            }
+            // Attack 4: Unsupported future schema version save
+            {
+                ae::session::SaveV3 futureSave = save10k;
+                futureSave.schema_version = plugin->api()->state_schema_version + 99u;
+                const std::vector<uint8_t> badSave = futureSave.encode();
+                const auto r = ae::session::replaySaveWithWalBytesV3(
+                    plugin, badSave.data(), badSave.size(),
+                    goodWal.data(), goodWal.size(), {}, {}, {}, &liveStepper);
+                assertZeroMutation("future_schema", r);
+                require(r.error_code == "UNSUPPORTED_SCHEMA_VERSION",
+                        "[5d-future_schema] expected UNSUPPORTED_SCHEMA_VERSION, got " + r.error_code);
+            }
+            // Attack 5: Truncated WAL tape
+            {
+                std::vector<uint8_t> badWal(goodWal.begin(), goodWal.begin() + goodWal.size() / 2u);
+                assertZeroMutation("trunc_wal",
+                    ae::session::replaySaveWithWalBytesV3(plugin, goodSave.data(), goodSave.size(),
+                                                          badWal.data(), badWal.size(), {}, {}, {}, &liveStepper));
+            }
+            // Attack 6: Bit-flipped tampered WAL tape (modify input event value without updating events_sha256)
+            {
+                std::vector<uint8_t> badWal = goodWal;
+                const size_t flipPos = sizeof(AeInputTapeHeaderV3) + offsetof(AeInputEventV3, v);
+                require(flipPos < badWal.size(), "[5d-tampered_wal] flipPos out of bounds");
+                badWal[flipPos] ^= 0x5Au;
+                const fs::path badWalPath = walDir / "tampered_wal.aei3";
+                {
+                    std::ofstream f(badWalPath, std::ios::binary | std::ios::trunc);
+                    f.write(reinterpret_cast<const char*>(badWal.data()), static_cast<std::streamsize>(badWal.size()));
+                }
+                const auto r = ae::session::replaySaveWithWalBytesV3(
+                    plugin, goodSave.data(), goodSave.size(),
+                    badWal.data(), badWal.size(), {}, {}, {}, &liveStepper);
+                assertZeroMutation("tampered_wal", r);
+                require(r.error_code == "TAPE_TAMPERED",
+                        "[5d-tampered_wal] expected TAPE_TAMPERED, got " + r.error_code);
+
+                // CLI also fails cleanly with structured error JSON
+                auto prBad = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window",
+                                     "--resume-save", save10kPath.string(),
+                                     "--replay", badWalPath.string()});
+                require(prBad.rc == 1, "[5d-cli] tampered WAL must fail with exit 1");
+                Json pjBad = parseFirstJsonObject(prBad.out, "[5d-cli]");
+                require(pjBad.at("error_code").asString() == "TAPE_TAMPERED",
+                        "[5d-cli] expected TAPE_TAMPERED");
+            }
+
+            // Finally verify valid atomic commit into liveStepper updates it cleanly to tick 10120!
+            const auto commitRes = ae::session::replaySaveWithWalBytesV3(
+                plugin, goodSave.data(), goodSave.size(),
+                goodWal.data(), goodWal.size(), {}, {}, {}, &liveStepper);
+            require(commitRes.ok, "[5d-commit] valid atomic commit must succeed");
+            require(liveStepper.lastCommitted().tick == contFinalTick, "[5d-commit] live tick must be 10120");
+            require(liveStepper.lastCommitted().state_hash_64 == contFinalHash,
+                    "[5d-commit] live state hash must 0-bit match continuous 10120");
+        }
+
+        std::cout << "[PASS] [5] 10,000-tick LSS2 + 120-tick WAL 0-bit parity & 6 hostile 0-byte-mutation checks PASS\n";
+    }
+
+    fs::remove_all(workRoot, ec);
+    std::cout << "=== ALL C05 SCHEMA + WAL EXIT GATES PASSED (5/5) ===\n";
+    return 0;
+}

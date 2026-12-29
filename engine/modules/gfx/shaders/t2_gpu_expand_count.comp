@@ -1,0 +1,113 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_gpu_expand_count.comp
+// Pass 1 of 3-pass deterministic GPU expansion replacing CPU t2_owners / t2_insts loop.
+// Each 256-lane workgroup frustum-culls its slice of compact SoA instances and emits per-WG counts.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 1) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer ScenePrevXformBuf {
+    AeMat3x4Gpu scenePrevXforms[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 6) buffer WgSummaryBuf {
+    T2WgSummaryGpu wgSummary[]; // inst_count, item_count, ml_count, pad0=frustum_culled_ml
+};
+layout(std430, set = 0, binding = 7) buffer T2InstBuf {
+    T2InstanceGpu t2Instances[];
+};
+layout(std430, set = 0, binding = 8) buffer T2TaskItemBuf {
+    T2TaskWorkItemGpu taskItems[];
+};
+layout(std430, set = 0, binding = 9) buffer T2GlobalOwnerBuf {
+    uvec2 globalOwners[];
+};
+layout(std430, set = 0, binding = 10) buffer T2IndirectP1Buf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint pad0;
+} indirectP1;
+layout(std430, set = 0, binding = 11) buffer T2CullStatsBuf {
+    T2CullStatsGpu stats;
+};
+
+shared uint s_vis[256];
+shared uint s_items[256];
+shared uint s_mls[256];
+shared uint s_fcull[256];
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    uint tid  = gl_LocalInvocationID.x;
+    uint wg   = gl_WorkGroupID.x;
+
+    uint vis   = 0u;
+    uint items = 0u;
+    uint mls   = 0u;
+    uint fcull = 0u;
+
+    if (slot < cull.instance_count) {
+        AeGpuInstanceMetaGpu meta = sceneMetas[slot];
+        if (meta.mesh_id < cull.mesh_count && (meta.flags & T1_INST_FLAG_TRANSLUCENT_SKIP) == 0u) {
+            AeGpuMeshDescGpu md = meshTable[meta.mesh_id];
+            if (md.meshlet_count > 0u) {
+                AeMat3x4Gpu xm = sceneXforms[slot];
+                mat4 model = ae_mat3x4_to_mat4(xm);
+                vec3 ws_center = (model * vec4(md.bound_sphere.xyz, 1.0)).xyz;
+                float sx = length(vec3(xm.r0.x, xm.r1.x, xm.r2.x));
+                float sy = length(vec3(xm.r0.y, xm.r1.y, xm.r2.y));
+                float sz = length(vec3(xm.r0.z, xm.r1.z, xm.r2.z));
+                float max_scale = max(max(sx, sy), max(sz, 1e-4));
+                float ws_radius = max((md.bound_sphere.w + ((md.is_skinned != 0u) ? 0.35 : 0.0)) * max_scale, 0.05);
+                if (md.is_skinned != 0u && (meta.flags & T1_INST_FLAG_EXACT_SKIN_BOUNDS) == 0u) {
+                    float t_mag = abs(xm.r0.w) + abs(xm.r1.w) + abs(xm.r2.w);
+                    if (t_mag < 1e-4) ws_radius = 1.0e4;
+                }
+                if (t2_sphere_in_frustum(tier.frustum, ws_center, ws_radius)) {
+                    vis   = 1u;
+                    mls   = md.meshlet_count;
+                    items = (md.meshlet_count + 31u) >> 5u;
+                } else {
+                    fcull = md.meshlet_count;
+                }
+            }
+        }
+    }
+
+    s_vis[tid]   = vis;
+    s_items[tid] = items;
+    s_mls[tid]   = mls;
+    s_fcull[tid] = fcull;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_vis[tid]   += s_vis[tid + s];
+            s_items[tid] += s_items[tid + s];
+            s_mls[tid]   += s_mls[tid + s];
+            s_fcull[tid] += s_fcull[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        wgSummary[wg] = T2WgSummaryGpu(s_vis[0], s_items[0], s_mls[0], s_fcull[0]);
+    }
+}

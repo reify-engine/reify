@@ -1,0 +1,541 @@
+name: Reify v0.1.0 Deterministic CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: reify-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Canonical CPU + runtime module set executable on GPU-less CI runners.
+  # Vulkan (`gfx`) SPIR-V + C++23 compilation is additionally verified under -Werror below.
+  REIFY_CPU_MODULES: "core;sim;physics;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx"
+  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx"
+  # Shared 4-vCPU CI VMs run 100% of Zone A determinism & correctness checks with Zone D wall-clock budgets relaxed.
+  REIFY_RELAX_TIMING_GATES: "1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Hygiene, Deterministic Math Lint, License Provenance & JSON Schemas
+  # ---------------------------------------------------------------------------
+  hygiene-and-determinism-lint:
+    name: Hygiene, Det-Math Lint & Schemas (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: OSS hygiene & zero-leak check
+        run: |
+          bash scripts/scrub_oss_check.sh --root .
+
+      - name: Enforce 0 libm transcendental calls in Zone A modules
+        run: |
+          bash tools/lint_det_math.sh
+
+      - name: Audit PROVENANCE.tsv license allowlist (reject GPL/AGPL/LGPL third-party deps)
+        run: |
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          from pathlib import Path
+
+          root = Path("PROVENANCE.tsv")
+          if root.read_bytes() != Path("engine/PROVENANCE.tsv").read_bytes():
+              raise SystemExit("Provenance mirrors differ")
+          allowed = {"MIT", "Zlib", "Apache-2.0", "Apache-2.0 OR MIT", "Apache-2.0 AND BSD-3-Clause",
+                     "libpng-2.0", "OFL-1.1", "Unlicense OR MIT-0", "MIT OR Unlicense"}
+          external = {"(note: OS runtime boundary) Linux standard system runtime",
+                      "(system framework) Apple Metal / QuartzCore / Foundation / AppKit / CoreAudio / AudioToolbox"}
+          with root.open(encoding="utf-8") as handle:
+              records = list(csv.DictReader(handle, delimiter="\t"))
+          if not records:
+              raise SystemExit("Empty provenance table")
+          files = {p.as_posix() for base in ("engine/third_party", "engine/assets/fonts")
+                   for p in Path(base).rglob("*") if p.is_file()}
+          for row in records:
+              item = row["File_or_Component"]
+              license_id = row["SPDX_or_boundary"]
+              if license_id not in ({"System-ABI"} if item in external else allowed):
+                  raise SystemExit(f"Unapproved license for {item}")
+              if item in files:
+                  if hashlib.sha256(Path(item).read_bytes()).hexdigest() != row["SHA256_or_Commit"].split()[0]:
+                      raise SystemExit(f"Vendored digest mismatch for {item}")
+                  files.remove(item)
+          if files:
+              raise SystemExit(f"Missing provenance for {sorted(files)}")
+          print(f"Validated {len(records)} rows in both provenance manifests")
+          PY
+
+      - name: Validate JSON Schemas (Draft 2020-12 syntax & structural checks)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/schema-env"
+          source "$RUNNER_TEMP/schema-env/bin/activate"
+          python3 -m pip install --quiet jsonschema
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import sys
+          from jsonschema import Draft202012Validator
+
+          schema_dir = "engine/modules/verify/schemas"
+          files = sorted(glob.glob(os.path.join(schema_dir, "*.json")))
+          if not files:
+              print(f"[schema-check] FAIL: No JSON schema files found in {schema_dir}", file=sys.stderr)
+              sys.exit(1)
+
+          checked_schemas = 0
+          for path in files:
+              with open(path, "r", encoding="utf-8") as f:
+                  doc = json.load(f)
+              if path.endswith(".schema.json"):
+                  Draft202012Validator.check_schema(doc)
+                  checked_schemas += 1
+
+          print(f"[schema-check] PASS: Parsed {len(files)} JSON files and validated {checked_schemas} Draft 2020-12 schemas in {schema_dir}.")
+          PY
+
+  # ---------------------------------------------------------------------------
+  # 2. Linux x86_64 Clang 18 + ASan + UBSan + -Werror
+  # ---------------------------------------------------------------------------
+  linux-clang18-asan-ubsan:
+    name: Linux x86_64 Clang 18 ASan+UBSan (-Werror)
+    runs-on: ubuntu-24.04
+    needs: hygiene-and-determinism-lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 18 & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 \
+            cmake ninja-build pkg-config \
+            libpng-dev libssl-dev zlib1g-dev \
+            libvulkan-dev glslang-tools libshaderc-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols
+
+      - name: Cache FetchContent third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/reify-deps-cache
+          key: reify-deps-v0.1.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+
+      - name: Configure Clang 18 ASan+UBSan (CPU + Runtime modules)
+        run: |
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          cmake -S . -B build-clang-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DAE_ENABLED_MODULES="${REIFY_CPU_MODULES}" \
+            -DAE_BUILD_TESTS=ON \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
+
+      - name: Build Clang 18 ASan+UBSan
+        run: |
+          cmake --build build-clang-asan --parallel "$(nproc)"
+
+      - name: Run CTest under ASan+UBSan (empty HOME isolation)
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" ctest --test-dir build-clang-asan --output-on-failure --label-exclude gpu
+
+      - name: Verify P1-3 sanitizer SDK install guard fails closed
+        run: |
+          sdk="$RUNNER_TEMP/blocked-san-sdk"
+          if cmake --install build-clang-asan --prefix "$sdk" > guard.log 2>&1; then
+            echo "[ERROR] Expected cmake --install to refuse sanitizer-instrumented SDK install!" >&2
+            exit 1
+          fi
+          grep -F "Refusing to install sanitizer-instrumented" guard.log
+          test ! -d "$sdk" || test -z "$(find "$sdk" -type f -print -quit)"
+          echo "[PASS] P1-3 guard refused sanitizer-instrumented SDK install with 0 files installed."
+
+  # ---------------------------------------------------------------------------
+  # 3. Linux x86_64 GCC 13 Release (-Werror, -ffp-contract=off) + Hash Manifest
+  # ---------------------------------------------------------------------------
+  linux-gcc13-release:
+    name: Linux x86_64 GCC 13 Release & x86_64 Hash Manifest
+    runs-on: ubuntu-24.04
+    needs: hygiene-and-determinism-lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GCC 13 & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 \
+            cmake ninja-build pkg-config \
+            libpng-dev libssl-dev zlib1g-dev \
+            libvulkan-dev glslang-tools libshaderc-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols
+
+      - name: Cache FetchContent third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/reify-deps-cache
+          key: reify-deps-v0.1.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+
+      - name: Configure GCC 13 Release (CPU + Runtime modules)
+        run: |
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          cmake -S . -B build-gcc-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
+            -DAE_ENABLED_MODULES="${REIFY_CPU_MODULES}" \
+            -DAE_BUILD_TESTS=ON \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
+
+      - name: Build GCC 13 Release
+        run: |
+          cmake --build build-gcc-rel --parallel "$(nproc)"
+
+      - name: Run full CPU/Runtime CTest suite (empty HOME)
+        run: |
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" ctest --test-dir build-gcc-rel --output-on-failure --label-exclude gpu
+
+      - name: Verify Vulkan + SPIR-V (`ae_gfx`) compile-only build under -Werror
+        run: |
+          cmake -S . -B build-gcc-gfx-compile -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
+            -DAE_ENABLED_MODULES="core;gfx;vfx" \
+            -DAE_BUILD_TESTS=OFF \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
+          cmake --build build-gcc-gfx-compile --target ae_gfx ae_vfx --parallel "$(nproc)"
+
+      - name: Generate canonical x86_64 GCC 13 Zone A determinism hash manifest
+        run: |
+          mkdir -p determinism-manifest/physics_ticks
+          ./build-gcc-rel/bin/ae_r4a_cross_isa_zone_a_test \
+            --plugin ./build-gcc-rel/bin/libgame_r1a_runtime.so \
+            > determinism-manifest/zone_a.json
+          ./build-gcc-rel/bin/ae_r1a_audio_10min_test \
+            > determinism-manifest/audio_10min.json
+          ./build-gcc-rel/bin/ae_c18_geo_op_test \
+            > determinism-manifest/geo_op.log
+          ./build-gcc-rel/bin/ae_c21_acoustics_fdn_test \
+            --out-png determinism-manifest/audio_sheet.png \
+            > determinism-manifest/acoustics.log
+          ./build-gcc-rel/bin/ae_c22_vfx_test \
+            > determinism-manifest/vfx.log
+          ./build-gcc-rel/bin/ae_r4a_physics_tick_parity \
+            --dump-ticks determinism-manifest/physics_ticks \
+            > determinism-manifest/physics_parity.json
+
+          python3 - <<'PY'
+          import json
+          import re
+
+          zone_a = json.load(open("determinism-manifest/zone_a.json", encoding="utf-8"))
+          audio = json.load(open("determinism-manifest/audio_10min.json", encoding="utf-8"))
+          geo_log = open("determinism-manifest/geo_op.log", encoding="utf-8").read()
+          acoustics_log = open("determinism-manifest/acoustics.log", encoding="utf-8").read()
+          vfx_log = open("determinism-manifest/vfx.log", encoding="utf-8").read()
+
+          geo_hashes = dict(re.findall(r'^\[ASSET\]\s+(\S+).*?sha256=([0-9a-f]{64})$', geo_log, re.MULTILINE))
+          c21_pcm = re.findall(r'^C21_PCM_48KHZ_SHA256=([0-9a-f]{64})$', acoustics_log, re.MULTILINE)
+          c22_vfx = re.findall(r'^CROSS_ARCH_60TICK_SHA256=([0-9a-f]{64})$', vfx_log, re.MULTILINE)
+
+          assert zone_a["ok"] is True and zone_a["replay_tested"] is True, "zone_a failed"
+          assert audio["passed"] is True, "audio_10min failed"
+          assert len(geo_hashes) >= 4, f"expected >=4 geo_op assets, got {geo_hashes}"
+          assert c21_pcm, "missing C21_PCM_48KHZ_SHA256"
+          assert c22_vfx, "missing CROSS_ARCH_60TICK_SHA256"
+
+          manifest = {
+              "toolchain": "linux-x86_64-gcc13-release",
+              "abi_v3_layout_hash": zone_a["abi_v3_layout_hash"],
+              "scene_abi_layout_hash": zone_a["scene_abi_layout_hash"],
+              "det_math_2048_xxh3": zone_a["det_math_2048_xxh3"],
+              "replay_final_state_hash": zone_a["replay_final_state_hash"],
+              "state_chain_sha256": zone_a["state_chain_sha256"],
+              "command_results_sha256": zone_a["command_results_sha256"],
+              "audio_events_sha256": zone_a["audio_events_sha256"],
+              "reference_pcm_sha256": zone_a["reference_pcm_sha256"],
+              "audio_10min_pcm_sha256": audio["stream_10min"]["reference_pcm_sha256"],
+              "geo_op_sha256": geo_hashes,
+              "acoustics_48khz_pcm_sha256": c21_pcm[-1],
+              "vfx_60tick_sha256": c22_vfx[-1],
+          }
+          with open("determinism-manifest/x86_64_gcc13_manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+
+      - name: Upload x86_64 determinism manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reify-x86_64-gcc13-determinism-manifest
+          path: determinism-manifest/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4. macOS ARM64 (Apple Silicon) + 0-Bit Cross-ISA / Cross-Compiler Parity Gate
+  # ---------------------------------------------------------------------------
+  macos-arm64-cross-isa:
+    name: macOS ARM64 (Metal + 0-Bit Cross-ISA vs x86_64 GCC 13)
+    runs-on: macos-15
+    needs: linux-gcc13-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja, libpng & OpenSSL 3
+        run: |
+          brew install ninja libpng openssl@3
+
+      - name: Cache FetchContent third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/reify-deps-cache
+          key: reify-deps-macos-v0.1.0-${{ hashFiles('cmake/ae_third_party.cmake') }}
+
+      - name: Configure AppleClang ARM64 Release (All 15 modules incl. Native Metal T1)
+        run: |
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          PNG_PREFIX="$(brew --prefix libpng)"
+          cmake -S . -B build-macos-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+            -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${PNG_PREFIX}" \
+            -DAE_ENABLED_MODULES="${REIFY_FULL_MODULES}" \
+            -DAE_BUILD_TESTS=ON \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
+
+      - name: Build macOS ARM64 Release (CPU + Metal backend)
+        run: |
+          cmake --build build-macos-arm64 --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Run macOS ARM64 CTest suite (empty HOME; exclude Metal GPU hardware tests on VM runners)
+        run: |
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" ctest --test-dir build-macos-arm64 --output-on-failure \
+            --label-exclude gpu \
+            -E '^ae_c10_gpu_driven_50k_test$'
+
+      - name: Download x86_64 GCC 13 determinism hash manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: reify-x86_64-gcc13-determinism-manifest
+          path: x86_64-manifest
+
+      - name: Assert 0-bit cross-ISA & cross-compiler hash equality (x86_64 GCC 13 == ARM64 Clang)
+        run: |
+          mkdir -p arm64-manifest
+          R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.so"
+          if [ ! -f "${R1A_PLUGIN}" ]; then
+            R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.dylib"
+          fi
+          ./build-macos-arm64/bin/ae_r4a_cross_isa_zone_a_test \
+            --plugin "${R1A_PLUGIN}" \
+            > arm64-manifest/zone_a.json
+          ./build-macos-arm64/bin/ae_r1a_audio_10min_test \
+            > arm64-manifest/audio_10min.json
+          ./build-macos-arm64/bin/ae_c18_geo_op_test \
+            > arm64-manifest/geo_op.log
+          ./build-macos-arm64/bin/ae_c21_acoustics_fdn_test \
+            --out-png arm64-manifest/audio_sheet.png \
+            > arm64-manifest/acoustics.log
+          ./build-macos-arm64/bin/ae_c22_vfx_test \
+            > arm64-manifest/vfx.log
+          ./build-macos-arm64/bin/ae_r4a_physics_tick_parity \
+            --compare-ticks x86_64-manifest/physics_ticks \
+            > arm64-manifest/physics_parity.json
+
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          ref = json.load(open("x86_64-manifest/x86_64_gcc13_manifest.json", encoding="utf-8"))
+          zone_a = json.load(open("arm64-manifest/zone_a.json", encoding="utf-8"))
+          audio = json.load(open("arm64-manifest/audio_10min.json", encoding="utf-8"))
+          geo_log = open("arm64-manifest/geo_op.log", encoding="utf-8").read()
+          acoustics_log = open("arm64-manifest/acoustics.log", encoding="utf-8").read()
+          vfx_log = open("arm64-manifest/vfx.log", encoding="utf-8").read()
+
+          geo_hashes = dict(re.findall(r'^\[ASSET\]\s+(\S+).*?sha256=([0-9a-f]{64})$', geo_log, re.MULTILINE))
+          c21_pcm = re.findall(r'^C21_PCM_48KHZ_SHA256=([0-9a-f]{64})$', acoustics_log, re.MULTILINE)
+          c22_vfx = re.findall(r'^CROSS_ARCH_60TICK_SHA256=([0-9a-f]{64})$', vfx_log, re.MULTILINE)
+
+          if not zone_a["ok"] or not zone_a["replay_tested"] or not audio["passed"]:
+              raise SystemExit("Missing or failed ARM64 replay/audio evidence")
+          got = {
+              "abi_v3_layout_hash": zone_a["abi_v3_layout_hash"],
+              "scene_abi_layout_hash": zone_a["scene_abi_layout_hash"],
+              "det_math_2048_xxh3": zone_a["det_math_2048_xxh3"],
+              "replay_final_state_hash": zone_a["replay_final_state_hash"],
+              "state_chain_sha256": zone_a["state_chain_sha256"],
+              "command_results_sha256": zone_a["command_results_sha256"],
+              "audio_events_sha256": zone_a["audio_events_sha256"],
+              "reference_pcm_sha256": zone_a["reference_pcm_sha256"],
+              "audio_10min_pcm_sha256": audio["stream_10min"]["reference_pcm_sha256"],
+              "geo_op_sha256": geo_hashes,
+              "acoustics_48khz_pcm_sha256": c21_pcm[-1] if c21_pcm else "",
+              "vfx_60tick_sha256": c22_vfx[-1] if c22_vfx else "",
+          }
+
+          mismatches = []
+          for key, expected in ref.items():
+              if key == "toolchain":
+                  continue
+              actual = got.get(key)
+              if actual != expected:
+                  mismatches.append((key, expected, actual))
+
+          if mismatches:
+              print("[CROSS-ISA FAIL] 0-bit parity broken between Linux x86_64 GCC 13 and macOS ARM64 Clang:", file=sys.stderr)
+              for key, expected, actual in mismatches:
+                  print(f"  - {key}:\n      x86_64 GCC13: {expected}\n      ARM64  Clang: {actual}", file=sys.stderr)
+              sys.exit(1)
+
+          print("[CROSS-ISA PASS] 0-bit exact parity verified across all Zone A state, audio, geometry, acoustics, and VFX digests (x86_64 GCC 13 == ARM64 Clang)!")
+          PY
+
+  # ---------------------------------------------------------------------------
+  # 5. Modular SDK Isolation (Empty HOME, Pure core-only C & C++ Consumers)
+  # ---------------------------------------------------------------------------
+  modular-sdk-isolation:
+    name: Modular SDK Isolation (core-only empty HOME)
+    runs-on: ubuntu-24.04
+    needs: hygiene-and-determinism-lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install minimal compiler & CMake/Ninja (deliberately NO Vulkan/OpenSSL/SDL3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 cmake ninja-build
+
+      - name: Build and install core-only SDK to a clean relocatable prefix
+        run: |
+          SDK_PREFIX="${{ runner.temp }}/reify-core-sdk"
+          cmake -S . -B build-core-sdk -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
+            -DAE_ENABLED_MODULES="core" \
+            -DAE_BUILD_TESTS=OFF
+          cmake --build build-core-sdk --parallel "$(nproc)"
+          cmake --install build-core-sdk --prefix "${SDK_PREFIX}"
+
+          # Verify zero host-path leaks inside installed SDK CMake & metadata files
+          if grep -rnF -e "$HOME" -e "${{ runner.temp }}" -e "$GITHUB_WORKSPACE" "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
+            echo "[ERROR] Installed SDK contains non-relocatable host paths!" >&2
+            exit 1
+          fi
+
+      - name: Compile standalone pure-C23 & C++23 `find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core)` consumers in empty HOME
+        run: |
+          SDK_PREFIX="${{ runner.temp }}/reify-core-sdk"
+          EMPTY_HOME="$(mktemp -d)"
+          WORK="$(mktemp -d)"
+
+          # 1. Pure C23 consumer (must succeed with zero C++ compiler and zero Vulkan/PNG/OpenSSL/SDL3/Jolt probes)
+          mkdir -p "${WORK}/c_consumer"
+          cat > "${WORK}/c_consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(reify_c23_core_probe LANGUAGES C)
+          set(CMAKE_C_STANDARD 23)
+          find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core)
+          add_executable(c23_probe main.c)
+          target_link_libraries(c23_probe PRIVATE Reify::core)
+          EOF
+
+          cat > "${WORK}/c_consumer/main.c" <<'EOF'
+          #include "ae/abi_v3.h"
+          #include <stdio.h>
+          int main(void) {
+            const uint64_t h = ae_abi_v3_compute_layout_hash();
+            printf("abi_v3_layout_hash=0x%016llx\n", (unsigned long long)h);
+            return (h == 0x2aef63a7477ad85eULL) ? 0 : 1;
+          }
+          EOF
+
+          HOME="${EMPTY_HOME}" cmake -S "${WORK}/c_consumer" -B "${WORK}/c_build" -G Ninja \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_PREFIX_PATH="${SDK_PREFIX}" \
+            --trace-expand > "${WORK}/c_trace.log" 2>&1
+
+          if grep -E "find_package\((Vulkan|PNG|OpenSSL|SDL3|Jolt|shaderc)" "${WORK}/c_trace.log"; then
+            echo "[ERROR] core-only find_package(Reify) probed unrelated external packages!" >&2
+            exit 1
+          fi
+
+          HOME="${EMPTY_HOME}" cmake --build "${WORK}/c_build"
+          "${WORK}/c_build/c23_probe"
+
+          # 2. Minimal C++23 consumer exercising det_math & xxh3_64 from Reify::core
+          mkdir -p "${WORK}/cpp_consumer"
+          cat > "${WORK}/cpp_consumer/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(reify_cpp23_core_probe LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core)
+          add_executable(cpp23_probe main.cpp)
+          target_link_libraries(cpp23_probe PRIVATE Reify::core)
+          ae_apply_det_flags(cpp23_probe)
+          EOF
+
+          cat > "${WORK}/cpp_consumer/main.cpp" <<'EOF'
+          #include "ae/abi_v3.h"
+          #include "ae/core/det_math.hpp"
+          #include "ae/core/hash.hpp"
+          #include <cstdio>
+          int main() {
+            const float s = ae::core::det_sin(1.0f);
+            const uint64_t h = ae::core::xxh3_64(&s, sizeof(s), 0ULL);
+            std::printf("det_sin_xxh3=0x%016llx abi=0x%016llx\n",
+                        static_cast<unsigned long long>(h),
+                        static_cast<unsigned long long>(ae_abi_v3_compute_layout_hash()));
+            return (ae_abi_v3_compute_layout_hash() == 0x2aef63a7477ad85eULL && h != 0ULL) ? 0 : 1;
+          }
+          EOF
+
+          HOME="${EMPTY_HOME}" cmake -S "${WORK}/cpp_consumer" -B "${WORK}/cpp_build" -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_PREFIX_PATH="${SDK_PREFIX}"
+          HOME="${EMPTY_HOME}" cmake --build "${WORK}/cpp_build"
+          "${WORK}/cpp_build/cpp23_probe"

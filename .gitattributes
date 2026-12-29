@@ -1,0 +1,91 @@
+# =============================================================================
+# Reify v0.1.0 — .gitattributes
+# Cross-ISA determinism invariant: enforce LF line endings on all source,
+# shader, build, script, schema, and text files so Windows checkouts NEVER
+# alter source hashes, shader SHA-256 digests, or replay/golden fixtures via
+# CRLF conversion.
+# =============================================================================
+
+* text=auto eol=lf
+
+# --- C / C++ / Objective-C++ sources & headers ---
+*.c       text eol=lf
+*.h       text eol=lf
+*.cc      text eol=lf
+*.cpp     text eol=lf
+*.cxx     text eol=lf
+*.hpp     text eol=lf
+*.hxx     text eol=lf
+*.hh      text eol=lf
+*.m       text eol=lf
+*.mm      text eol=lf
+*.inl     text eol=lf
+*.inc     text eol=lf
+
+# --- GPU Shaders (Vulkan GLSL / HLSL / Apple Metal) ---
+*.glsl    text eol=lf
+*.vert    text eol=lf
+*.frag    text eol=lf
+*.comp    text eol=lf
+*.task    text eol=lf
+*.mesh    text eol=lf
+*.hlsl    text eol=lf
+*.hlsli   text eol=lf
+*.metal   text eol=lf
+*.slang   text eol=lf
+
+# --- Build system & automation scripts ---
+CMakeLists.txt text eol=lf
+*.cmake        text eol=lf
+*.cmake.in     text eol=lf
+*.sh           text eol=lf
+*.bash         text eol=lf
+*.py           text eol=lf
+Makefile       text eol=lf
+
+# --- Schemas, structured data, configs & documentation ---
+*.json         text eol=lf
+*.jsonl        text eol=lf
+*.tsv          text eol=lf
+*.csv          text eol=lf
+*.toml         text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
+*.xml          text eol=lf
+*.txt          text eol=lf
+*.md           text eol=lf
+*.in           text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+LICENSE*       text eol=lf
+COPYRIGHT      text eol=lf
+
+# --- Windows shell scripts (if ever added) ---
+*.bat          text eol=crlf
+*.cmd          text eol=crlf
+
+# --- Binary assets & deterministic containers (never normalize) ---
+*.aei3   binary
+*.lss2   binary
+*.aepak  binary
+*.ses    binary
+*.glb    binary
+*.ktx2   binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.webp   binary
+*.ttf    binary
+*.otf    binary
+*.woff   binary
+*.woff2  binary
+*.wav    binary
+*.ogg    binary
+*.flac   binary
+*.spv    binary
+*.bin    binary
+*.zst    binary
+*.gz     binary
+*.tar    binary
+*.zip    binary
+*.pdf    binary

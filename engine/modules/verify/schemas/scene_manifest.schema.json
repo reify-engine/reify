@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "atmosphere": {
+      "additionalProperties": false,
+      "properties": {
+        "ambient_ground": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "ambient_sky": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "cloud_strength": {
+          "type": "number"
+        },
+        "csm_bias": {
+          "type": "number"
+        },
+        "csm_splits": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "exposure": {
+          "type": "number"
+        },
+        "fog_color": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "fog_density": {
+          "type": "number"
+        },
+        "gi_strength": {
+          "type": "number"
+        },
+        "sharpen_strength": {
+          "type": "number"
+        },
+        "sky_horizon": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "sky_zenith": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "sscs_length_m": {
+          "type": "number"
+        },
+        "sscs_strength": {
+          "type": "number"
+        },
+        "sscs_thickness": {
+          "type": "number"
+        },
+        "sun_angular_rad": {
+          "type": "number"
+        },
+        "sun_disc_strength": {
+          "type": "number"
+        },
+        "vol_anisotropy": {
+          "type": "number"
+        },
+        "vol_max_dist": {
+          "type": "number"
+        },
+        "vol_scattering": {
+          "type": "number"
+        },
+        "water_absorption": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "water_ior": {
+          "type": "number"
+        },
+        "water_wave_scale": {
+          "type": "number"
+        },
+        "water_wave_strength": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "font": {
+      "additionalProperties": false,
+      "properties": {
+        "atlas_height": {
+          "maximum": 4096,
+          "minimum": 64,
+          "type": "integer"
+        },
+        "atlas_width": {
+          "maximum": 4096,
+          "minimum": 64,
+          "type": "integer"
+        },
+        "em_size_px": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "gutter_px": {
+          "maximum": 16,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sdf_px_range": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "materials": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "albedo_texture": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "alpha_cutoff": {
+            "type": "number"
+          },
+          "alpha_mask": {
+            "type": "boolean"
+          },
+          "base_color_factor": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "clearcoat": {
+            "type": "number"
+          },
+          "detail_scale": {
+            "type": "number"
+          },
+          "detail_strength": {
+            "type": "number"
+          },
+          "double_sided": {
+            "type": "boolean"
+          },
+          "emissive_factor": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "emissive_texture": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "maximum": 511,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "metallic": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "micro_detail": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "normal_scale": {
+            "type": "number"
+          },
+          "normal_texture": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "occlusion_strength": {
+            "type": "number"
+          },
+          "orm_texture": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "roughness": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "translucent": {
+            "type": "boolean"
+          },
+          "water": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "maxItems": 512,
+      "type": "array"
+    },
+    "meshes": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "clip_fps": {
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "default_clip": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          },
+          "default_material_id": {
+            "maximum": 511,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ground_min_y": {
+            "type": "boolean"
+          },
+          "id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "import_embedded_materials": {
+            "type": "boolean"
+          },
+          "loop": {
+            "type": "boolean"
+          },
+          "mesh_index": {
+            "minimum": -1,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "phase": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "preset": {
+            "enum": [
+              "unit_cube",
+              "box",
+              "plane"
+            ],
+            "type": "string"
+          },
+          "size": {
+            "items": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "skin_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skinned": {
+            "type": "boolean"
+          },
+          "source": {
+            "enum": [
+              "glb",
+              "procedural"
+            ],
+            "type": "string"
+          },
+          "unit_scale": {
+            "exclusiveMinimum": 0,
+            "type": "number"
+          },
+          "uv_scale": {
+            "exclusiveMinimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "source"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "schema": {
+      "const": "reify.scene_manifest/1"
+    },
+    "textures": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maximum": 63,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "srgb": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "path"
+        ],
+        "type": "object"
+      },
+      "maxItems": 64,
+      "type": "array"
+    },
+    "ui_causal": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "cause_event_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cause_tick": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "elem_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ui_cmd_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entity_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "ui_textures": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "slot": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slot",
+          "path"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "meshes"
+  ],
+  "title": "reify.scene_manifest/1 Declarative Real Asset Binding Schema",
+  "type": "object"
+}

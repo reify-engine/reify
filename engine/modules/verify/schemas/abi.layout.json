@@ -1,0 +1,144 @@
+{
+  "$defs": {
+    "StructLayout": {
+      "additionalProperties": false,
+      "properties": {
+        "alignof": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offsets": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "sizeof": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sizeof",
+        "alignof",
+        "offsets"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "abi_v1_layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "abi_v2_layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "abi_v3_layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "abi_version": {
+      "const": 3
+    },
+    "engine": {
+      "const": "Reify"
+    },
+    "field_offset_count": {
+      "minimum": 600,
+      "type": "integer"
+    },
+    "implicit_padding_bytes": {
+      "const": 0
+    },
+    "layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "pipe_observation_bytes": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "scene_abi_layout_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "scene_abi_version": {
+      "const": 1
+    },
+    "scene_structs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StructLayout"
+      },
+      "type": "object"
+    },
+    "struct_count": {
+      "minimum": 51,
+      "type": "integer"
+    },
+    "structs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StructLayout"
+      },
+      "type": "object"
+    },
+    "supported_entries": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "v2_entity_obs_header_bytes": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "v2_entity_obs_record_bytes": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "v2_structs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StructLayout"
+      },
+      "type": "object"
+    },
+    "v3_structs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StructLayout"
+      },
+      "type": "object"
+    },
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "engine",
+    "version",
+    "abi_version",
+    "abi_v1_layout_hash",
+    "abi_v2_layout_hash",
+    "abi_v3_layout_hash",
+    "scene_abi_version",
+    "scene_abi_layout_hash",
+    "layout_hash",
+    "supported_entries",
+    "pipe_observation_bytes",
+    "v2_entity_obs_header_bytes",
+    "v2_entity_obs_record_bytes",
+    "implicit_padding_bytes",
+    "struct_count",
+    "field_offset_count",
+    "structs",
+    "v2_structs",
+    "v3_structs",
+    "scene_structs"
+  ],
+  "title": "Reify Binary ABI Layout Introspection Output (`reify abi`)",
+  "type": "object"
+}

@@ -1,0 +1,79 @@
+#version 460
+// engine/modules/gfx/shaders/t1_taa_resolve.comp
+// Temporal Anti-Aliasing compute resolve for Vulkan T1/T2 (T1AaMode::Taa).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform TaaPushConst {
+    mat4 reproj_mat; // prev_unjit_vp * curr_unjit_inv_vp (64B)
+    vec4 params;     // x=alpha, y=history_valid, z=width, w=height (16B -> 80B total <= 128B)
+} pc;
+
+layout(set = 0, binding = 0) uniform sampler2D uCurrColor;
+layout(set = 0, binding = 1) uniform sampler2D uPrevHist;
+layout(set = 0, binding = 2) uniform sampler2D uCurrDepth;
+layout(rgba8, set = 0, binding = 3) uniform writeonly image2D uHistOut;
+layout(rgba8, set = 0, binding = 4) uniform writeonly image2D uColorOut;
+
+vec3 rgb_to_ycocg(vec3 c) {
+    float Co = c.r - c.b;
+    float t  = c.b + Co * 0.5;
+    float Cg = c.g - t;
+    float Y  = t + Cg * 0.5;
+    return vec3(Y, Co, Cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return clamp(vec3(r, g, b), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uColorOut);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec3 curr = texelFetch(uCurrColor, px, 0).rgb;
+    if (pc.params.y < 0.5) {
+        imageStore(uHistOut, px, vec4(curr, 1.0));
+        imageStore(uColorOut, px, vec4(curr, 1.0));
+        return;
+    }
+
+    vec3 nb_min = vec3( 1e9);
+    vec3 nb_max = vec3(-1e9);
+    float best_d = 0.0;
+    ivec2 best_p = px;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), dims - ivec2(1));
+            vec3 ycc = rgb_to_ycocg(texelFetch(uCurrColor, q, 0).rgb);
+            nb_min = min(nb_min, ycc);
+            nb_max = max(nb_max, ycc);
+            float d = texelFetch(uCurrDepth, q, 0).r;
+            if (d > best_d) {
+                best_d = d;
+                best_p = q;
+            }
+        }
+    }
+
+    vec2 uv = (vec2(best_p) + 0.5) / vec2(dims);
+    vec4 ndc = vec4(uv * 2.0 - 1.0, best_d, 1.0);
+    vec4 prev_clip = pc.reproj_mat * ndc;
+    vec2 prev_uv = (prev_clip.xy / max(abs(prev_clip.w), 1e-6)) * 0.5 + 0.5;
+
+    vec3 resolved = curr;
+    if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0 && prev_clip.w > 1e-5) {
+        vec3 hist = texture(uPrevHist, prev_uv).rgb;
+        vec3 hist_clamped = ycocg_to_rgb(clamp(rgb_to_ycocg(hist), nb_min, nb_max));
+        float alpha = clamp(pc.params.x, 0.05, 1.0);
+        resolved = mix(hist_clamped, curr, alpha);
+    }
+
+    imageStore(uHistOut, px, vec4(resolved, 1.0));
+    imageStore(uColorOut, px, vec4(resolved, 1.0));
+}

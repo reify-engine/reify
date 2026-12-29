@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "anomalies": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "enum": [
+              "kinematics_snap",
+              "camera_snap",
+              "ui_layout_anomaly",
+              "frame_time_spike",
+              "audio_pcm_anomaly",
+              "z_fighting",
+              "skin_vertex_explosion",
+              "render_nan_or_flicker"
+            ],
+            "type": "string"
+          },
+          "channel_lr": {
+            "enum": [
+              "L",
+              "R",
+              "LR"
+            ],
+            "type": "string"
+          },
+          "delta": {
+            "type": "number"
+          },
+          "delta_angle_deg": {
+            "type": "number"
+          },
+          "delta_deg": {
+            "type": "number"
+          },
+          "delta_eye_m": {
+            "type": "number"
+          },
+          "delta_fov": {
+            "type": "number"
+          },
+          "delta_m": {
+            "type": "number"
+          },
+          "depth_gap_mm": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "duration_ms": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "entity_b": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entity_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "local_rms": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "lr_corr": {
+            "type": "number"
+          },
+          "luma_delta": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "mesh_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nan_inf_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nan_verts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "osc_pixels": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "overlap_px2": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "p50_ms": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "pass_name": {
+            "type": "string"
+          },
+          "pixel_bbox": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "sample_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "severity_score": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "stretch_ratio": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "sub_kind": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "tick": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "worst_vertex_idx": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "z_mad": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "channel",
+          "sub_kind",
+          "tick",
+          "severity_score"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "anomalies_returned": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "asset_binding": {
+      "enum": [
+        "MANIFEST_VERIFIED",
+        "SYNTHETIC_UNIT_CUBE_NO_MANIFEST",
+        "CPU_ONLY_NO_GPU"
+      ],
+      "type": "string"
+    },
+    "audio_samples_scanned": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "channel_counts": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "object"
+    },
+    "error_message": {
+      "type": "string"
+    },
+    "game_id": {
+      "type": "string"
+    },
+    "gpu_bursts_executed": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "gpu_device_name": {
+      "type": "string"
+    },
+    "gpu_enabled": {
+      "type": "boolean"
+    },
+    "mode": {
+      "const": "physical_anomaly_radar"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "protocol": {
+      "const": "reify.scan/1"
+    },
+    "sample_hz": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sheet": {
+      "additionalProperties": false,
+      "properties": {
+        "height": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "width": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "tick_hz": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ticks_scanned": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "timing": {
+      "additionalProperties": false,
+      "properties": {
+        "tier_a_elapsed_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "tier_a_ticks_per_sec": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "tier_b_elapsed_ms": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "total_elapsed_ms": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "tier_a_elapsed_ms",
+        "tier_a_ticks_per_sec",
+        "tier_b_elapsed_ms",
+        "total_elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "top_k": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "total_anomalies_raw": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    },
+    "vulkan_validation_errors": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "vulkan_validation_warnings": {
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "protocol",
+    "mode",
+    "visual_quality",
+    "ok",
+    "game_id",
+    "ticks_scanned",
+    "total_anomalies_raw",
+    "anomalies_returned",
+    "channel_counts",
+    "anomalies",
+    "timing"
+  ],
+  "title": "Reify Temporal Physical Anomaly Radar (reify.scan/1)",
+  "type": "object"
+}

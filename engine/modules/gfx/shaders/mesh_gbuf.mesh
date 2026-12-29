@@ -1,0 +1,78 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_mesh_shader : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(triangles, max_vertices = 64, max_primitives = 124) out;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    GpuFrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
+    GpuInstance instances[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshletsBuf {
+    GpuMeshlet meshlets[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer VerticesBuf {
+    GpuVertex vertices[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer MeshletVertsBuf {
+    uint meshletVerts[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer MeshletTrisBuf {
+    uint meshletTris[];
+};
+
+struct TaskPayload {
+    uint instance_id;
+    uint meshlet_indices[32];
+};
+
+taskPayloadSharedEXT TaskPayload payload;
+
+layout(location = 0) out vec3 outWorldPos[];
+layout(location = 1) out vec3 outWorldNrm[];
+layout(location = 2) out vec3 outWorldTan[];
+layout(location = 3) out vec2 outUV[];
+layout(location = 4) flat out uint outMatId[];
+layout(location = 5) flat out uint outObjectId[];
+
+uint unpack_tri_byte(uint base_word, uint byte_idx) {
+    uint word = meshletTris[base_word + (byte_idx >> 2u)];
+    return (word >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint inst_id = payload.instance_id;
+    uint ml_idx  = payload.meshlet_indices[gl_WorkGroupID.x];
+
+    GpuInstance inst = instances[inst_id];
+    GpuMeshlet  ml   = meshlets[ml_idx];
+
+    SetMeshOutputsEXT(ml.vertex_count, ml.tri_count);
+
+    mat3 nrm_mat = mat3(inst.model);
+    if (tid < ml.vertex_count) {
+        uint gv = meshletVerts[ml.vertex_offset + tid];
+        GpuVertex v = vertices[gv];
+        vec4 wp = inst.model * vec4(v.pos_u.xyz, 1.0);
+        gl_MeshVerticesEXT[tid].gl_Position = ubo.view_proj * wp;
+
+        outWorldPos[tid] = wp.xyz;
+        outWorldNrm[tid] = normalize(nrm_mat * v.nrm_v.xyz);
+        outWorldTan[tid] = normalize(nrm_mat * v.tan_mat.xyz);
+        outUV[tid]       = vec2(v.pos_u.w, v.nrm_v.w);
+        outMatId[tid]    = (inst.material_override != 0xFFFFFFFFu) ? inst.material_override : uint(v.tan_mat.w + 0.5);
+        outObjectId[tid] = inst_id;
+    }
+
+    for (uint p = tid; p < ml.tri_count; p += 64u) {
+        uint i0 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 0u);
+        uint i1 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 1u);
+        uint i2 = unpack_tri_byte(ml.tri_word_offset, p * 3u + 2u);
+        gl_PrimitiveTriangleIndicesEXT[p] = uvec3(i0, i1, i2);
+    }
+}

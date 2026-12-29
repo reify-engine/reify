@@ -1,0 +1,718 @@
+// tests/runtime/ae_r1a_realtime_replay_test.cpp — Track R1-A Comprehensive Real-Time Runtime Test Suite.
+// Verifies:
+//   1. Two-input branch causality proof (rule state, entities, Hangul UI text, 48kHz audio PCM first diff).
+//   2. Real-time SessionV3 (0x PAUSED -> 2 paused cmds [1 ACCEPTED + 1 REJECTED] -> 1x -> 4x -> 2x)
+//      with lateMs amend() vs headless replayTapeV3() 0-bit match.
+//   3. tail.log WAL abnormal crash recovery (recoverV3 + corrupt last.ses -> start.ses fallback).
+//   4. ae::platform (SDL3 dummy window) + AeActionMap + ae::ui direct wiring:
+//      focus-lost held key release, resize, Korean IME compose/commit/backspace & shortcut suppression,
+//      pointer click hit-test, Tab focus traversal, and ABI v3 build_frame 2D draw command bridge.
+//   5. End-to-end `reify play --game <plugin> --headless-window --record / --replay` 0-bit verification.
+
+#include "ae/platform/action_map.hpp"
+#include "ae/platform/ui_bridge.hpp"
+#include "ae/platform/window.hpp"
+#include "ae/session/session.hpp"
+#include "ae/ui/frame_bridge.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failCount = 0;
+
+void expect(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+        ++g_failCount;
+    }
+}
+
+#define EXPECT(x) expect(static_cast<bool>(x), #x, __LINE__)
+
+struct CliExecResult {
+    int         exitCode = -1;
+    std::string stdoutText;
+};
+
+#if !defined(_WIN32)
+CliExecResult runBinary(const std::vector<std::string>& argv) {
+    CliExecResult res{};
+    int pipefd[2];
+    if (::pipe(pipefd) != 0) return res;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[1]);
+        std::vector<char*> cargs;
+        cargs.reserve(argv.size() + 1);
+        for (const auto& s : argv) cargs.push_back(const_cast<char*>(s.c_str()));
+        cargs.push_back(nullptr);
+        ::execv(argv[0].c_str(), cargs.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+        res.stdoutText.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) res.exitCode = WEXITSTATUS(status);
+    return res;
+}
+#endif
+
+std::string extractJsonString(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\": \"";
+    const size_t pos = json.find(pat);
+    if (pos == std::string::npos) return {};
+    const size_t start = pos + pat.size();
+    const size_t end = json.find('"', start);
+    if (end == std::string::npos) return {};
+    return json.substr(start, end - start);
+}
+
+ae::session::TapeV3 makeBranchTape(const ae::session::PluginV3& plugin,
+                                   uint64_t seed,
+                                   uint64_t cfgHash,
+                                   uint64_t packHash,
+                                   uint64_t totalTicks,
+                                   uint64_t divergeTick,
+                                   uint32_t branchAction) {
+    ae::session::TapeV3 tape{};
+    std::memcpy(tape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+    tape.header.version           = AE_INPUT_TAPE_V3_VERSION;
+    tape.header.tick_hz           = plugin.tickHz();
+    tape.header.seed              = seed;
+    tape.header.layout_hash       = ae_abi_v3_compute_layout_hash();
+    tape.header.config_xxh3_64    = cfgHash;
+    tape.header.data_pack_xxh3_64 = packHash;
+    tape.header.tick_count        = static_cast<uint32_t>(totalTicks);
+    tape.header.speed_num         = 1u;
+    tape.header.speed_den         = 1u;
+    std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "%s", plugin.spec().game_id);
+
+    // Identical prefix events before divergeTick
+    AeInputEventV3 pre{};
+    pre.tick       = 3u;
+    pre.source     = 0u;
+    pre.command_id = 1u;
+    pre.action     = 1u;
+    tape.events.push_back(pre);
+
+    // Diverging real gameplay action at divergeTick
+    AeInputEventV3 div{};
+    div.tick       = divergeTick;
+    div.source     = 0u;
+    div.command_id = 2u;
+    div.action     = branchAction;
+    tape.events.push_back(div);
+
+    tape.header.event_count   = static_cast<uint32_t>(tape.events.size());
+    tape.header.payload_bytes = 0u;
+    return tape;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "Usage: ae_r1a_realtime_replay_test <libgame_r1a_runtime.so> [reify_cli]\n");
+        return 2;
+    }
+
+    const std::string pluginPath = argv[1];
+    const std::string reifyPath  = (argc >= 3) ? argv[2] : "";
+
+    const fs::path tmpRoot = fs::temp_directory_path() / ("ae_r1a_test_" + std::to_string(ae::session::nowNs()));
+    std::error_code ec;
+    fs::create_directories(tmpRoot, ec);
+
+    auto plugin = ae::session::PluginV3::load(pluginPath);
+    const std::vector<uint8_t> cfgBytes  = {'c', 'f', 'g', '_', 'r', '1', 'a', '_', 'v', '1'};
+    const std::vector<uint8_t> packBytes = {'p', 'a', 'c', 'k', '_', 'r', '1', 'a', '_', 'v', '1'};
+    const uint64_t seed = 20261227ULL;
+
+    // Derive config/data_pack hashes via a short StepperV3 instance
+    uint64_t cfgHash = 0;
+    uint64_t packHash = 0;
+    {
+        ae::session::StepperV3 probe(plugin, seed, cfgBytes, packBytes);
+        cfgHash  = probe.configHash();
+        packHash = probe.dataPackHash();
+    }
+
+    // =========================================================================
+    // TEST 1: Two-Input Branch Causality Proof (State, Entity, Hangul UI, Audio PCM)
+    // =========================================================================
+    const uint64_t kDivergeTick = 10u;
+    const auto tapeA = makeBranchTape(*plugin, seed, cfgHash, packHash, 24u, kDivergeTick, 1u);
+    const auto tapeB = makeBranchTape(*plugin, seed, cfgHash, packHash, 24u, kDivergeTick, 2u);
+
+    const auto branchRes = ae::session::proveBranchCausality(plugin, tapeA, tapeB, kDivergeTick, cfgBytes, packBytes);
+    EXPECT(branchRes.ok);
+    EXPECT(branchRes.prefixBitExact);
+    EXPECT(branchRes.firstStateDiffTick == static_cast<int64_t>(kDivergeTick));
+    EXPECT(branchRes.firstEntityDiffTick == static_cast<int64_t>(kDivergeTick));
+    EXPECT(branchRes.firstUiTextDiffTick == static_cast<int64_t>(kDivergeTick));
+    EXPECT(branchRes.firstAudioDiffTick == static_cast<int64_t>(kDivergeTick));
+    EXPECT(branchRes.uiTextA != branchRes.uiTextB);
+    EXPECT(branchRes.uiTextA.find("전진") != std::string::npos);
+    EXPECT(branchRes.uiTextB.find("측면이동") != std::string::npos);
+
+    // Negative causality check: identical tapes must NOT spuriously diverge
+    const auto identicalRes = ae::session::proveBranchCausality(plugin, tapeA, tapeA, kDivergeTick, cfgBytes, packBytes);
+    EXPECT(!identicalRes.ok);
+    EXPECT(identicalRes.prefixBitExact);
+    EXPECT(identicalRes.firstStateDiffTick == -1);
+
+    // =========================================================================
+    // TEST 2A: Deterministic StepperV3 amend() 0-bit equivalence proof
+    // =========================================================================
+    {
+        ae::session::StepperV3 sAmend(plugin, seed, cfgBytes, packBytes);
+        ae::session::StepperV3 sClean(plugin, seed, cfgBytes, packBytes);
+
+        AeInputEventV3 e1{}; e1.command_id = 10u; e1.action = 1u;
+        AeInputEventV3 e2{}; e2.command_id = 11u; e2.action = 2u;
+        const AeHostSpeedV3 spd1 = ae_host_speed_v3_make(1u, 1u);
+
+        sAmend.begin({e1}, {}, spd1);
+        sAmend.amend({e2}, {}, spd1);
+        const auto stepA = sAmend.commit();
+
+        sClean.begin({e1, e2}, {}, spd1);
+        const auto stepC = sClean.commit();
+
+        EXPECT(stepA.revision == 1);
+        EXPECT(sAmend.amendedFrames() == 1u);
+        EXPECT(stepA.summary.state_hash_64 == stepC.summary.state_hash_64);
+        EXPECT(stepA.commandResults.size() == stepC.commandResults.size());
+        EXPECT(stepA.audioPcm == stepC.audioPcm);
+    }
+
+    // =========================================================================
+    // TEST 2B: Real-Time SessionV3 (0x -> 2 paused cmds -> 1x -> 4x -> 2x) vs Headless Replay 0-bit
+    // =========================================================================
+    const fs::path rtDir = tmpRoot / "rt_session";
+    const fs::path tapePath = tmpRoot / "rt_session.aei3";
+
+    ae::session::SessionRequestV3 req{};
+    req.plugin        = plugin;
+    req.seed          = seed;
+    req.configBytes   = cfgBytes;
+    req.dataPackBytes = packBytes;
+    req.recordDir     = rtDir.string();
+    req.lateMs        = 8;
+    req.maxSteps      = 40u;
+    req.initialSpeed  = ae_host_speed_v3_make(0u, 1u); // Start at 0x PAUSED
+
+    auto sess = ae::session::SessionV3::open(req);
+    sess->start();
+
+    // Give thread a moment to settle into Paused
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT(sess->phase() == ae::session::Phase::Paused);
+
+    // Issue 2 paused commands while 0x PAUSED: 1 ACCEPTED + 1 REJECTED
+    {
+        AeInputEventV3 pAcc{};
+        pAcc.source     = 0u;
+        pAcc.command_id = 101u;
+        pAcc.action     = 1u; // ACCEPTED
+        sess->pushInput(pAcc);
+
+        AeInputEventV3 pRej{};
+        pRej.source     = 0u;
+        pRej.command_id = 102u;
+        pRej.action     = 99u; // REJECTED (403)
+        sess->pushInput(pRej);
+    }
+
+    // Resume at 1x, inject inputs spaced inside tick windows to trigger lateMs amend()
+    sess->setSpeed(1u, 1u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    {
+        AeInputEventV3 ev{};
+        ev.source     = 0u;
+        ev.command_id = 201u;
+        ev.action     = 1u;
+        sess->pushInput(ev);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    {
+        AeInputEventV3 ev{};
+        ev.source     = 0u;
+        ev.command_id = 202u;
+        ev.action     = 2u;
+        sess->pushInput(ev);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+
+    // Switch to 4x speed and send UTF-8 Hangul payload command
+    sess->setSpeed(4u, 1u);
+    {
+        const std::string hangulPayload = "실시간배속입력";
+        AeInputEventV3 ev{};
+        ev.source     = 0u;
+        ev.command_id = 301u;
+        ev.action     = 5u;
+        sess->pushInput(ev, std::vector<uint8_t>(hangulPayload.begin(), hangulPayload.end()));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+
+    // Switch to 2x speed and finish remaining ticks
+    sess->setSpeed(2u, 1u);
+    EXPECT(sess->wait(5000.0));
+    EXPECT(sess->phase() == ae::session::Phase::Stopped || sess->phase() == ae::session::Phase::Ended);
+
+    const auto rtDigest = sess->digest();
+    const auto rtStats  = sess->stats();
+    sess->writeTape(tapePath.string());
+
+    // Headless replay of the exact .aei3 tape written by SessionV3
+    const auto loadedTape = ae::session::TapeV3::read(tapePath.string());
+    const auto replayRes  = ae::session::replayTapeV3(plugin, loadedTape, cfgBytes, packBytes, true);
+
+    EXPECT(rtDigest.ticksCommitted == 40u);
+    EXPECT(replayRes.ticksExecuted == 40u);
+    EXPECT(rtDigest.finalStateHash == replayRes.finalStateHash);
+    EXPECT(rtDigest.stateChainSha256 == replayRes.stateChainSha256);
+    EXPECT(rtDigest.commandResultsSha256 == replayRes.commandResultsSha256);
+    EXPECT(rtDigest.audioEventsSha256 == replayRes.audioEventsSha256);
+    EXPECT(rtDigest.referencePcmSha256 == replayRes.referencePcmSha256);
+    EXPECT(rtDigest.acceptedCommands == replayRes.acceptedCommands);
+    EXPECT(rtDigest.rejectedCommands == replayRes.rejectedCommands);
+    EXPECT(rtDigest.acceptedCommands >= 4u);
+    EXPECT(rtDigest.rejectedCommands >= 1u);
+    EXPECT(rtStats.pausedCommands == 2u);
+
+    // =========================================================================
+    // TEST 3: tail.log WAL Abnormal Crash Recovery (recoverV3)
+    // =========================================================================
+    const fs::path crashDir = tmpRoot / "crash_wal";
+    uint64_t expectedCrashTick12Hash = 0;
+    {
+        ae::session::StepperV3 st(plugin, seed, cfgBytes, packBytes);
+        const auto startSave = st.save();
+        ae::session::RecorderV3 rec(crashDir.string(), "realtime", *plugin, startSave, startSave.state_hash_64);
+        const AeHostSpeedV3 spd1 = ae_host_speed_v3_make(1u, 1u);
+
+        for (uint64_t t = 0; t < 12u; ++t) {
+            std::vector<AeInputEventV3> evs;
+            if (t == 2u || t == 8u) {
+                AeInputEventV3 ev{};
+                ev.command_id = static_cast<uint32_t>(500u + t);
+                ev.action     = (t == 2u) ? 1u : 2u;
+                evs.push_back(ev);
+            }
+            if (!evs.empty()) rec.recordInputs(t, evs, {}, false);
+            st.begin(evs, {}, spd1);
+            const auto committed = st.commit();
+            rec.recordStep(committed);
+            if (t == 5u) {
+                rec.keepSave(st.save());
+                std::this_thread::sleep_for(std::chrono::milliseconds(15)); // let background writer persist last.ses
+            }
+            expectedCrashTick12Hash = committed.summary.state_hash_64;
+        }
+        // Simulate abrupt crash without calling rec.end()!
+        rec.abortForCrashTest();
+    }
+
+    const auto rec1 = ae::session::recoverV3(crashDir.string(), plugin, cfgBytes, packBytes);
+    EXPECT(!rec1.closed);
+    EXPECT(rec1.baseUsed == "last.ses");
+    EXPECT(rec1.save.tick == 12u);
+    EXPECT(rec1.save.state_hash_64 == expectedCrashTick12Hash);
+
+    // Now corrupt last.ses and verify automatic fallback to start.ses + full WAL replay
+    {
+        std::ofstream corrupt((crashDir / "last.ses").string(), std::ios::binary | std::ios::trunc);
+        const char junk[] = "CORRUPTED_SAVE_PAYLOAD";
+        corrupt.write(junk, sizeof(junk));
+    }
+    const auto rec2 = ae::session::recoverV3(crashDir.string(), plugin, cfgBytes, packBytes);
+    EXPECT(!rec2.closed);
+    EXPECT(rec2.baseUsed == "start.ses");
+    EXPECT(!rec2.corruptReason.empty());
+    EXPECT(rec2.save.tick == 12u);
+    EXPECT(rec2.save.state_hash_64 == expectedCrashTick12Hash);
+
+    // =========================================================================
+    // TEST 4: ae::platform (SDL3 dummy) + AeActionMap + ae::ui Direct Wiring
+    // =========================================================================
+    std::string uiDrawListSha;
+    {
+        ae::platform::WindowRequest wreq{};
+        wreq.title    = "R1A-Headless";
+        wreq.width    = 1280;
+        wreq.height   = 720;
+        wreq.headless = true;
+        ae::platform::Window win(wreq);
+
+        // Build deterministic FontAtlas (fallback glyphs covering ASCII + Hangul sample)
+        ae::ui::FontAtlas atlas;
+        std::vector<uint32_t> cps;
+        for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
+        // Add Hangul codepoints used in HUD
+        const uint32_t hangulCps[] = {0xD55C, 0xAE00, 0xC0C1, 0xD0DC, 0xBAA8, 0xB4DC, 0xC804, 0xC9C4};
+        for (uint32_t c : hangulCps) cps.push_back(c);
+        ae::ui::FontAtlasConfig fcfg{};
+        fcfg.atlas_width  = 512u;
+        fcfg.atlas_height = 512u;
+        fcfg.em_size_px   = 24.0f;
+        atlas.build_fallback_only(cps, fcfg);
+
+        // Build UI tree with 2 focusable/clickable buttons
+        ae::ui::UiTree tree;
+        {
+            ae::ui::UiNode root{};
+            root.id          = 1u;
+            root.parent_id   = 0u;
+            root.dir         = ae::ui::LayoutDir::ROW;
+            root.width_mode  = ae::ui::SizeMode::FIXED;
+            root.height_mode = ae::ui::SizeMode::FIXED;
+            root.width       = 1280.0f;
+            root.height      = 720.0f;
+            root.padding     = ae::ui::EdgeInsets::all(20.0f);
+            root.gap         = 20.0f;
+            tree.add_node(root);
+
+            ae::ui::UiNode btn1{};
+            btn1.id          = 10u;
+            btn1.parent_id   = 1u;
+            btn1.tab_index   = 1;
+            btn1.width_mode  = ae::ui::SizeMode::FIXED;
+            btn1.height_mode = ae::ui::SizeMode::FIXED;
+            btn1.width       = 200.0f;
+            btn1.height      = 60.0f;
+            btn1.clickable   = true;
+            btn1.focusable   = true;
+            btn1.bg_rgba8    = ae::ui::rgba8_pack(40, 80, 140, 255);
+            btn1.text_utf8   = "한글버튼1";
+            tree.add_node(btn1);
+
+            ae::ui::UiNode btn2{};
+            btn2.id          = 20u;
+            btn2.parent_id   = 1u;
+            btn2.tab_index   = 2;
+            btn2.width_mode  = ae::ui::SizeMode::FIXED;
+            btn2.height_mode = ae::ui::SizeMode::FIXED;
+            btn2.width       = 200.0f;
+            btn2.height      = 60.0f;
+            btn2.clickable   = true;
+            btn2.focusable   = true;
+            btn2.bg_rgba8    = ae::ui::rgba8_pack(50, 90, 150, 255);
+            btn2.text_utf8   = "한글버튼2";
+            tree.add_node(btn2);
+        }
+        const auto layout = tree.solve_and_build(atlas, 1280u, 720u, 1.0f);
+
+        ae::platform::PlatformUiBridgeState bridgeState{};
+        ae::ui::UiInputState uiState;
+        ae::ui::ImeTextBuffer imeBuf;
+        ae::ui::ActionMapper uiActions;
+        uiActions.bind({1u, ae::ui::InputDevice::KEYBOARD, static_cast<uint32_t>(ae::ui::KeyCode::KEY_W), ae::ui::AE_MOD_NONE});
+        uiActions.bind({2u, ae::ui::InputDevice::KEYBOARD, static_cast<uint32_t>(ae::ui::KeyCode::SPACE), ae::ui::AE_MOD_NONE});
+
+        ae::platform::AeActionMap actionMap;
+        actionMap.bindButton({"W", 1u, 0u, {1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+        actionMap.bindButton({"Space", 2u, 0u, {1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+        actionMap.bindTextCommit(5u, 0u);
+
+        std::vector<ae::ui::UiEvent> uiEvents;
+        std::vector<ae::ui::AeUiActionEvent> actEvents;
+        std::vector<AeInputEventV3> v3Inputs;
+        std::vector<uint8_t> v3Payload;
+        uint32_t nextCmdId = 1u;
+
+        auto drainAll = [&]() {
+            ae::platform::Happen h{};
+            while (win.next(h)) {
+                ae::platform::dispatchHappenToUi(h, layout, bridgeState, uiState, imeBuf, uiActions, uiEvents, actEvents);
+                actionMap.translate(h, 0u, nextCmdId, v3Inputs, v3Payload);
+            }
+        };
+
+        // 4a. Focus-lost synthetic release of all held keys
+        EXPECT(win.injectKey("W", true));
+        EXPECT(win.injectKey("Space", true));
+        drainAll();
+        EXPECT(win.heldButtons().size() == 2u);
+        EXPECT(uiActions.is_action_active(1u));
+        EXPECT(uiActions.is_action_active(2u));
+
+        EXPECT(win.injectFocusLost());
+        drainAll();
+        EXPECT(win.heldButtons().empty());
+        EXPECT(uiActions.active_physical_count() == 0u);
+        EXPECT(!uiActions.is_action_active(1u));
+        EXPECT(!uiActions.is_action_active(2u));
+
+        // 4b. Resize event propagation
+        EXPECT(win.injectResize(1600, 900));
+        drainAll();
+        EXPECT(bridgeState.viewportW == 1600u);
+        EXPECT(bridgeState.viewportH == 900u);
+
+        // Restore logical viewport to match solved 1280x720 layout for click hit-test
+        EXPECT(win.injectResize(1280, 720));
+        drainAll();
+        EXPECT(bridgeState.viewportW == 1280u);
+        EXPECT(bridgeState.viewportH == 720u);
+
+        // 4c. Korean IME composition, commit, backspace & game shortcut guard
+        win.startTextInput(20, 100, 300, 40, 0);
+        EXPECT(win.textInputActive());
+        const size_t beforeImeCount = v3Inputs.size();
+        EXPECT(win.injectKey("W", true));
+        drainAll();
+        // While IME is active, pressing "W" MUST NOT fire game shortcut in AeActionMap or ActionMapper
+        EXPECT(v3Inputs.size() == beforeImeCount);
+        EXPECT(!uiActions.is_action_active(1u));
+        EXPECT(win.injectKey("W", false));
+        drainAll();
+
+        EXPECT(win.injectTextEditing("ㅎ", 0, 1));
+        drainAll();
+        EXPECT(imeBuf.is_composing());
+        EXPECT(imeBuf.composition() == "ㅎ");
+
+        EXPECT(win.injectTextEditing("하", 0, 1));
+        drainAll();
+        EXPECT(imeBuf.composition() == "하");
+
+        EXPECT(win.injectTextInput("한글"));
+        drainAll();
+        EXPECT(!imeBuf.is_composing());
+        EXPECT(imeBuf.committed() == "한글");
+        // Verify AeActionMap text commit emitted action 5 with UTF-8 payload
+        EXPECT(!v3Inputs.empty() && v3Inputs.back().action == 5u && v3Inputs.back().payload_len == 6u);
+
+        EXPECT(win.injectKey("Backspace", true));
+        EXPECT(win.injectKey("Backspace", false));
+        drainAll();
+        EXPECT(imeBuf.committed() == "한");
+
+        win.stopTextInput();
+        EXPECT(!win.textInputActive());
+
+        // 4d. Pointer hover + click hit-test + Tab focus movement
+        uiEvents.clear();
+        const auto* n10 = layout.find_node(10u);
+        EXPECT(n10 != nullptr);
+        const float cx = n10 ? (n10->rect_px.x + n10->rect_px.w * 0.5f) : 100.0f;
+        const float cy = n10 ? (n10->rect_px.y + n10->rect_px.h * 0.5f) : 45.0f;
+
+        EXPECT(win.injectMouseMotion(cx, cy));
+        EXPECT(win.injectMouseButton("MouseLeft", true, cx, cy));
+        EXPECT(win.injectMouseButton("MouseLeft", false, cx, cy));
+        drainAll();
+
+        bool sawHover = false, sawDown = false, sawClick = false;
+        for (const auto& ue : uiEvents) {
+            if (ue.kind == ae::ui::UiEventKind::HOVER_ENTER && ue.node_id == 10u) sawHover = true;
+            if (ue.kind == ae::ui::UiEventKind::POINTER_DOWN && ue.node_id == 10u) sawDown = true;
+            if (ue.kind == ae::ui::UiEventKind::CLICK && ue.node_id == 10u) sawClick = true;
+        }
+        EXPECT(sawHover);
+        EXPECT(sawDown);
+        EXPECT(sawClick);
+        EXPECT(uiState.focused_node() == 10u);
+
+        // Tab moves focus deterministically from node 10 -> node 20
+        EXPECT(win.injectKey("Tab", true));
+        EXPECT(win.injectKey("Tab", false));
+        drainAll();
+        EXPECT(uiState.focused_node() == 20u);
+
+        // 4e. ABI v3 build_frame -> UiFrameRecorderBridge 2D draw command bridge
+        ae::session::StepperV3 st(plugin, seed, cfgBytes, packBytes);
+        AeInputEventV3 stepEv{}; stepEv.command_id = 1u; stepEv.action = 1u;
+        st.begin({stepEv}, {}, ae_host_speed_v3_make(1u, 1u));
+        (void)st.commit();
+
+        ae::ui::UiFrameRecorderBridge frameBridge;
+        frameBridge.reset(1280u, 720u, 1.0f, &atlas);
+        const AeFrameRecorderV3 v3Rec = frameBridge.makeV3Recorder();
+        EXPECT(st.buildFrame(0.5, &v3Rec, &frameBridge) == AE_V3_OK);
+        EXPECT(ae::ui::emitLayoutToV3Recorder(tree, layout, &v3Rec, &frameBridge) == AE_V3_OK);
+
+        const auto& recFrame = frameBridge.frame();
+        EXPECT(recFrame.has_camera);
+        EXPECT(recFrame.instances_3d.size() == 4u);
+        EXPECT(!recFrame.rects_2d.empty());
+        EXPECT(!recFrame.texts_2d.empty());
+        EXPECT(recFrame.texts_2d[0].utf8.find("전진") != std::string::npos);
+        EXPECT(!recFrame.audio_events.empty() && recFrame.audio_events[0].cause_event_id != 0u);
+        EXPECT(!recFrame.draw_list.commands.empty());
+        uiDrawListSha = recFrame.draw_list.compute_sha256();
+        EXPECT(uiDrawListSha.size() == 64u);
+    }
+
+    // =========================================================================
+    // TEST 5: End-to-End `reify play --record / --replay` CLI Verification
+    // =========================================================================
+    std::string cliPlayStateSha;
+    std::string cliReplayStateSha;
+    std::string cliPlayPcmSha;
+    std::string cliReplayPcmSha;
+#if !defined(_WIN32)
+    if (!reifyPath.empty() && fs::exists(reifyPath)) {
+        const fs::path cliTape = tmpRoot / "cli_play.aei3";
+        const auto playRun = runBinary({
+            reifyPath, "play",
+            "--game", pluginPath,
+            "--headless-window",
+            "--ticks", "20",
+            "--seed", "20261227",
+            "--record", cliTape.string()
+        });
+        EXPECT(playRun.exitCode == 0);
+        EXPECT(playRun.stdoutText.find("\"reify-play/v1\"") != std::string::npos);
+        cliPlayStateSha = extractJsonString(playRun.stdoutText, "state_chain_sha256");
+        cliPlayPcmSha   = extractJsonString(playRun.stdoutText, "reference_pcm_sha256");
+
+        const auto replayRun = runBinary({
+            reifyPath, "play",
+            "--game", pluginPath,
+            "--headless-window",
+            "--replay", cliTape.string()
+        });
+        EXPECT(replayRun.exitCode == 0);
+        EXPECT(replayRun.stdoutText.find("\"reify-play/v1\"") != std::string::npos);
+        cliReplayStateSha = extractJsonString(replayRun.stdoutText, "state_chain_sha256");
+        cliReplayPcmSha   = extractJsonString(replayRun.stdoutText, "reference_pcm_sha256");
+
+        EXPECT(cliPlayStateSha.size() == 64u);
+        EXPECT(cliPlayStateSha == cliReplayStateSha);
+        EXPECT(cliPlayPcmSha.size() == 64u);
+        EXPECT(cliPlayPcmSha == cliReplayPcmSha);
+
+        // TEST 5B: Repeatable `--inject-key '<tick>:<key>'` CLI branch causality + 0-bit replay
+        const fs::path tapeInjA = tmpRoot / "cli_inject_A.aei3";
+        const fs::path tapeInjD = tmpRoot / "cli_inject_D.aei3";
+        const auto injARun = runBinary({
+            reifyPath, "play",
+            "--game", pluginPath,
+            "--headless-window",
+            "--ticks", "24",
+            "--seed", "20261227",
+            "--inject-key", "8:A",
+            "--record", tapeInjA.string()
+        });
+        EXPECT(injARun.exitCode == 0);
+        EXPECT(injARun.stdoutText.find("\"platform_window_injected\"") != std::string::npos);
+        EXPECT(injARun.stdoutText.find("\"command_accepted\": 1") != std::string::npos);
+
+        const auto injAReplay = runBinary({
+            reifyPath, "play",
+            "--game", pluginPath,
+            "--headless-window",
+            "--replay", tapeInjA.string()
+        });
+        EXPECT(injAReplay.exitCode == 0);
+        EXPECT(extractJsonString(injARun.stdoutText, "state_chain_sha256") ==
+               extractJsonString(injAReplay.stdoutText, "state_chain_sha256"));
+        EXPECT(extractJsonString(injARun.stdoutText, "command_results_sha256") ==
+               extractJsonString(injAReplay.stdoutText, "command_results_sha256"));
+        EXPECT(extractJsonString(injARun.stdoutText, "audio_events_sha256") ==
+               extractJsonString(injAReplay.stdoutText, "audio_events_sha256"));
+        EXPECT(extractJsonString(injARun.stdoutText, "reference_pcm_sha256") ==
+               extractJsonString(injAReplay.stdoutText, "reference_pcm_sha256"));
+        EXPECT(extractJsonString(injARun.stdoutText, "audio_ring_pcm_sha256") ==
+               extractJsonString(injAReplay.stdoutText, "audio_ring_pcm_sha256"));
+
+        const auto injDRun = runBinary({
+            reifyPath, "play",
+            "--game", pluginPath,
+            "--headless-window",
+            "--ticks", "24",
+            "--seed", "20261227",
+            "--inject-key", "8:D",
+            "--record", tapeInjD.string()
+        });
+        EXPECT(injDRun.exitCode == 0);
+        EXPECT(injDRun.stdoutText.find("\"command_accepted\": 1") != std::string::npos);
+        EXPECT(extractJsonString(injARun.stdoutText, "state_chain_sha256") !=
+               extractJsonString(injDRun.stdoutText, "state_chain_sha256"));
+        EXPECT(extractJsonString(injARun.stdoutText, "reference_pcm_sha256") !=
+               extractJsonString(injDRun.stdoutText, "reference_pcm_sha256"));
+
+        const auto tapeA = ae::session::TapeV3::read(tapeInjA.string());
+        const auto tapeD = ae::session::TapeV3::read(tapeInjD.string());
+        const auto cliBr = proveBranchCausality(plugin, tapeA, tapeD, 8u, {}, {});
+        EXPECT(cliBr.ok);
+        EXPECT(cliBr.firstStateDiffTick == 8); // 0-based step index 8 => AeStepSummaryV3.tick == 9
+        const auto rrA = replayTapeV3(plugin, tapeA, {}, {}, false);
+        EXPECT(rrA.summaries.size() > 8u && rrA.summaries[8].tick == 9u);
+
+        // TEST 5C: `reify inspect --game <plugin> --no-gpu` clean CPU-only structured diagnostic JSON
+        const auto inspCpuRun = runBinary({
+            reifyPath, "inspect",
+            "--game", pluginPath,
+            "--tick", "4",
+            "--pixel", "64,32",
+            "--no-gpu"
+        });
+        EXPECT(inspCpuRun.exitCode == 0);
+        EXPECT(inspCpuRun.stdoutText.find("\"reify.inspect_render/1\"") != std::string::npos);
+        EXPECT(inspCpuRun.stdoutText.find("\"gpu_unavailable\"") != std::string::npos);
+        EXPECT(inspCpuRun.stdoutText.find("\"reify.diagnostics/1\"") != std::string::npos);
+    }
+#endif
+
+    // Cleanup temp files
+    fs::remove_all(tmpRoot, ec);
+
+    // Emit machine-readable JSON summary for GCC 13 vs Clang 18 0-bit cross-check
+    std::printf("{\n");
+    std::printf("  \"suite\": \"ae_r1a_realtime_replay_test\",\n");
+    std::printf("  \"passed\": %s,\n", (g_failCount == 0) ? "true" : "false");
+    std::printf("  \"failures\": %d,\n", g_failCount);
+    std::printf("  \"branch_causality\": {\n");
+    std::printf("    \"first_state_diff_tick\": %lld,\n", static_cast<long long>(branchRes.firstStateDiffTick));
+    std::printf("    \"first_entity_diff_tick\": %lld,\n", static_cast<long long>(branchRes.firstEntityDiffTick));
+    std::printf("    \"first_ui_text_diff_tick\": %lld,\n", static_cast<long long>(branchRes.firstUiTextDiffTick));
+    std::printf("    \"first_audio_diff_tick\": %lld\n", static_cast<long long>(branchRes.firstAudioDiffTick));
+    std::printf("  },\n");
+    std::printf("  \"realtime_vs_replay\": {\n");
+    std::printf("    \"ticks\": %llu,\n", static_cast<unsigned long long>(rtDigest.ticksCommitted));
+    std::printf("    \"amended_frames\": %llu,\n", static_cast<unsigned long long>(rtDigest.amendedFrames));
+    std::printf("    \"paused_commands\": %llu,\n", static_cast<unsigned long long>(rtStats.pausedCommands));
+    std::printf("    \"accepted_commands\": %llu,\n", static_cast<unsigned long long>(rtDigest.acceptedCommands));
+    std::printf("    \"rejected_commands\": %llu,\n", static_cast<unsigned long long>(rtDigest.rejectedCommands));
+    std::printf("    \"state_chain_sha256\": \"%s\",\n", rtDigest.stateChainSha256.c_str());
+    std::printf("    \"command_results_sha256\": \"%s\",\n", rtDigest.commandResultsSha256.c_str());
+    std::printf("    \"audio_events_sha256\": \"%s\",\n", rtDigest.audioEventsSha256.c_str());
+    std::printf("    \"reference_pcm_sha256\": \"%s\"\n", rtDigest.referencePcmSha256.c_str());
+    std::printf("  },\n");
+    std::printf("  \"ui_draw_list_sha256\": \"%s\",\n", uiDrawListSha.c_str());
+    std::printf("  \"cli_play_state_sha256\": \"%s\",\n", cliPlayStateSha.c_str());
+    std::printf("  \"cli_play_pcm_sha256\": \"%s\"\n", cliPlayPcmSha.c_str());
+    std::printf("}\n");
+
+    return (g_failCount == 0) ? 0 : 1;
+}

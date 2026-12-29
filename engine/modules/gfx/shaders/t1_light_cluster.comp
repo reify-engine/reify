@@ -1,0 +1,168 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_light_cluster.comp
+// Deterministic Clustered Light Assignment: 16 x 9 x 24 = 3,456 log-depth frustum clusters, up to 2,048 dynamic lights.
+// 1 workgroup (64 threads) per cluster scans lights in waves of 64 with shared-memory prefix sum ->
+// strictly ascending light ID order, ZERO atomic races, ZERO separate sort pass!
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform ClusterPC {
+    float z_near;
+    float z_far;
+    uint  light_count;
+    uint  enabled;
+};
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer LightBuf {
+    T1LightGpu lights[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer ClusterGridBuf {
+    vec4  cluster_z_params;
+    uvec4 cluster_dims;
+    uint  cluster_counts[T1_CLUSTER_COUNT];
+    uint  cluster_indices[T1_CLUSTER_COUNT * T1_CLUSTER_MAX_LIGHTS];
+};
+
+shared uint s_hit[64];
+shared uint s_is_dir[64];
+shared uint s_rank[64];
+shared uint s_cluster_cnt;
+shared uint s_overflow;
+shared uint s_seen_primary_dir;
+
+vec3 ndc_z_to_view(float ndc_x, float ndc_y, float view_z) {
+    float p00 = ubo.proj[0][0];
+    float p11 = ubo.proj[1][1];
+    float p20 = ubo.proj[2][0];
+    float p21 = ubo.proj[2][1];
+    // Orthographic projection has proj[3][3] == 1.0 (0 perspective foreshortening)
+    if (ubo.proj[3][3] > 0.5) {
+        float vx = (ndc_x - ubo.proj[3][0]) / (abs(p00) > 1e-6 ? p00 : 1.0);
+        float vy = (ndc_y - ubo.proj[3][1]) / (abs(p11) > 1e-6 ? p11 : -1.0);
+        return vec3(vx, vy, -view_z);
+    }
+    float vx = ((ndc_x + p20) * view_z) / (abs(p00) > 1e-6 ? p00 : 1.0);
+    float vy = ((ndc_y + p21) * view_z) / (abs(p11) > 1e-6 ? p11 : -1.0);
+    return vec3(vx, vy, -view_z);
+}
+
+void main() {
+    uint cx = gl_WorkGroupID.x;
+    uint cy = gl_WorkGroupID.y;
+    uint cz = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    if (cx >= T1_CLUSTER_X || cy >= T1_CLUSTER_Y || cz >= T1_CLUSTER_Z) return;
+
+    uint cid = (cz * T1_CLUSTER_Y + cy) * T1_CLUSTER_X + cx;
+    float zn = max(z_near, 0.05);
+    float zf = max(z_far, zn + 1.0);
+    float log_ratio = log(zf / zn);
+    float log_scale = float(T1_CLUSTER_Z) / log_ratio;
+    float log_bias  = -float(T1_CLUSTER_Z) * log(zn) / log_ratio;
+
+    if (cid == 0u && tid == 0u) {
+        cluster_z_params = vec4(zn, zf, log_scale, log_bias);
+        cluster_dims     = uvec4(T1_CLUSTER_X, T1_CLUSTER_Y, T1_CLUSTER_Z, enabled);
+    }
+
+    if (enabled == 0u || light_count == 0u) {
+        if (tid == 0u) cluster_counts[cid] = 0u;
+        return;
+    }
+
+    // Compute exact conservative view-space AABB for this frustum cluster
+    vec2 ndc_min = (vec2(cx, cy) / vec2(float(T1_CLUSTER_X), float(T1_CLUSTER_Y))) * 2.0 - 1.0;
+    vec2 ndc_max = (vec2(cx + 1u, cy + 1u) / vec2(float(T1_CLUSTER_X), float(T1_CLUSTER_Y))) * 2.0 - 1.0;
+    float z0 = zn * pow(zf / zn, float(cz) / float(T1_CLUSTER_Z));
+    float z1 = zn * pow(zf / zn, float(cz + 1u) / float(T1_CLUSTER_Z));
+
+    vec3 c000 = ndc_z_to_view(ndc_min.x, ndc_min.y, z0);
+    vec3 c100 = ndc_z_to_view(ndc_max.x, ndc_min.y, z0);
+    vec3 c010 = ndc_z_to_view(ndc_min.x, ndc_max.y, z0);
+    vec3 c110 = ndc_z_to_view(ndc_max.x, ndc_max.y, z0);
+    vec3 c001 = ndc_z_to_view(ndc_min.x, ndc_min.y, z1);
+    vec3 c101 = ndc_z_to_view(ndc_max.x, ndc_min.y, z1);
+    vec3 c011 = ndc_z_to_view(ndc_min.x, ndc_max.y, z1);
+    vec3 c111 = ndc_z_to_view(ndc_max.x, ndc_max.y, z1);
+
+    vec3 aabb_min = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111))) - vec3(1e-3);
+    vec3 aabb_max = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111))) + vec3(1e-3);
+
+    if (tid == 0u) {
+        s_cluster_cnt      = 0u;
+        s_overflow         = 0u;
+        s_seen_primary_dir = 0u;
+    }
+    barrier();
+
+    uint safe_lc = min(light_count, T1_MAX_LIGHTS);
+    uint list_base = cid * T1_CLUSTER_MAX_LIGHTS;
+
+    for (uint base = 0u; base < safe_lc; base += 64u) {
+        uint li = base + tid;
+        uint hit = 0u;
+        uint is_dir = 0u;
+        if (li < safe_lc) {
+            T1LightGpu lg = lights[li];
+            if (lg.light_type == 0u) {
+                is_dir = 1u;
+                hit    = 1u;
+            } else {
+                vec3 lpos_v = (ubo.view * vec4(lg.pos_radius.xyz, 1.0)).xyz;
+                float r = max(lg.dir_range.w, 0.1);
+                uint shape = (lg.flags >> T1_LIGHT_FLAG_AREA_SHAPE_SHIFT) & 3u;
+                if (shape == 2u || shape == 3u) {
+                    r += 0.5 * length(vec2(max(lg.area_tangent_len.w, 0.0), max(lg.area_dims.x, 0.0)));
+                }
+                vec3 closest = clamp(lpos_v, aabb_min, aabb_max);
+                vec3 diff = lpos_v - closest;
+                if (dot(diff, diff) <= r * r) {
+                    hit = 1u;
+                }
+            }
+        }
+        s_hit[tid]    = hit;
+        s_is_dir[tid] = is_dir;
+        barrier();
+
+        if (tid == 0u) {
+            uint running = s_cluster_cnt;
+            for (uint i = 0u; i < 64u; ++i) {
+                uint h_i = s_hit[i];
+                if (s_is_dir[i] != 0u && s_seen_primary_dir == 0u) {
+                    // First directional light is already shaded as primary ubo.sun_dir
+                    s_seen_primary_dir = 1u;
+                    h_i = 0u;
+                    s_hit[i] = 0u;
+                }
+                s_rank[i] = running;
+                running += h_i;
+            }
+            if (running > T1_CLUSTER_MAX_LIGHTS) {
+                s_overflow = 0x80000000u;
+                s_cluster_cnt = T1_CLUSTER_MAX_LIGHTS;
+            } else {
+                s_cluster_cnt = running;
+            }
+        }
+        barrier();
+
+        if (s_hit[tid] != 0u) {
+            uint dst_slot = s_rank[tid];
+            if (dst_slot < T1_CLUSTER_MAX_LIGHTS) {
+                cluster_indices[list_base + dst_slot] = li;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        cluster_counts[cid] = s_cluster_cnt | s_overflow;
+    }
+}

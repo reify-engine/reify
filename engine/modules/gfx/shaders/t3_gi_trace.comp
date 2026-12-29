@@ -1,0 +1,232 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_gi_trace.comp
+// Half-Resolution 1-Bounce Hardware VK_KHR_ray_query Indirect Illumination (GI) + RTAO.
+// Reflects true data-driven T1PbrMaterial albedo, textures, emissive, sun bounce, and dynamic lights!
+// 100% deterministic hash + R2 sequence seed, firefly clamped.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 2) uniform accelerationStructureEXT uTlas;
+
+layout(std430, set = 0, binding = 3) readonly buffer UnifiedVertsBuf {
+    ReifyVertexGpu vertices[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer UnifiedIdxBuf {
+    uint indices[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer RtMetaBuf {
+    T3RtInstanceMetaGpu rtMeta[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer MaterialBuf {
+    T1PbrMaterial materials[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer LightBuf {
+    T1LightGpu lights[];
+};
+
+layout(set = 0, binding = 8)  uniform sampler2D uTextures[];
+layout(set = 0, binding = 9)  uniform sampler2D uHalfNormDepth;
+layout(rgba16f, set = 0, binding = 10) writeonly uniform image2D uOutGiRaw;
+
+bool test_gi_candidate_alpha_opaque(rayQueryEXT rq) {
+    uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+    uint prim_id  = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    vec2 bary2    = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    vec3 bary     = vec3(1.0 - bary2.x - bary2.y, bary2.x, bary2.y);
+
+    T3RtInstanceMetaGpu meta = rtMeta[inst_idx];
+    uint i0 = indices[meta.index_offset + prim_id * 3u + 0u];
+    uint i1 = indices[meta.index_offset + prim_id * 3u + 1u];
+    uint i2 = indices[meta.index_offset + prim_id * 3u + 2u];
+    ReifyVertexGpu v0 = vertices[meta.vertex_offset + i0];
+    ReifyVertexGpu v1 = vertices[meta.vertex_offset + i1];
+    ReifyVertexGpu v2 = vertices[meta.vertex_offset + i2];
+
+    uint mat_idx = (meta.material_override != T1_INVALID_INDEX) ? meta.material_override : v0.material_index;
+    T1PbrMaterial mat = materials[mat_idx];
+    const bool is_alpha_mask = (mat.blend_mode == 1u) || ((mat.flags & T1_MAT_FLAG_ALPHA_MASK) != 0u);
+    if (!is_alpha_mask) return true;
+
+    vec2 uv = vec2(v0.pos_u.w, v0.norm_v.w) * bary.x +
+              vec2(v1.pos_u.w, v1.norm_v.w) * bary.y +
+              vec2(v2.pos_u.w, v2.norm_v.w) * bary.z;
+    float tex_a = 1.0;
+    if (mat.tex_indices.x != T1_INVALID_INDEX && mat.tex_indices.x < T1_MAX_TEXTURES) {
+        tex_a = textureLod(uTextures[nonuniformEXT(mat.tex_indices.x)], uv, 1.0).a;
+    }
+    return (tex_a * mat.base_color_factor.a * meta.color_tint.a) >= mat.emissive_alpha.a;
+}
+
+bool trace_vis_ray(vec3 origin, vec3 dir, float t_min, float t_max) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, uTlas,
+        gl_RayFlagsTerminateOnFirstHitEXT,
+        0x01u,
+        origin, t_min, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (test_gi_candidate_alpha_opaque(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec2 hpx   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    if (hpx.x >= hdims.x || hpx.y >= hdims.y) return;
+
+    vec4 nd = texelFetch(uHalfNormDepth, hpx, 0);
+    if (nd.w <= 1e-7) {
+        imageStore(uOutGiRaw, hpx, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    ivec2 fdims = ivec2(ubo.dims_counts.xy);
+    ivec2 fpx   = min(hpx * 2, fdims - ivec2(1));
+    vec2  uv    = (vec2(fpx) + 0.5) / vec2(fdims);
+    vec3  wp    = t3_reconstruct_world_pos(uv, nd.w, ubo.inv_view_proj);
+    vec3  N     = normalize(nd.xyz);
+
+    uint  gi_rays    = clamp(tier.froxel_dims.w, 1u, 4u);
+    vec2  shift      = t3_pixel_shift(uvec2(hpx), 29u);
+    uint  frame_slot = (tier.tier_flags.w != 0u) ? 0u : (tier.hiz_dims.w & 31u);
+    vec3  Lsun       = normalize(ubo.sun_dir.xyz);
+    uint  dyn_lights = min(ubo.dims_counts.z, T1_MAX_LIGHTS);
+
+    vec3  accum_irr = vec3(0.0);
+    float ao_sum    = 0.0;
+
+    for (uint s = 0u; s < gi_rays; ++s) {
+        vec2 u = t3_r2_sample(frame_slot * gi_rays + s, shift);
+        float u1 = (float(s) + u.x) / float(gi_rays);
+        vec3 bounce_dir = t3_sample_cosine_hemisphere(N, u1, u.y);
+        vec3 origin     = wp + N * 0.025;
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, uTlas,
+            gl_RayFlagsNoneEXT,
+            0x03u,
+            origin, 0.015, bounce_dir, 26.0);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                if (test_gi_candidate_alpha_opaque(rq)) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
+
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            accum_irr += t1_eval_sky(bounce_dir, ubo) * 0.90;
+            ao_sum    += 1.0;
+        } else {
+            float hit_t = rayQueryGetIntersectionTEXT(rq, true);
+            ao_sum += smoothstep(0.12, 2.2, hit_t);
+
+            uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            uint prim_id  = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            vec2 bary2    = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            vec3 bary     = vec3(1.0 - bary2.x - bary2.y, bary2.x, bary2.y);
+
+            T3RtInstanceMetaGpu meta = rtMeta[inst_idx];
+            uint i0 = indices[meta.index_offset + prim_id * 3u + 0u];
+            uint i1 = indices[meta.index_offset + prim_id * 3u + 1u];
+            uint i2 = indices[meta.index_offset + prim_id * 3u + 2u];
+
+            ReifyVertexGpu v0 = vertices[meta.vertex_offset + i0];
+            ReifyVertexGpu v1 = vertices[meta.vertex_offset + i1];
+            ReifyVertexGpu v2 = vertices[meta.vertex_offset + i2];
+
+            mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+            vec3 local_n = v0.norm_v.xyz * bary.x + v1.norm_v.xyz * bary.y + v2.norm_v.xyz * bary.z;
+            vec3 hit_n   = normalize(t1_normal_mat3(mat3(o2w)) * local_n);
+            if (dot(hit_n, bounce_dir) > 0.0) hit_n = -hit_n;
+
+            vec3 hit_pos = origin + bounce_dir * hit_t;
+            vec2 hit_uv  = vec2(v0.pos_u.w, v0.norm_v.w) * bary.x +
+                           vec2(v1.pos_u.w, v1.norm_v.w) * bary.y +
+                           vec2(v2.pos_u.w, v2.norm_v.w) * bary.z;
+
+            uint mat_idx = (meta.material_override != T1_INVALID_INDEX) ? meta.material_override : v0.material_index;
+            T1PbrMaterial mat = materials[mat_idx];
+
+            vec3 hit_albedo = mat.base_color_factor.rgb * meta.color_tint.rgb;
+            if (mat.tex_indices.x != T1_INVALID_INDEX && mat.tex_indices.x < T1_MAX_TEXTURES) {
+                vec3 tex_s = textureLod(uTextures[nonuniformEXT(mat.tex_indices.x)], hit_uv, 2.0).rgb;
+                hit_albedo *= t1_srgb_to_linear(tex_s);
+            }
+
+            vec3 rad = mat.emissive_alpha.rgb;
+
+            // Bounce direct sun light with hardware shadow ray
+            float hit_nol = max(dot(hit_n, Lsun), 0.0);
+            if (hit_nol > 0.002) {
+                bool sun_lit = trace_vis_ray(hit_pos + hit_n * 0.025, Lsun, 0.01, 100.0);
+                if (sun_lit) {
+                    rad += (hit_albedo / T1_PI) * ubo.sun_color.rgb * (ubo.sun_dir.w * hit_nol);
+                }
+            }
+
+            // Bounce dynamic lights (secondary directional + local point/spot/area)
+            bool seen_primary_dir = false;
+            for (uint li = 0u; li < dyn_lights; ++li) {
+                T1LightGpu lg = lights[li];
+                if (lg.light_type == 0u) {
+                    if (!seen_primary_dir) { seen_primary_dir = true; continue; }
+                    float dl = length(lg.dir_range.xyz);
+                    vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+                    float nol = max(dot(hit_n, Ldir), 0.0);
+                    if (nol > 0.002) {
+                        rad += (hit_albedo / T1_PI) * lg.color_intensity.rgb * (lg.color_intensity.w * nol);
+                    }
+                    continue;
+                }
+                vec3 to_l = lg.pos_radius.xyz - hit_pos;
+                float d2  = dot(to_l, to_l);
+                float r   = max(lg.dir_range.w, 0.1);
+                if (d2 < r * r) {
+                    float d   = sqrt(max(d2, 1e-5));
+                    vec3  L   = to_l / d;
+                    float nol = max(dot(hit_n, L), 0.0);
+                    if (nol > 0.002) {
+                        float sr  = max(lg.pos_radius.w, 0.0);
+                        float att = t1_range_window(d, r) / max(d2, max(sr * sr, 1e-4));
+                        if (lg.light_type == 2u) {
+                            float cd = dot(-L, normalize(lg.dir_range.xyz));
+                            float sp = clamp((cd - lg.cos_outer) / max(lg.cos_inner - lg.cos_outer, 1e-4), 0.0, 1.0);
+                            att *= sp * sp;
+                        }
+                        rad += (hit_albedo / T1_PI) * lg.color_intensity.rgb * (lg.color_intensity.w * att * nol);
+                    }
+                }
+            }
+
+            // Second-bounce sky/ground hemisphere approximation
+            float hemi = hit_n.y * 0.5 + 0.5;
+            vec3 amb = mix(ubo.ambient_ground.rgb, ubo.ambient_sky.rgb, hemi) * ubo.sun_color.w;
+            rad += hit_albedo * amb * 0.55;
+
+            // Firefly clamp for clean, spike-free SVGF temporal convergence
+            accum_irr += min(rad, vec3(6.5));
+        }
+    }
+
+    vec3  avg_irr = accum_irr / float(gi_rays);
+    float rtao    = clamp(ao_sum / float(gi_rays), 0.06, 1.0);
+    imageStore(uOutGiRaw, hpx, vec4(avg_irr, rtao));
+}

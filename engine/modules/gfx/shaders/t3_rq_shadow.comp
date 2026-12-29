@@ -1,0 +1,154 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_rq_shadow.comp
+// Half-Resolution Hardware VK_KHR_ray_query Soft + Contact Shadow Tracer.
+// Respects TLAS cullMask 0x01 (CAST_SHADOW), AlphaMask cutout triangles, csm/sscs toggles, and sun_angular_rad >= 0.0!
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(set = 0, binding = 1) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 2) uniform accelerationStructureEXT uTlas;
+layout(set = 0, binding = 3) uniform sampler2D  uDepth;
+layout(set = 0, binding = 4) uniform sampler2D  uNormalRough;
+layout(set = 0, binding = 5) uniform usampler2D uObjectId;
+
+layout(rg16f,   set = 0, binding = 6) writeonly uniform image2D uOutShadowRaw;
+layout(rgba32f, set = 0, binding = 7) writeonly uniform image2D uOutHalfNormDepth;
+
+layout(std430, set = 0, binding = 8)  readonly buffer UnifiedVertsBuf {
+    ReifyVertexGpu vertices[];
+};
+layout(std430, set = 0, binding = 9)  readonly buffer UnifiedIdxBuf {
+    uint indices[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer RtMetaBuf {
+    T3RtInstanceMetaGpu rtMeta[];
+};
+layout(std430, set = 0, binding = 11) readonly buffer MaterialBuf {
+    T1PbrMaterial materials[];
+};
+layout(set = 0, binding = 12) uniform sampler2D uTextures[];
+
+bool test_candidate_alpha_opaque(rayQueryEXT rq) {
+    uint inst_idx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+    uint prim_id  = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+    vec2 bary2    = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+    vec3 bary     = vec3(1.0 - bary2.x - bary2.y, bary2.x, bary2.y);
+
+    T3RtInstanceMetaGpu meta = rtMeta[inst_idx];
+    uint i0 = indices[meta.index_offset + prim_id * 3u + 0u];
+    uint i1 = indices[meta.index_offset + prim_id * 3u + 1u];
+    uint i2 = indices[meta.index_offset + prim_id * 3u + 2u];
+    ReifyVertexGpu v0 = vertices[meta.vertex_offset + i0];
+    ReifyVertexGpu v1 = vertices[meta.vertex_offset + i1];
+    ReifyVertexGpu v2 = vertices[meta.vertex_offset + i2];
+
+    uint mat_idx = (meta.material_override != T1_INVALID_INDEX) ? meta.material_override : v0.material_index;
+    T1PbrMaterial mat = materials[mat_idx];
+    const bool is_alpha_mask = (mat.blend_mode == 1u) || ((mat.flags & T1_MAT_FLAG_ALPHA_MASK) != 0u);
+    if (!is_alpha_mask) return true;
+
+    vec2 uv = vec2(v0.pos_u.w, v0.norm_v.w) * bary.x +
+              vec2(v1.pos_u.w, v1.norm_v.w) * bary.y +
+              vec2(v2.pos_u.w, v2.norm_v.w) * bary.z;
+    float tex_a = 1.0;
+    if (mat.tex_indices.x != T1_INVALID_INDEX && mat.tex_indices.x < T1_MAX_TEXTURES) {
+        tex_a = textureLod(uTextures[nonuniformEXT(mat.tex_indices.x)], uv, 0.0).a;
+    }
+    return (tex_a * mat.base_color_factor.a * meta.color_tint.a) >= mat.emissive_alpha.a;
+}
+
+bool trace_shadow_ray(vec3 origin, vec3 dir, float t_min, float t_max) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, uTlas,
+        gl_RayFlagsTerminateOnFirstHitEXT,
+        0x01u,
+        origin, t_min, dir, t_max);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (test_candidate_alpha_opaque(rq)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    ivec2 hpx   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    if (hpx.x >= hdims.x || hpx.y >= hdims.y) return;
+
+    ivec2 fdims = ivec2(ubo.dims_counts.xy);
+    ivec2 fpx   = min(hpx * 2, fdims - ivec2(1));
+
+    uint obj_id = texelFetch(uObjectId, fpx, 0).r;
+    float depth = texelFetch(uDepth, fpx, 0).r;
+
+    if (obj_id == 0u || depth <= 1e-7) {
+        imageStore(uOutShadowRaw,     hpx, vec4(1.0, 1.0, 0.0, 0.0));
+        imageStore(uOutHalfNormDepth, hpx, vec4(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 N = normalize(texelFetch(uNormalRough, fpx, 0).xyz);
+    imageStore(uOutHalfNormDepth, hpx, vec4(N, depth));
+
+    const bool enable_sun_sh = (ubo.flags_pad.x != 0u) && (ubo.sun_dir.w > 1e-6);
+    const bool enable_contact = (ubo.flags_pad.y != 0u) && (ubo.sun_dir.w > 1e-6) && (ubo.post_params.w > 1e-4);
+    if (!enable_sun_sh && !enable_contact) {
+        imageStore(uOutShadowRaw, hpx, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 uv   = (vec2(fpx) + 0.5) / vec2(fdims);
+    vec3 wp   = t3_reconstruct_world_pos(uv, depth, ubo.inv_view_proj);
+    vec3 Lsun = normalize(ubo.sun_dir.xyz);
+
+    if (dot(N, Lsun) <= 0.001) {
+        imageStore(uOutShadowRaw, hpx, vec4(enable_sun_sh ? 0.0 : 1.0, enable_contact ? 0.0 : 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 shift      = t3_pixel_shift(uvec2(hpx), 11u);
+    uint frame_slot = (tier.tier_flags.w != 0u) ? 0u : (tier.hiz_dims.w & 15u);
+    float half_ang  = max(tier.water_params.w, 0.0);
+
+    float soft_lit = 1.0;
+    if (enable_sun_sh) {
+        vec3 origin_soft = wp + N * 0.014 + Lsun * 0.004;
+        if (half_ang <= 1e-5) {
+            // Hard directional shadow (sun_angular_rad == 0.0)
+            soft_lit = trace_shadow_ray(origin_soft, Lsun, 0.006, 120.0) ? 1.0 : 0.0;
+        } else {
+            // 2 soft penumbra rays toward sun disk
+            soft_lit = 0.0;
+            for (uint s = 0u; s < 2u; ++s) {
+                vec2 u = t3_r2_sample(frame_slot * 2u + s, shift);
+                vec3 rdir = t3_sample_cone(Lsun, half_ang, u.x, u.y);
+                soft_lit += trace_shadow_ray(origin_soft, rdir, 0.006, 120.0) ? 1.0 : 0.0;
+            }
+            soft_lit *= 0.5;
+        }
+    }
+
+    float contact_lit = 1.0;
+    if (enable_contact) {
+        float contact_len = max(ubo.post_params.y, 0.05);
+        vec3 origin_contact = wp + N * 0.005 + Lsun * 0.002;
+        bool hit_free = trace_shadow_ray(origin_contact, Lsun, 0.004, contact_len);
+        contact_lit = hit_free ? 1.0 : (1.0 - clamp(ubo.post_params.w, 0.0, 1.0));
+    }
+
+    imageStore(uOutShadowRaw, hpx, vec4(soft_lit, contact_lit, 0.0, 0.0));
+}

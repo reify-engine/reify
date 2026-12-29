@@ -1,0 +1,135 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_local_shadow_cull.comp
+// GPU per-light-sphere + per-view-frustum culling for the unified local light shadow atlas (Point + Spot).
+// Marks visible shadow-casting skinned actors in skinSlotPose[] before t1_gpu_cull_prefix.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 1) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer LocalShadowTableBuf {
+    uvec4                 ls_header;
+    uint                  ls_light_map[T1_MAX_LIGHTS];
+    T1LocalShadowLightGpu ls_lights[T1_LOCAL_SHADOW_MAX_LIGHTS];
+    T1LocalShadowViewGpu  ls_views[T1_LOCAL_SHADOW_MAX_VIEWS];
+};
+layout(std430, set = 0, binding = 5) writeonly buffer LocalVisMaskBuf {
+    uvec2 localVisMasks[];
+};
+layout(std430, set = 0, binding = 6) buffer LocalMeshBucketsBuf {
+    uvec2 localMeshBuckets[]; // x=count/cursor, y=offset
+};
+layout(std430, set = 0, binding = 7) buffer LocalIndirectBuf {
+    DrawIndexedIndirectCmd localIndirect[];
+};
+layout(std430, set = 0, binding = 8) buffer LocalControlBuf {
+    uint  draw_count;
+    uint  total_pairs;
+    uint  max_pairs;
+    uint  pad0;
+    uvec4 sort_cmd;
+};
+layout(std430, set = 0, binding = 9) buffer LocalShadowPairsBuf {
+    uint localShadowPairs[];
+};
+layout(std430, set = 0, binding = 10) buffer SkinSlotPoseBuf {
+    uint skinSlotPose[];
+};
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= cull.instance_count) return;
+
+    uint active_lights = min(ls_header.y, T1_LOCAL_SHADOW_MAX_LIGHTS);
+    if (active_lights == 0u || ls_header.x == 0u) {
+        localVisMasks[slot] = uvec2(0u);
+        return;
+    }
+
+    AeGpuInstanceMetaGpu meta = sceneMetas[slot];
+    if (meta.mesh_id >= cull.mesh_count ||
+        (meta.flags & T1_INST_FLAG_TRANSLUCENT_SKIP) != 0u ||
+        (meta.flags & T1_INST_FLAG_CAST_SHADOW) == 0u) {
+        localVisMasks[slot] = uvec2(0u);
+        return;
+    }
+    if ((meta.flags & T1_INST_FLAG_IS_ACTOR) != 0u && cull.enable_char_shadows == 0u) {
+        localVisMasks[slot] = uvec2(0u);
+        return;
+    }
+
+    AeGpuMeshDescGpu md = meshTable[meta.mesh_id];
+    AeMat3x4Gpu xm = sceneXforms[slot];
+    mat4 model = ae_mat3x4_to_mat4(xm);
+
+    vec3 ws_center = (model * vec4(md.bound_sphere.xyz, 1.0)).xyz;
+    float sx = length(vec3(xm.r0.x, xm.r1.x, xm.r2.x));
+    float sy = length(vec3(xm.r0.y, xm.r1.y, xm.r2.y));
+    float sz = length(vec3(xm.r0.z, xm.r1.z, xm.r2.z));
+    float max_scale = max(max(sx, sy), max(sz, 1e-4));
+    float ws_radius = max((md.bound_sphere.w + ((md.is_skinned != 0u) ? 0.35 : 0.0)) * max_scale, 0.05);
+
+    bool is_skinned_valid = (md.is_skinned != 0u && md.skin_slot < cull.skin_mesh_count &&
+                             meta.skin_pose_offset != T1_INVALID_INDEX &&
+                             meta.skin_pose_offset + md.bone_count <= cull.total_bones_capacity);
+    if (md.is_skinned != 0u && (meta.flags & T1_INST_FLAG_EXACT_SKIN_BOUNDS) == 0u) {
+        float t_mag = abs(xm.r0.w) + abs(xm.r1.w) + abs(xm.r2.w);
+        if (t_mag < 1e-4) {
+            ws_radius = 1.0e4;
+        }
+    }
+
+    uvec2 mask = uvec2(0u);
+    uint hit_count = 0u;
+
+    for (uint li = 0u; li < active_lights; ++li) {
+        vec4 pr = ls_lights[li].pos_range;
+        vec3 d  = ws_center - pr.xyz;
+        float rr = pr.w + ws_radius;
+        if (dot(d, d) > rr * rr) continue;
+
+        uint first_v = ls_lights[li].first_view;
+        uint v_cnt   = ls_lights[li].view_count;
+        for (uint k = 0u; k < v_cnt; ++k) {
+            uint v = first_v + k;
+            if (v >= T1_LOCAL_SHADOW_MAX_VIEWS) break;
+            if (ae_sphere_in_frustum(ls_views[v].frustum, ws_center, ws_radius)) {
+                if (v < 32u) {
+                    mask.x |= (1u << v);
+                } else {
+                    mask.y |= (1u << (v - 32u));
+                }
+                ++hit_count;
+            }
+        }
+    }
+
+    localVisMasks[slot] = mask;
+    if (hit_count > 0u) {
+        atomicAdd(localMeshBuckets[meta.mesh_id].x, hit_count);
+        if (is_skinned_valid) {
+            skinSlotPose[md.skin_slot] = meta.skin_pose_offset;
+        }
+    }
+}

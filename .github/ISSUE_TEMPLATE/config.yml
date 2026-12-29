@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Reify v0.1.0 SDK & Contract Reference
+    url: https://github.com/reify-engine/reify/blob/main/docs/REIFY_SDK.md
+    about: Authoritative CLI, frozen ABI v3 (0x2aef63a7477ad85e), JSON Schema, and 4-Zone determinism reference.
+  - name: Measured Evidence & Unmeasured Boundaries
+    url: https://github.com/reify-engine/reify/blob/main/docs/UNMEASURED_v0.1.0.md
+    about: Check verified platform capabilities and explicit unmeasured boundaries before filing hardware/platform reports.
+  - name: Architecture Q&A and General Discussions (English Only)
+    url: https://github.com/reify-engine/reify/discussions
+    about: Ask questions in English about integrating external AI agents or building ABI v3 games without filing a bug report.

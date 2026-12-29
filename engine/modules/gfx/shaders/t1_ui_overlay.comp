@@ -1,0 +1,205 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_ui_overlay.comp
+// 2D UTF-8 Hangul MSDF/SDF + Rounded Rect + Image Compositor over T1 RGBA8 Framebuffer.
+// 1:1 semantic parity with ae::ui::AeUiDrawCmd (RECT / IMAGE / TEXT_GLYPH).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint T1_UI_CMD_RECT       = 0u;
+const uint T1_UI_CMD_IMAGE      = 1u;
+const uint T1_UI_CMD_TEXT_GLYPH = 2u;
+
+const uint T1_UI_FLAG_SDF_R8    = 1u << 0;
+const uint T1_UI_FLAG_MSDF_RGB8 = 1u << 1;
+
+struct T1UiDrawCmdGpu {
+    uint  kind;
+    uint  flags;
+    uint  texture_id;
+    uint  color_rgba8;
+    vec4  rect;       // x, y, w, h
+    vec4  clip_rect;  // x, y, w, h
+    vec4  uv_rect;    // u0, v0, du, dv
+    uint  border_rgba8;
+    float border_width_px;
+    float corner_radius_px;
+    float sdf_px_range;
+    vec4  extra;      // atlas_w, atlas_h, 0, 0
+};
+
+layout(set = 0, binding = 0) uniform FrameBlock {
+    T1FrameUbo ubo;
+};
+layout(std430, set = 0, binding = 1) readonly buffer UiCmdBuf {
+    T1UiDrawCmdGpu cmds[];
+};
+layout(set = 0, binding = 2) uniform sampler2D uUiTextures[T1_MAX_UI_TEXTURES];
+layout(rgba8, set = 0, binding = 3) uniform image2D uColorImage;
+layout(std430, set = 0, binding = 4) readonly buffer UiTileBuf {
+    uvec4 ui_tile_header; // x=tiles_x, y=tiles_y, z=max_per_tile(128), w=total_cmds
+    uint  ui_tile_data[]; // [0 .. 2*num_tiles-1]: (count, overflow_start) pairs; [2*num_tiles ..]: indices[num_tiles * 128]
+};
+#ifdef AE_INSPECT
+layout(r32ui, set = 1, binding = 0) uniform uimage2D uInspectOverdraw;
+layout(r32ui, set = 1, binding = 1) writeonly uniform uimage2D uInspectUiPackedId;
+#endif
+
+vec4 unpack_rgba8(uint c) {
+    return vec4(
+        float((c >>  0u) & 0xFFu) / 255.0,
+        float((c >>  8u) & 0xFFu) / 255.0,
+        float((c >> 16u) & 0xFFu) / 255.0,
+        float((c >> 24u) & 0xFFu) / 255.0
+    );
+}
+
+float rounded_box_sdf(vec2 p, vec2 half_ext, float r) {
+    vec2 q = abs(p) - half_ext + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - r;
+}
+
+float median3(float r, float g, float b) {
+    return max(min(r, g), min(max(r, g), b));
+}
+
+bool apply_ui_cmd(in T1UiDrawCmdGpu cmd, vec2 fp, inout vec4 dst) {
+    // Scissor clip_rect check
+    if (fp.x < cmd.clip_rect.x || fp.x >= cmd.clip_rect.x + cmd.clip_rect.z ||
+        fp.y < cmd.clip_rect.y || fp.y >= cmd.clip_rect.y + cmd.clip_rect.w) {
+        return false;
+    }
+    // Bounding box check
+    if (fp.x < cmd.rect.x || fp.x >= cmd.rect.x + cmd.rect.z ||
+        fp.y < cmd.rect.y || fp.y >= cmd.rect.y + cmd.rect.w) {
+        return false;
+    }
+
+    vec2 local = fp - cmd.rect.xy;
+    vec2 half_ext = cmd.rect.zw * 0.5;
+    float rad = min(cmd.corner_radius_px, min(half_ext.x, half_ext.y));
+
+    if (cmd.kind == T1_UI_CMD_RECT) {
+        float sd = rounded_box_sdf(local - half_ext, half_ext, rad);
+        float cov = clamp(0.5 - sd, 0.0, 1.0);
+        if (cov <= 0.001) return false;
+
+        vec4 fill = unpack_rgba8(cmd.color_rgba8);
+        vec4 col = fill;
+        if (cmd.border_width_px > 0.01 && cmd.border_rgba8 != 0u) {
+            vec4 bcol = unpack_rgba8(cmd.border_rgba8);
+            float inner_sd = sd + cmd.border_width_px;
+            float border_t = clamp(inner_sd + 0.5, 0.0, 1.0);
+            col = mix(fill, bcol, border_t);
+        }
+        float a = col.a * cov;
+        if (a <= 0.001) return false;
+        dst.rgb = mix(dst.rgb, col.rgb, a);
+        return true;
+    } else if (cmd.kind == T1_UI_CMD_IMAGE) {
+        float sd = rounded_box_sdf(local - half_ext, half_ext, rad);
+        float cov = clamp(0.5 - sd, 0.0, 1.0);
+        if (cov <= 0.001) return false;
+
+        vec2 t = local / max(cmd.rect.zw, vec2(1e-4));
+        vec2 uv = cmd.uv_rect.xy + t * cmd.uv_rect.zw;
+        if (cmd.texture_id >= T1_MAX_UI_TEXTURES) return false;
+        uint tid = cmd.texture_id;
+        vec4 tex = texture(uUiTextures[nonuniformEXT(tid)], uv);
+        vec4 tint = unpack_rgba8(cmd.color_rgba8);
+        vec4 col = tex * tint;
+        float a = col.a * cov;
+        if (a <= 0.001) return false;
+        dst.rgb = mix(dst.rgb, col.rgb, a);
+        return true;
+    } else if (cmd.kind == T1_UI_CMD_TEXT_GLYPH) {
+        vec2 t = local / max(cmd.rect.zw, vec2(1e-4));
+        vec2 uv = cmd.uv_rect.xy + t * cmd.uv_rect.zw;
+        if (cmd.texture_id >= T1_MAX_UI_TEXTURES) return false;
+        uint tid = cmd.texture_id;
+        vec4 msdf = texture(uUiTextures[nonuniformEXT(tid)], uv);
+
+        float sd_norm;
+        if ((cmd.flags & T1_UI_FLAG_MSDF_RGB8) != 0u) {
+            sd_norm = median3(msdf.r, msdf.g, msdf.b) - 0.5;
+        } else {
+            sd_norm = msdf.r - 0.5;
+        }
+
+        float atlas_glyph_px = max(abs(cmd.uv_rect.w) * max(cmd.extra.y, 64.0), 1.0);
+        float screen_px_range = max(cmd.sdf_px_range * (cmd.rect.w / atlas_glyph_px) * 1.15, 1.25);
+        float cov = clamp(sd_norm * screen_px_range + 0.5, 0.0, 1.0);
+        if (cov <= 0.001) return false;
+
+        vec4 col = unpack_rgba8(cmd.color_rgba8);
+        float a = col.a * cov;
+        if (a <= 0.001) return false;
+        dst.rgb = mix(dst.rgb, col.rgb, a);
+        return true;
+    }
+    return false;
+}
+
+void main() {
+    uint count = ubo.flags_pad.w;
+    if (count == 0u) return;
+
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uColorImage);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    uint tiles_x = ui_tile_header.x;
+    uint tiles_y = ui_tile_header.y;
+    uint num_tiles = tiles_x * tiles_y;
+    uint tx = min(uint(px.x) / T1_UI_TILE_SIZE, tiles_x - 1u);
+    uint ty = min(uint(px.y) / T1_UI_TILE_SIZE, tiles_y - 1u);
+    uint tile_id = ty * tiles_x + tx;
+
+    uint tile_cnt  = min(ui_tile_data[tile_id * 2u + 0u], T1_UI_TILE_MAX_CMDS);
+    uint packed_ov = ui_tile_data[tile_id * 2u + 1u];
+    uint ov_beg    = packed_ov & 0xFFFFu;
+    uint ov_end    = min(packed_ov >> 16u, count);
+    if (tile_cnt == 0u && ov_beg >= ov_end) return;
+
+    vec2 fp = vec2(px) + 0.5;
+    vec4 dst = imageLoad(uColorImage, px);
+#ifdef AE_INSPECT
+    uint top_ui_id = 0u;
+    uint ui_hits   = 0u;
+#endif
+
+    uint list_base = num_tiles * 2u + tile_id * T1_UI_TILE_MAX_CMDS;
+    for (uint k = 0u; k < tile_cnt; ++k) {
+        uint idx = ui_tile_data[list_base + k];
+        if (apply_ui_cmd(cmds[idx], fp, dst)) {
+#ifdef AE_INSPECT
+            top_ui_id = 0x80000000u | ((idx + 1u) & 0x7FFFFFFFu);
+            ++ui_hits;
+#endif
+        }
+    }
+    if (ov_beg < ov_end) {
+        for (uint i = ov_beg; i < ov_end; ++i) {
+            if (apply_ui_cmd(cmds[i], fp, dst)) {
+#ifdef AE_INSPECT
+                top_ui_id = 0x80000000u | ((i + 1u) & 0x7FFFFFFFu);
+                ++ui_hits;
+#endif
+            }
+        }
+    }
+
+    dst.a = 1.0;
+    imageStore(uColorImage, px, dst);
+#ifdef AE_INSPECT
+    if (ui_hits > 0u) {
+        imageStore(uInspectUiPackedId, px, uvec4(top_ui_id, 0u, 0u, 0u));
+        ivec2 rdims = ivec2(ubo.dims_counts.xy);
+        ivec2 rpx = clamp(ivec2((vec2(px) + 0.5) * vec2(rdims) / vec2(dims)), ivec2(0), rdims - ivec2(1));
+        imageAtomicAdd(uInspectOverdraw, rpx, ui_hits);
+    }
+#endif
+}

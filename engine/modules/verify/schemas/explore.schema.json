@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aggregate_frontier_hash": {
+      "pattern": "^0x[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "cow_peak_active_snapshots": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cow_total_allocated_bytes": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "dedup_mode": {
+      "enum": [
+        "cow_merkle",
+        "entity_quantized",
+        "summary_hash64"
+      ],
+      "type": "string"
+    },
+    "duplicates_pruned": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "elapsed_ms": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "error_message": {
+      "type": "string"
+    },
+    "exhausted_state_space": {
+      "type": "boolean"
+    },
+    "findings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action_path": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "depth": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "exec_state": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "INVARIANT_VIOLATION",
+              "SOFTLOCK_DEAD_END",
+              "TARGET_REACHABILITY"
+            ],
+            "type": "string"
+          },
+          "merkle_root_64": {
+            "pattern": "^0x[0-9a-f]{16}$",
+            "type": "string"
+          },
+          "node_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state_hash_64": {
+            "pattern": "^0x[0-9a-f]{16}$",
+            "type": "string"
+          },
+          "tape_path": {
+            "type": "string"
+          },
+          "tape_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "trap_component_size": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "depth",
+          "node_id",
+          "state_hash_64",
+          "merkle_root_64",
+          "action_path",
+          "tape_sha256"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "found_invariant_violation": {
+      "type": "boolean"
+    },
+    "found_softlock": {
+      "type": "boolean"
+    },
+    "found_target": {
+      "type": "boolean"
+    },
+    "game_id": {
+      "type": "string"
+    },
+    "hit_state_limit": {
+      "type": "boolean"
+    },
+    "levels": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frontier_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "level_frontier_hash": {
+            "pattern": "^0x[0-9a-f]{16}$",
+            "type": "string"
+          },
+          "new_unique_states": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pruned_duplicates": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transitions_evaluated": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "depth",
+          "frontier_size",
+          "transitions_evaluated",
+          "new_unique_states",
+          "pruned_duplicates",
+          "level_frontier_hash"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "max_depth_reached": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "mode": {
+      "const": "state_space_bfs_dedup"
+    },
+    "num_threads": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "protocol": {
+      "const": "reify.explore/1"
+    },
+    "states_per_sec": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "total_transitions": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "unique_states_visited": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    }
+  },
+  "required": [
+    "protocol",
+    "mode",
+    "visual_quality",
+    "ok",
+    "game_id",
+    "dedup_mode",
+    "num_threads",
+    "unique_states_visited",
+    "total_transitions",
+    "duplicates_pruned",
+    "aggregate_frontier_hash",
+    "findings",
+    "levels"
+  ],
+  "title": "Reify State-Space BFS Explorer (reify.explore/1)",
+  "type": "object"
+}

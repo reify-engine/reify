@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "version": {
+            "const": "ae.policy/1"
+          }
+        },
+        "required": [
+          "version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "G5": {
+            "required": [
+              "lufs_min",
+              "lufs_max",
+              "max_dbtp",
+              "max_abs_dc",
+              "min_wcag_contrast"
+            ]
+          }
+        },
+        "required": [
+          "G1",
+          "G2",
+          "G4",
+          "G5",
+          "G6"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "3d_scene"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capabilities"
+        ]
+      },
+      "then": {
+        "required": [
+          "G2",
+          "G4"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "audio"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capabilities"
+        ]
+      },
+      "then": {
+        "properties": {
+          "G5": {
+            "required": [
+              "lufs_min",
+              "lufs_max",
+              "max_dbtp",
+              "max_abs_dc"
+            ]
+          }
+        },
+        "required": [
+          "G5"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "text_ui"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capabilities"
+        ]
+      },
+      "then": {
+        "properties": {
+          "G5": {
+            "required": [
+              "min_wcag_contrast"
+            ]
+          }
+        },
+        "required": [
+          "G5"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "versus_balance"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capabilities"
+        ]
+      },
+      "then": {
+        "required": [
+          "G6"
+        ]
+      }
+    }
+  ],
+  "if": {
+    "properties": {
+      "version": {
+        "const": "ae.policy/2"
+      }
+    },
+    "required": [
+      "version"
+    ]
+  },
+  "properties": {
+    "G1": {
+      "additionalProperties": false,
+      "properties": {
+        "independent_fuzz_ticks": {
+          "maximum": 100000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_ticks": {
+          "maximum": 100000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "require_all_l3_cells": {
+          "type": "boolean"
+        },
+        "required_l3_cells": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "required_l3_cells_by_game": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "min_ticks",
+        "require_all_l3_cells"
+      ],
+      "type": "object"
+    },
+    "G2": {
+      "additionalProperties": false,
+      "properties": {
+        "max_area_ratio": {
+          "maximum": 10.0,
+          "minimum": 1.0,
+          "type": "number"
+        },
+        "max_penetration_mm": {
+          "maximum": 50,
+          "minimum": 0,
+          "type": "number"
+        },
+        "min_area_ratio": {
+          "maximum": 1.0,
+          "minimum": 0.01,
+          "type": "number"
+        },
+        "min_triangles": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "require_watertight": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "max_penetration_mm",
+        "min_area_ratio",
+        "max_area_ratio"
+      ],
+      "type": "object"
+    },
+    "G3": {
+      "additionalProperties": false,
+      "properties": {
+        "max_cancel_um": {
+          "maximum": 5000,
+          "minimum": 0,
+          "type": "number"
+        },
+        "max_contact_sample_offset": {
+          "maximum": 480,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_sample_offset": {
+          "maximum": 480,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "G4": {
+      "additionalProperties": false,
+      "properties": {
+        "max_rgb_mae8": {
+          "maximum": 32,
+          "minimum": 0,
+          "type": "number"
+        },
+        "pinned_ref_frame_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "max_rgb_mae8"
+      ],
+      "type": "object"
+    },
+    "G5": {
+      "additionalProperties": false,
+      "properties": {
+        "lufs_max": {
+          "type": "number"
+        },
+        "lufs_min": {
+          "type": "number"
+        },
+        "max_abs_dc": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "max_dbtp": {
+          "type": "number"
+        },
+        "max_signal_diff": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "min_wcag_contrast": {
+          "minimum": 1,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "G6": {
+      "additionalProperties": false,
+      "properties": {
+        "independent_verify_games": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_ticks_per_game": {
+          "maximum": 100000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "median_ticks_max": {
+          "maximum": 100000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "median_ticks_min": {
+          "maximum": 100000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_games": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "win_rate_max": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "win_rate_min": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "min_games",
+        "win_rate_min",
+        "win_rate_max",
+        "median_ticks_min",
+        "median_ticks_max"
+      ],
+      "type": "object"
+    },
+    "G_SAVE_MIGRATE": {
+      "additionalProperties": false,
+      "properties": {
+        "verify_ticks": {
+          "maximum": 10000000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "capabilities": {
+      "items": {
+        "enum": [
+          "3d_scene",
+          "rigged_character",
+          "3d_character",
+          "text_ui",
+          "audio",
+          "versus_balance",
+          "custom_invariants",
+          "save_migrate"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "sandbox": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu_limit_seconds": {
+          "maximum": 3600,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "memory_limit_mb": {
+          "maximum": 65536,
+          "minimum": 16,
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "maximum": 3600000,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "save_migrate": {
+      "type": "boolean"
+    },
+    "version": {
+      "enum": [
+        "ae.policy/2",
+        "ae.policy/1"
+      ]
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "then": {
+    "required": [
+      "capabilities"
+    ]
+  },
+  "title": "ae-gate Verification Policy (ae.policy/2 & ae.policy/1)",
+  "type": "object"
+}

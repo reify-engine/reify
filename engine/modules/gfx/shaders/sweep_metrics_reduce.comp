@@ -1,0 +1,159 @@
+#version 460
+
+// engine/modules/gfx/shaders/sweep_metrics_reduce.comp
+// Wave 3 C16: 100% Deterministic Integer Fixed-Point + 256-Bin Histogram Per-Tile Physical Metrics Reduction.
+// One 16x16 workgroup (256 threads) per candidate tile -> zero cross-tile contention, 0-bit order invariance.
+// Computes pure physical measurements ONLY (zero aesthetic/taste scoring).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct T1SweepTileMetricsGpu {
+    uint total_pixels;
+    uint fg_pixels;
+    uint shadowed_fg_pixels;
+    uint clipped_white_pixels;
+
+    uint crushed_black_pixels;
+    uint nan_inf_count;
+    uint luma_sum_lo;
+    uint luma_sum_hi;
+
+    uint p05_bin;
+    uint p50_bin;
+    uint p95_bin;
+    uint min_bin;
+
+    uint max_bin;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+layout(push_constant) uniform SweepReducePC {
+    uint tile_w;
+    uint tile_h;
+    uint cols;
+    uint candidate_count;
+    uint pad0;
+    uint pad1;
+} pc;
+
+layout(rgba8, set = 0, binding = 0) readonly uniform image2D uPureColor;
+layout(rg8,   set = 0, binding = 1) readonly uniform image2D uAux;
+layout(std430, set = 0, binding = 2) readonly buffer TileNanBuf {
+    uint tile_nan_counts[64];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer SweepMetricsBuf {
+    T1SweepTileMetricsGpu metrics[64];
+};
+
+shared uint s_hist[256];
+shared uint s_luma_sum;
+shared uint s_clipped_white;
+shared uint s_crushed_black;
+shared uint s_fg_pixels;
+shared uint s_shadowed_fg;
+
+void main() {
+    uint tile_idx = gl_WorkGroupID.x;
+    if (tile_idx >= pc.candidate_count || tile_idx >= 64u) return;
+
+    uint lid = gl_LocalInvocationIndex; // 0..255
+    s_hist[lid] = 0u;
+    if (lid == 0u) {
+        s_luma_sum      = 0u;
+        s_clipped_white = 0u;
+        s_crushed_black = 0u;
+        s_fg_pixels     = 0u;
+        s_shadowed_fg   = 0u;
+    }
+    barrier();
+
+    uint col = tile_idx % pc.cols;
+    uint row = tile_idx / pc.cols;
+    ivec2 origin = ivec2(int(col * pc.tile_w), int(row * pc.tile_h));
+
+    uint local_luma_sum = 0u;
+    uint local_clipped  = 0u;
+    uint local_crushed  = 0u;
+    uint local_fg       = 0u;
+    uint local_shadowed = 0u;
+
+    for (uint y = gl_LocalInvocationID.y; y < pc.tile_h; y += 16u) {
+        for (uint x = gl_LocalInvocationID.x; x < pc.tile_w; x += 16u) {
+            ivec2 px = origin + ivec2(int(x), int(y));
+            vec4  c  = imageLoad(uPureColor, px);
+            uint  r8 = uint(clamp(round(c.r * 255.0), 0.0, 255.0));
+            uint  g8 = uint(clamp(round(c.g * 255.0), 0.0, 255.0));
+            uint  b8 = uint(clamp(round(c.b * 255.0), 0.0, 255.0));
+
+            // Exact fixed-point Rec.709 8-bit luma (54 + 183 + 19 = 256, zero float drift)
+            uint luma8 = (54u * r8 + 183u * g8 + 19u * b8 + 128u) >> 8u;
+            atomicAdd(s_hist[luma8], 1u);
+            local_luma_sum += luma8;
+            if (luma8 >= 254u) ++local_clipped;
+            if (luma8 <= 4u)   ++local_crushed;
+
+            vec2 aux = imageLoad(uAux, px).rg;
+            if (aux.g >= 0.5) {
+                ++local_fg;
+                if (aux.r < 0.5) ++local_shadowed;
+            }
+        }
+    }
+
+    if (local_luma_sum > 0u) atomicAdd(s_luma_sum,      local_luma_sum);
+    if (local_clipped  > 0u) atomicAdd(s_clipped_white, local_clipped);
+    if (local_crushed  > 0u) atomicAdd(s_crushed_black, local_crushed);
+    if (local_fg       > 0u) atomicAdd(s_fg_pixels,     local_fg);
+    if (local_shadowed > 0u) atomicAdd(s_shadowed_fg,   local_shadowed);
+    barrier();
+
+    if (lid == 0u) {
+        uint total = pc.tile_w * pc.tile_h;
+        uint t05   = max(1u, (total * 5u  + 99u) / 100u);
+        uint t50   = max(1u, (total * 50u + 99u) / 100u);
+        uint t95   = max(1u, (total * 95u + 99u) / 100u);
+
+        uint accum = 0u;
+        uint p05   = 0u;
+        uint p50   = 0u;
+        uint p95   = 0u;
+        bool got05 = false;
+        bool got50 = false;
+        bool got95 = false;
+        uint min_b = 255u;
+        uint max_b = 0u;
+
+        for (uint b = 0u; b < 256u; ++b) {
+            uint cnt = s_hist[b];
+            if (cnt > 0u) {
+                if (min_b == 255u) min_b = b;
+                max_b = b;
+            }
+            accum += cnt;
+            if (!got05 && accum >= t05) { p05 = b; got05 = true; }
+            if (!got50 && accum >= t50) { p50 = b; got50 = true; }
+            if (!got95 && accum >= t95) { p95 = b; got95 = true; }
+        }
+
+        T1SweepTileMetricsGpu out_m;
+        out_m.total_pixels         = total;
+        out_m.fg_pixels            = s_fg_pixels;
+        out_m.shadowed_fg_pixels   = s_shadowed_fg;
+        out_m.clipped_white_pixels = s_clipped_white;
+        out_m.crushed_black_pixels = s_crushed_black;
+        out_m.nan_inf_count        = tile_nan_counts[tile_idx];
+        out_m.luma_sum_lo          = s_luma_sum;
+        out_m.luma_sum_hi          = 0u;
+        out_m.p05_bin              = p05;
+        out_m.p50_bin              = p50;
+        out_m.p95_bin              = p95;
+        out_m.min_bin              = (min_b == 255u && max_b == 0u) ? 0u : min_b;
+        out_m.max_bin              = max_b;
+        out_m.pad0                 = 0u;
+        out_m.pad1                 = 0u;
+        out_m.pad2                 = 0u;
+        metrics[tile_idx] = out_m;
+    }
+}

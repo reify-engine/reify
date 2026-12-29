@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t3_gi_atrous.comp
+// Half-Resolution 5x5 B3-Spline Edge-Preserving A-Trous Wavelet Denoiser for 1-Bounce GI.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform AtrousPC {
+    int step_size;
+};
+
+layout(set = 0, binding = 0) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 1) uniform sampler2D uGiIn;
+layout(set = 0, binding = 2) uniform sampler2D uHalfNormDepth;
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D uGiOut;
+
+void main() {
+    ivec2 hpx   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hdims = ivec2(tier.out_dims.zw);
+    if (hpx.x >= hdims.x || hpx.y >= hdims.y) return;
+
+    vec4 c_gi = texelFetch(uGiIn, hpx, 0);
+    vec4 c_nd = texelFetch(uHalfNormDepth, hpx, 0);
+    if (c_nd.w <= 1e-7) {
+        imageStore(uGiOut, hpx, c_gi);
+        return;
+    }
+
+    vec3  cN    = normalize(c_nd.xyz);
+    float cD    = c_nd.w;
+    float cLuma = dot(c_gi.rgb, vec3(0.2126, 0.7152, 0.0722));
+
+    const float k[3] = float[3](0.375, 0.25, 0.0625);
+    vec4  sum  = c_gi * (k[0] * k[0]);
+    float wsum = k[0] * k[0];
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(hpx + ivec2(dx, dy) * step_size, ivec2(0), hdims - ivec2(1));
+            vec4 q_nd = texelFetch(uHalfNormDepth, q, 0);
+            if (q_nd.w <= 1e-7) continue;
+
+            vec3  qN   = normalize(q_nd.xyz);
+            float wN   = pow(max(dot(cN, qN), 0.0), 32.0);
+            float relD = abs(q_nd.w - cD) / max(cD * 0.05, 1e-5);
+            float wD   = exp(-relD * 2.2);
+
+            vec4  q_gi  = texelFetch(uGiIn, q, 0);
+            float qLuma = dot(q_gi.rgb, vec3(0.2126, 0.7152, 0.0722));
+            float wL    = exp(-abs(qLuma - cLuma) / max(cLuma * 0.9 + 0.25, 0.1));
+
+            float w = k[abs(dx)] * k[abs(dy)] * wN * wD * wL;
+            if (w > 1e-5) {
+                sum  += q_gi * w;
+                wsum += w;
+            }
+        }
+    }
+
+    imageStore(uGiOut, hpx, sum / max(wsum, 1e-5));
+}

@@ -1,0 +1,116 @@
+#version 460
+// engine/modules/gfx/shaders/t1_fxaa.comp
+// FXAA 3.11 edge anti-aliasing compute pass for Vulkan T1/T2 (T1AaMode::Fxaa).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uColorIn;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D uColorOut;
+
+float fxaa_luma(vec3 rgb) {
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(uColorOut);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec2 rcp = 1.0 / vec2(dims);
+    vec2 uv  = (vec2(px) + 0.5) * rcp;
+
+    vec3 rgbM = texture(uColorIn, uv).rgb;
+    vec3 rgbN = texture(uColorIn, uv + vec2( 0.0, -rcp.y)).rgb;
+    vec3 rgbS = texture(uColorIn, uv + vec2( 0.0,  rcp.y)).rgb;
+    vec3 rgbW = texture(uColorIn, uv + vec2(-rcp.x,  0.0)).rgb;
+    vec3 rgbE = texture(uColorIn, uv + vec2( rcp.x,  0.0)).rgb;
+
+    float lumaM = fxaa_luma(rgbM);
+    float lumaN = fxaa_luma(rgbN);
+    float lumaS = fxaa_luma(rgbS);
+    float lumaW = fxaa_luma(rgbW);
+    float lumaE = fxaa_luma(rgbE);
+
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float lumaRange = lumaMax - lumaMin;
+    if (lumaRange < max(0.0312, lumaMax * 0.125)) {
+        imageStore(uColorOut, px, vec4(rgbM, 1.0));
+        return;
+    }
+
+    float lumaNW = fxaa_luma(texture(uColorIn, uv + vec2(-rcp.x, -rcp.y)).rgb);
+    float lumaNE = fxaa_luma(texture(uColorIn, uv + vec2( rcp.x, -rcp.y)).rgb);
+    float lumaSW = fxaa_luma(texture(uColorIn, uv + vec2(-rcp.x,  rcp.y)).rgb);
+    float lumaSE = fxaa_luma(texture(uColorIn, uv + vec2( rcp.x,  rcp.y)).rgb);
+
+    float lumaNS   = lumaN + lumaS;
+    float lumaWE   = lumaW + lumaE;
+    float lumaNWSW = lumaNW + lumaSW;
+    float lumaNENE = lumaNE + lumaSE;
+    float lumaNWNE = lumaNW + lumaNE;
+    float lumaSWSE = lumaSW + lumaSE;
+
+    float edgeHorz = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNENE);
+    float edgeVert = abs(-2.0 * lumaN + lumaNWNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSWSE);
+    bool isHorz = (edgeHorz >= edgeVert);
+
+    float luma1 = isHorz ? lumaN : lumaW;
+    float luma2 = isHorz ? lumaS : lumaE;
+    float grad1 = abs(luma1 - lumaM);
+    float grad2 = abs(luma2 - lumaM);
+    bool is1Steep = (grad1 >= grad2);
+    float gradScaled = 0.25 * max(grad1, grad2);
+
+    float stepLen = isHorz ? rcp.y : rcp.x;
+    float lumaLocalAvg = 0.5 * ((is1Steep ? luma1 : luma2) + lumaM);
+    if (is1Steep) stepLen = -stepLen;
+
+    vec2 curUv = uv;
+    if (isHorz) curUv.y += stepLen * 0.5;
+    else        curUv.x += stepLen * 0.5;
+
+    vec2 off = isHorz ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);
+    vec2 uv1 = curUv - off;
+    vec2 uv2 = curUv + off;
+    float lumaEnd1 = fxaa_luma(texture(uColorIn, uv1).rgb) - lumaLocalAvg;
+    float lumaEnd2 = fxaa_luma(texture(uColorIn, uv2).rgb) - lumaLocalAvg;
+    bool reached1 = abs(lumaEnd1) >= gradScaled;
+    bool reached2 = abs(lumaEnd2) >= gradScaled;
+
+    const float kStepScale[5] = float[5](1.0, 1.5, 2.0, 2.0, 4.0);
+    for (int i = 0; i < 5 && !(reached1 && reached2); ++i) {
+        if (!reached1) {
+            uv1 -= off * kStepScale[i];
+            lumaEnd1 = fxaa_luma(texture(uColorIn, uv1).rgb) - lumaLocalAvg;
+            reached1 = abs(lumaEnd1) >= gradScaled;
+        }
+        if (!reached2) {
+            uv2 += off * kStepScale[i];
+            lumaEnd2 = fxaa_luma(texture(uColorIn, uv2).rgb) - lumaLocalAvg;
+            reached2 = abs(lumaEnd2) >= gradScaled;
+        }
+    }
+
+    float dist1 = isHorz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    float dist2 = isHorz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    bool dir1 = (dist1 < dist2);
+    float distMin = min(dist1, dist2);
+    float edgeThick = max(dist1 + dist2, 1e-5);
+    float pixOff = -distMin / edgeThick + 0.5;
+
+    bool lumaMLtZero = (lumaM - lumaLocalAvg) < 0.0;
+    bool goodSpan = ((dir1 ? lumaEnd1 : lumaEnd2) < 0.0) != lumaMLtZero;
+    float finalOff = goodSpan ? pixOff : 0.0;
+
+    float lumaAvg = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNENE) * (1.0 / 12.0);
+    float subOff1 = clamp(abs(lumaAvg - lumaM) / max(lumaRange, 1e-5), 0.0, 1.0);
+    float subOff2 = (-2.0 * subOff1 + 3.0) * subOff1 * subOff1;
+    finalOff = max(finalOff, subOff2 * subOff2 * 0.75);
+
+    vec2 finalUv = uv;
+    if (isHorz) finalUv.y += finalOff * stepLen;
+    else        finalUv.x += finalOff * stepLen;
+
+    imageStore(uColorOut, px, vec4(texture(uColorIn, finalUv).rgb, 1.0));
+}

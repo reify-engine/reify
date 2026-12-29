@@ -1,0 +1,81 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(ubo.counts.x) || px.y >= int(ubo.counts.y)) return;
+    if (float(px.x) < ubo.vpRect.x || float(px.x) >= ubo.vpRect.z ||
+        float(px.y) < ubo.vpRect.y || float(px.y) >= ubo.vpRect.w) {
+        return;
+    }
+
+    vec4 curGi = imageLoad(giPing, px);
+    vec4 curPosD = imageLoad(gPosDepth, px);
+
+    if (curPosD.w < 0.0 || ubo.viewFlags.y == 0u || ubo.viewFlags.z != 0u) {
+        // Miss, temporal disabled, or history reset (still / scene cut)
+        imageStore(giHistOut, px, curGi);
+        return;
+    }
+
+    vec3 curPos = curPosD.xyz;
+    vec3 curNorm = normalize(imageLoad(gNormRough, px).xyz);
+    vec2 prevPx;
+    bool valid = reprojectToPrevPixel(curPos, prevPx);
+
+    vec4 accum = curGi;
+    if (valid) {
+        ivec2 maxP = ivec2(ubo.counts.xy) - ivec2(1);
+        vec2 fp = clamp(prevPx - vec2(0.5), vec2(0.0), vec2(maxP));
+        ivec2 p0 = ivec2(floor(fp));
+        vec2 f = fract(fp);
+
+        // Bilateral 2x2 tap validation against previous world position & normal (strict disocclusion rejection!)
+        vec4 hSum = vec4(0.0);
+        float wSum = 0.0;
+        ivec2 offs[4] = ivec2[4](ivec2(0,0), ivec2(1,0), ivec2(0,1), ivec2(1,1));
+        float bw[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+
+        for (int i = 0; i < 4; ++i) {
+            ivec2 q = clamp(p0 + offs[i], ivec2(0), maxP);
+            vec4 qPosD = imageLoad(prevPosDepth, q);
+            if (qPosD.w < 0.0) continue;
+            float distSq = dot(qPosD.xyz - curPos, qPosD.xyz - curPos);
+            if (distSq > 0.045) continue; // > 21 cm world jump -> moving object / wipe edge / disocclusion
+            vec3 qNorm = normalize(imageLoad(prevNormRough, q).xyz);
+            if (dot(qNorm, curNorm) < 0.88) continue;
+            hSum += imageLoad(giHistPrev, q) * bw[i];
+            wSum += bw[i];
+        }
+
+        if (wSum > 0.10) {
+            vec4 hist = hSum / wSum;
+            // 3x3 neighborhood variance clamp on current GI to prevent temporal lag / ghosting
+            vec4 m1 = vec4(0.0);
+            vec4 m2 = vec4(0.0);
+            float cnt = 0.0;
+            ivec2 vpMin = ivec2(ubo.vpRect.xy);
+            ivec2 vpMax = ivec2(ubo.vpRect.zw) - ivec2(1);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    ivec2 nb = clamp(px + ivec2(dx, dy), vpMin, vpMax);
+                    vec4 g = imageLoad(giPing, nb);
+                    m1 += g;
+                    m2 += g * g;
+                    cnt += 1.0;
+                }
+            }
+            vec4 mean = m1 / cnt;
+            vec4 sigma = sqrt(max(vec4(0.0), m2 / cnt - mean * mean));
+            vec4 clampedHist = clamp(hist, mean - sigma * 1.6, mean + sigma * 1.6);
+
+            float alpha = clamp(ubo.temporalParams.z, 0.08, 1.0);
+            accum = mix(clampedHist, curGi, alpha);
+        }
+    }
+
+    imageStore(giHistOut, px, accum);
+}

@@ -1,0 +1,182 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_gpu_expand_write.comp
+// Pass 3 of 3-pass deterministic T2 GPU expansion.
+// Writes T2InstanceGpu[], T2TaskWorkItemGpu[], and globalOwners[] in STRICT ascending slot order
+// with ZERO CPU work and ZERO inter-workgroup atomic ordering races.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 1) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer ScenePrevXformBuf {
+    AeMat3x4Gpu scenePrevXforms[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer WgSummaryBuf {
+    T2WgSummaryGpu wgSummary[];
+};
+layout(std430, set = 0, binding = 7) writeonly buffer T2InstBuf {
+    T2InstanceGpu t2Instances[];
+};
+layout(std430, set = 0, binding = 8) writeonly buffer T2TaskItemBuf {
+    T2TaskWorkItemGpu taskItems[];
+};
+layout(std430, set = 0, binding = 9) writeonly buffer T2GlobalOwnerBuf {
+    uvec2 globalOwners[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer T2IndirectP1Buf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint pad0;
+} indirectP1;
+layout(std430, set = 0, binding = 11) buffer T2CullStatsBuf {
+    T2CullStatsGpu stats;
+};
+
+shared uint s_vis[256];
+shared uint s_items[256];
+shared uint s_mls[256];
+shared uint s_vis_off[256];
+shared uint s_item_off[256];
+shared uint s_ml_off[256];
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    uint tid  = gl_LocalInvocationID.x;
+    uint wg   = gl_WorkGroupID.x;
+
+    uint vis   = 0u;
+    uint items = 0u;
+    uint mls   = 0u;
+
+    AeGpuInstanceMetaGpu meta;
+    AeGpuMeshDescGpu md;
+    mat4 model = mat4(1.0);
+    mat4 prev_model = mat4(1.0);
+    vec4 ws_sphere = vec4(0.0, 0.0, 0.0, 1.0);
+    float max_scale = 1.0;
+
+    if (slot < cull.instance_count) {
+        meta = sceneMetas[slot];
+        if (meta.mesh_id < cull.mesh_count && (meta.flags & T1_INST_FLAG_TRANSLUCENT_SKIP) == 0u) {
+            md = meshTable[meta.mesh_id];
+            if (md.meshlet_count > 0u) {
+                AeMat3x4Gpu xm = sceneXforms[slot];
+                AeMat3x4Gpu pxm = scenePrevXforms[slot];
+                model = ae_mat3x4_to_mat4(xm);
+                prev_model = ae_mat3x4_to_mat4(pxm);
+                vec3 ws_center = (model * vec4(md.bound_sphere.xyz, 1.0)).xyz;
+                float sx = length(vec3(xm.r0.x, xm.r1.x, xm.r2.x));
+                float sy = length(vec3(xm.r0.y, xm.r1.y, xm.r2.y));
+                float sz = length(vec3(xm.r0.z, xm.r1.z, xm.r2.z));
+                max_scale = max(max(sx, sy), max(sz, 1e-4));
+                float ws_radius = max((md.bound_sphere.w + ((md.is_skinned != 0u) ? 0.35 : 0.0)) * max_scale, 0.05);
+                if (md.is_skinned != 0u && (meta.flags & T1_INST_FLAG_EXACT_SKIN_BOUNDS) == 0u) {
+                    float t_mag = abs(xm.r0.w) + abs(xm.r1.w) + abs(xm.r2.w);
+                    if (t_mag < 1e-4) ws_radius = 1.0e4;
+                }
+                ws_sphere = vec4(ws_center, ws_radius);
+                if (t2_sphere_in_frustum(tier.frustum, ws_center, ws_radius)) {
+                    vis   = 1u;
+                    mls   = md.meshlet_count;
+                    items = (md.meshlet_count + 31u) >> 5u;
+                }
+            }
+        }
+    }
+
+    s_vis[tid]   = vis;
+    s_items[tid] = items;
+    s_mls[tid]   = mls;
+    barrier();
+
+    if (tid == 0u) {
+        T2WgSummaryGpu base = wgSummary[wg];
+        uint vo = base.inst_count;
+        uint io = base.item_count;
+        uint mo = base.ml_count;
+        for (uint i = 0u; i < 256u; ++i) {
+            s_vis_off[i]  = vo;
+            s_item_off[i] = io;
+            s_ml_off[i]   = mo;
+            vo += s_vis[i];
+            io += s_items[i];
+            mo += s_mls[i];
+        }
+    }
+    barrier();
+
+    if (vis != 0u) {
+        uint inst_idx  = s_vis_off[tid];
+        uint item_base = s_item_off[tid];
+        uint ml_base   = s_ml_off[tid];
+        uint max_inst  = uint(t2Instances.length());
+        uint max_items = uint(taskItems.length());
+        uint max_ml    = min(cull.max_global_meshlets, uint(globalOwners.length()));
+
+        if (inst_idx < max_inst) {
+            T2InstanceGpu ti;
+            ti.model               = model;
+            ti.prev_model          = prev_model;
+            ti.bound_sphere        = ws_sphere;
+            ti.object_id           = meta.object_id;
+            ti.material_override   = meta.material_override;
+            ti.flags               = meta.flags;
+            ti.vertex_offset       = md.vertex_offset;
+            ti.prev_vertex_offset  = md.prev_vertex_offset;
+            ti.meshlet_offset      = md.meshlet_offset;
+            ti.meshlet_count       = (ml_base + mls <= max_ml) ? mls : 0u;
+            ti.global_meshlet_base = ml_base;
+            ti.color_tint          = ae_unpack_tint(meta);
+            ti.uniform_scale       = max_scale;
+            ti.index_offset        = md.index_offset;
+            ti.draw_index          = meta.draw_index;
+            ti.pad1                = 0u;
+            t2Instances[inst_idx]  = ti;
+
+            if (ml_base + mls <= max_ml) {
+                for (uint k = 0u; k < mls; ++k) {
+                    globalOwners[ml_base + k] = uvec2(inst_idx, md.meshlet_offset + k);
+                }
+                for (uint c = 0u; c < items; ++c) {
+                    if (item_base + c < max_items) {
+                        uint first = c << 5u;
+                        uint cnt   = min(32u, mls - first);
+                        taskItems[item_base + c] = T2TaskWorkItemGpu(inst_idx, first, cnt, 0u);
+                    }
+                }
+            } else {
+                // Zero-fill reserved task slots so t2_visbuf.task never reads stale items from prior frames
+                for (uint c = 0u; c < items; ++c) {
+                    if (item_base + c < max_items) {
+                        taskItems[item_base + c] = T2TaskWorkItemGpu(0u, 0u, 0u, 0u);
+                    }
+                }
+                atomicAdd(stats.overflow_count, 1u);
+            }
+        } else {
+            for (uint c = 0u; c < items; ++c) {
+                if (item_base + c < max_items) {
+                    taskItems[item_base + c] = T2TaskWorkItemGpu(0u, 0u, 0u, 0u);
+                }
+            }
+            atomicAdd(stats.overflow_count, 1u);
+        }
+    }
+}

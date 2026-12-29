@@ -1,0 +1,107 @@
+#version 460
+// P0-07 Vulkan 1.4 32-Bone (up to 64-Bone) Dual Quaternion GPU Skinning Compute Shader
+// Exact antipodal-sign-aligned 4-influence DQS matching ae::anim::SkeletonRig::skinVerticesCPU!
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform SkinPC {
+    uint vertex_count;
+    uint bone_count;
+};
+
+struct BindSkinVertex {
+    vec4  pos_u;    // xyz = bind pos, w = u
+    vec4  nrm_v;    // xyz = bind nrm, w = v
+    vec4  tan_sign; // xyz = bind tangent, w = handedness
+    uvec4 joints;   // 4 bone indices (0..63, full 32-bone AE-RIG-26+6 support!)
+    vec4  weights;  // 4 normalized float weights summing to 1.0
+};
+
+struct GpuDualQuat {
+    vec4 real; // (x, y, z, w)
+    vec4 dual; // (x, y, z, w)
+};
+
+struct SkinnedVertex {
+    vec4 pos_u;
+    vec4 nrm_v;
+    vec4 tan_sign;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BindVertsBuf {
+    BindSkinVertex bindVerts[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BonePaletteBuf {
+    GpuDualQuat boneDQ[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer OutVertsBuf {
+    SkinnedVertex outVerts[];
+};
+
+vec4 qmul(vec4 a, vec4 b) {
+    return vec4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 dq_transform_point(vec4 qr, vec4 qd, vec3 p) {
+    vec3 r = qrot(qr, p);
+    vec4 qconj = vec4(-qr.xyz, qr.w);
+    vec4 tq = qmul(2.0 * qd, qconj);
+    return r + tq.xyz;
+}
+
+void main() {
+    uint vid = gl_GlobalInvocationID.x;
+    if (vid >= vertex_count) return;
+
+    BindSkinVertex v = bindVerts[vid];
+    vec4 bl_real = vec4(0.0);
+    vec4 bl_dual = vec4(0.0);
+    vec4 refQ = vec4(0.0, 0.0, 0.0, 1.0);
+    bool hasRef = false;
+
+    for (int k = 0; k < 4; ++k) {
+        float w = v.weights[k];
+        if (w <= 0.0) continue;
+        uint bi = v.joints[k];
+        if (bi >= bone_count) continue;
+        GpuDualQuat dq = boneDQ[bi];
+        if (!hasRef) {
+            refQ = dq.real;
+            hasRef = true;
+        }
+        float sgn = (dot(refQ, dq.real) < 0.0) ? -1.0 : 1.0;
+        bl_real += dq.real * (w * sgn);
+        bl_dual += dq.dual * (w * sgn);
+    }
+
+    vec3 outP = v.pos_u.xyz;
+    vec3 outN = v.nrm_v.xyz;
+    vec3 outT = v.tan_sign.xyz;
+
+    if (hasRef) {
+        float lenR = length(bl_real);
+        if (lenR > 1e-12) {
+            float invL = 1.0 / lenR;
+            bl_real *= invL;
+            bl_dual *= invL;
+            bl_dual -= bl_real * dot(bl_real, bl_dual);
+            outP = dq_transform_point(bl_real, bl_dual, v.pos_u.xyz);
+            outN = normalize(qrot(bl_real, v.nrm_v.xyz));
+            outT = normalize(qrot(bl_real, v.tan_sign.xyz));
+        }
+    }
+
+    outVerts[vid].pos_u    = vec4(outP, v.pos_u.w);
+    outVerts[vid].nrm_v    = vec4(outN, v.nrm_v.w);
+    outVerts[vid].tan_sign = vec4(outT, v.tan_sign.w);
+}

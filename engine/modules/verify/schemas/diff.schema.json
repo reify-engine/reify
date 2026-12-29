@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "cause_event_id": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "first_divergent_channels": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "first_divergent_entity_id": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "first_divergent_pcm_sample": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "first_divergent_tick": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "identical": {
+      "type": "boolean"
+    },
+    "pixel_diff_bbox": {
+      "properties": {
+        "changed_pixels": {
+          "type": "integer"
+        },
+        "h": {
+          "type": "integer"
+        },
+        "max_abs_diff": {
+          "type": "integer"
+        },
+        "w": {
+          "type": "integer"
+        },
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "protocol": {
+      "const": "reify.diff/1"
+    },
+    "visual_quality": {
+      "const": "not_measured"
+    }
+  },
+  "required": [
+    "protocol",
+    "identical",
+    "visual_quality",
+    "before_plugin",
+    "after_plugin",
+    "seed",
+    "ticks_requested",
+    "ticks_executed",
+    "first_divergent_tick",
+    "first_divergent_channels",
+    "first_divergent_entity_id",
+    "cause_event_id",
+    "first_divergent_pcm_sample",
+    "pixel_diff_bbox",
+    "state_chain_before_sha256",
+    "state_chain_after_sha256"
+  ],
+  "title": "reify.diff/1 Causal Pre/Post-Build Diff Schema",
+  "type": "object"
+}

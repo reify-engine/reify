@@ -1,0 +1,123 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_gpu_bucket_sort.comp
+// Canonically sorts each non-empty mesh bucket's visible instance slot indices in strictly ascending order
+// using Batcher's Merge Exchange Sort (exact for arbitrary N, zero extra storage).
+// Guarantees 0-bit deterministic rasterization tie-breaking under VK_COMPARE_OP_GREATER_OR_EQUAL.
+
+layout(local_size_x = 256) in;
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(push_constant) uniform SortPC {
+    uint is_shadow;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer IndirectMainBuf {
+    DrawIndexedIndirectCmd indirectMain[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer IndirectShadowBuf {
+    DrawIndexedIndirectCmd indirectShadow[];
+};
+layout(std430, set = 0, binding = 2) buffer VisibleMainBuf {
+    uint visibleMainIndices[];
+};
+layout(std430, set = 0, binding = 3) buffer VisibleShadowBuf {
+    uint visibleShadowIndices[];
+};
+
+shared uint s_keys[4096];
+
+void main() {
+    uint wg  = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    DrawIndexedIndirectCmd cmd = (is_shadow == 0u) ? indirectMain[wg] : indirectShadow[wg];
+    uint n    = cmd.instanceCount;
+    uint base = cmd.firstInstance;
+    if (n <= 1u) return;
+
+    uint t = 1u;
+    while ((t << 1u) < n) {
+        t <<= 1u;
+    }
+
+    if (n <= 4096u) {
+        for (uint i = tid; i < n; i += 256u) {
+            s_keys[i] = (is_shadow == 0u) ? visibleMainIndices[base + i] : visibleShadowIndices[base + i];
+        }
+        barrier();
+
+        for (uint p = t; p > 0u; p >>= 1u) {
+            uint q = t;
+            uint r = 0u;
+            uint d = p;
+            for (;;) {
+                for (uint i = tid; i + d < n; i += 256u) {
+                    if ((i & p) == r) {
+                        uint a = s_keys[i];
+                        uint b = s_keys[i + d];
+                        if (a > b) {
+                            s_keys[i]     = b;
+                            s_keys[i + d] = a;
+                        }
+                    }
+                }
+                barrier();
+                if (q == p) break;
+                d = q - p;
+                q >>= 1u;
+                r = p;
+            }
+        }
+
+        for (uint i = tid; i < n; i += 256u) {
+            if (is_shadow == 0u) {
+                visibleMainIndices[base + i] = s_keys[i];
+            } else {
+                visibleShadowIndices[base + i] = s_keys[i];
+            }
+        }
+    } else {
+        for (uint p = t; p > 0u; p >>= 1u) {
+            uint q = t;
+            uint r = 0u;
+            uint d = p;
+            for (;;) {
+                for (uint i = tid; i + d < n; i += 256u) {
+                    if ((i & p) == r) {
+                        if (is_shadow == 0u) {
+                            uint a = visibleMainIndices[base + i];
+                            uint b = visibleMainIndices[base + i + d];
+                            if (a > b) {
+                                visibleMainIndices[base + i]     = b;
+                                visibleMainIndices[base + i + d] = a;
+                            }
+                        } else {
+                            uint a = visibleShadowIndices[base + i];
+                            uint b = visibleShadowIndices[base + i + d];
+                            if (a > b) {
+                                visibleShadowIndices[base + i]     = b;
+                                visibleShadowIndices[base + i + d] = a;
+                            }
+                        }
+                    }
+                }
+                memoryBarrierBuffer();
+                barrier();
+                if (q == p) break;
+                d = q - p;
+                q >>= 1u;
+                r = p;
+            }
+        }
+    }
+}

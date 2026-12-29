@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer StatsBuf {
+    GpuCullStats stats;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Pass2IndirectBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+} pass2Cmd;
+
+void main() {
+    uint n = stats.pass2_candidate_count;
+    pass2Cmd.groupCountX = (n + 31u) >> 5u;
+    pass2Cmd.groupCountY = 1u;
+    pass2Cmd.groupCountZ = 1u;
+}

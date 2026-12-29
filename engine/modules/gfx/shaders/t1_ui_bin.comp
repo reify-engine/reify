@@ -1,0 +1,147 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t1_common.glsl"
+
+// engine/modules/gfx/shaders/t1_ui_bin.comp
+// 2-Level Screen-Tile (64x64 Coarse Macro-Tile -> 16x16 Fine Tile) Deterministic 2D UI Binning Compute Pass.
+// Each workgroup (64 threads) processes a 4x4 block of 16x16 fine tiles:
+//   Level 1 (Coarse 64x64): 64 threads load 64 commands ONCE (16x global memory bandwidth reduction!) and
+//                           compute a 16-bit fine-tile hit mask per command in shared memory.
+//   Level 2 (Fine 16x16):   Threads 0..15 (1 per fine tile) scan s_mask[0..63] in parallel and emit
+//                           exact ascending submission/Z-order lists with ZERO atomic races + tight [ov_start, ov_end) range.
+
+layout(local_size_x = 64) in;
+
+struct T1UiDrawCmdGpu {
+    uint  kind;
+    uint  flags;
+    uint  texture_id;
+    uint  color_rgba8;
+    vec4  rect;
+    vec4  clip_rect;
+    vec4  uv_rect;
+    uint  border_rgba8;
+    float border_width_px;
+    float corner_radius_px;
+    float sdf_px_range;
+    vec4  extra;
+};
+
+layout(push_constant) uniform UiBinPC {
+    uint tiles_x;
+    uint tiles_y;
+    uint ui_cmd_count;
+    uint pad0;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer UiCmdBuf {
+    T1UiDrawCmdGpu cmds[];
+};
+layout(std430, set = 0, binding = 1) writeonly buffer UiTileBuf {
+    uvec4 ui_tile_header;
+    uint  ui_tile_data[];
+};
+
+shared uint s_mask[64];
+shared uint s_any_hit;
+
+void main() {
+    uint macro_x = gl_WorkGroupID.x * 4u;
+    uint macro_y = gl_WorkGroupID.y * 4u;
+    uint tid     = gl_LocalInvocationID.x;
+
+    if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && tid == 0u) {
+        ui_tile_header = uvec4(tiles_x, tiles_y, T1_UI_TILE_MAX_CMDS, ui_cmd_count);
+    }
+
+    uint num_tiles = tiles_x * tiles_y;
+
+    // Fine tile owned by thread tid in [0..15]
+    uint lx       = tid & 3u;
+    uint ly       = (tid >> 2u) & 3u;
+    uint fine_tx  = macro_x + lx;
+    uint fine_ty  = macro_y + ly;
+    bool fine_ok  = (tid < 16u) && (fine_tx < tiles_x) && (fine_ty < tiles_y);
+    uint tile_id  = fine_ty * tiles_x + fine_tx;
+    uint list_base = num_tiles * 2u + tile_id * T1_UI_TILE_MAX_CMDS;
+    uint my_cnt    = 0u;
+    uint my_ov_beg = 0xFFFFu;
+    uint my_ov_end = 0u;
+
+    if (ui_cmd_count == 0u) {
+        if (fine_ok) {
+            ui_tile_data[tile_id * 2u + 0u] = 0u;
+            ui_tile_data[tile_id * 2u + 1u] = 0u; // ov_beg=0, ov_end=0 -> empty overflow
+        }
+        return;
+    }
+
+    vec2 macro_min = vec2(float(macro_x * T1_UI_TILE_SIZE), float(macro_y * T1_UI_TILE_SIZE));
+    vec2 macro_max = macro_min + vec2(float(4u * T1_UI_TILE_SIZE));
+    float inv_tile = 1.0 / float(T1_UI_TILE_SIZE);
+
+    for (uint base = 0u; base < ui_cmd_count; base += 64u) {
+        if (tid == 0u) s_any_hit = 0u;
+        memoryBarrierShared();
+        barrier();
+
+        uint idx = base + tid;
+        uint mask = 0u;
+        if (idx < ui_cmd_count) {
+            vec4 r = cmds[idx].rect;
+            vec4 c = cmds[idx].clip_rect;
+            vec2 bmin = max(r.xy, c.xy);
+            vec2 bmax = min(r.xy + r.zw, c.xy + c.zw);
+            if (bmin.x < bmax.x && bmin.y < bmax.y &&
+                bmin.x < macro_max.x && bmax.x > macro_min.x &&
+                bmin.y < macro_max.y && bmax.y > macro_min.y) {
+                int x0 = clamp(int(floor((bmin.x - macro_min.x) * inv_tile)), 0, 3);
+                int x1 = clamp(int(floor((bmax.x - 1e-4 - macro_min.x) * inv_tile)), 0, 3);
+                int y0 = clamp(int(floor((bmin.y - macro_min.y) * inv_tile)), 0, 3);
+                int y1 = clamp(int(floor((bmax.y - 1e-4 - macro_min.y) * inv_tile)), 0, 3);
+                if (x0 <= x1 && y0 <= y1) {
+                    uint row_bits = ((1u << uint(x1 - x0 + 1)) - 1u) << uint(x0);
+                    for (int y = y0; y <= y1; ++y) {
+                        mask |= (row_bits << uint(y * 4));
+                    }
+                }
+            }
+        }
+        s_mask[tid] = mask;
+        if (mask != 0u) {
+            atomicOr(s_any_hit, mask);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        uint hit_bits = s_any_hit;
+        if (fine_ok) {
+            uint my_bit = 1u << tid;
+            if ((hit_bits & my_bit) != 0u) {
+                uint wave_n = min(64u, ui_cmd_count - base);
+                for (uint i = 0u; i < wave_n; ++i) {
+                    if ((s_mask[i] & my_bit) != 0u) {
+                        uint ci = base + i;
+                        if (my_cnt < T1_UI_TILE_MAX_CMDS) {
+                            ui_tile_data[list_base + my_cnt] = ci;
+                            my_cnt += 1u;
+                        } else {
+                            if (my_ov_beg == 0xFFFFu) my_ov_beg = ci;
+                            my_ov_end = ci + 1u;
+                        }
+                    }
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (fine_ok) {
+        ui_tile_data[tile_id * 2u + 0u] = my_cnt;
+        uint packed_ov = (my_ov_beg < my_ov_end)
+            ? ((my_ov_beg & 0xFFFFu) | ((my_ov_end & 0xFFFFu) << 16u))
+            : 0u;
+        ui_tile_data[tile_id * 2u + 1u] = packed_ov;
+    }
+}

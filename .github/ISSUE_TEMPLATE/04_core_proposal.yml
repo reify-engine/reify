@@ -1,0 +1,69 @@
+name: "Core Architecture Proposal (RFC)"
+description: "Propose a new engine capability, module, or contract extension. Must pass all 5 Constitutional Gates."
+title: "[RFC]: "
+labels: ["rfc", "architecture"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Reify Pure Core Charter**: Reify is a 100% deterministic, zero-GUI C++23 engineering substrate whose sole user is any external AI agent.
+        Proposals that fail any of the **5 Constitutional Gates** below will be closed as out-of-scope (see `GOVERNANCE.md`).
+
+  - type: textarea
+    id: problem_statement
+    attributes:
+      label: Problem Statement & Physical Advantage Over Bare C++/Graphics APIs
+      description: Explain what concrete bottleneck or missing primitive this solves, and why an AI agent writing raw C++23/Vulkan/Metal cannot trivially achieve the same physical throughput, determinism, or observability without this core capability.
+    validations:
+      required: true
+
+  - type: textarea
+    id: gate_1_ai_only
+    attributes:
+      label: "Gate 1 — AI-Agent-Only User Axiom (0% Human GUI / 0% Training Wheels)"
+      description: |
+        Prove this proposal introduces:
+        1. **Zero** human-facing GUI chrome (no editors, viewports, gizmos, debug windows, interactive consoles, or manual approval wizards inside `engine/`), AND
+        2. **Zero** convenience "training wheels" (such as `ae_layout_kit`-style camera/room/UI preset wrappers) that increasingly capable AI models outgrow.
+    validations:
+      required: true
+
+  - type: textarea
+    id: gate_2_model_agnostic
+    attributes:
+      label: "Gate 2 — Model-Agnostic Pure Substrate (0% LLM / Orchestrator Lock-In)"
+      description: |
+        Prove this proposal has **zero** coupling to any LLM provider, model router, agent orchestrator, prompt template, or non-deterministic generative-AI post-processor. All interfaces must remain unambiguous C23/C++23 ABI, deterministic CLI JSON, and Draft 2020-12 JSON Schemas.
+    validations:
+      required: true
+
+  - type: textarea
+    id: gate_3_genre_neutral
+    attributes:
+      label: "Gate 3 — Genre & Scene-Semantic Neutrality"
+      description: |
+        Prove this proposal contains **zero** genre-hardcoded assumptions (no `G_GROUND`-style visual taste/grounding graders, no combat-only `"damage > 0 requires SFX"` rules, no hardcoded fantasy weapon/material/room presets in `engine/`). Value and aesthetics remain outside the engine (`"visual_quality": "not_measured"`).
+    validations:
+      required: true
+
+  - type: textarea
+    id: gate_4_abi_and_selective_link
+    attributes:
+      label: "Gate 4 — Frozen ABI v3 & Zero-Bloat Selective Linking"
+      description: |
+        1. State exact impact on frozen `ae/abi_v3.h` (`0x2aef63a7477ad85e`) and `ae/scene/scene_abi.h` (`0xdd55abc5503b9d68`). Any struct change requires `0` implicit padding (`-Wpadded -Werror`) and a versioned migration plan.
+        2. Prove `find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core)` remains 100% isolated with **zero** Vulkan, Shaderc, PNG, OpenSSL, SDL3, Jolt, or Recast probes or symbol leakage.
+    validations:
+      required: true
+
+  - type: textarea
+    id: gate_5_determinism_and_budget
+    attributes:
+      label: "Gate 5 — Determinism Zone, Memory Budget & Falsifiable Exit Gate"
+      description: |
+        Specify:
+        - **Determinism Zone** (`A`, `B`, `C`, or `D`) and cross-ISA strategy (`x86_64 AVX2 == ARM64 NEON == Scalar`, `1T == N-T`, `0` `libm` calls in Zone A).
+        - **Memory & Allocation Bound**: fixed slab/arena sizes and guarantee of `0` heap allocations in hot simulation/audio/render callbacks.
+        - **Falsifiable Exit Gate**: exact automated CTest assertion, counterexample test, and measured numerical threshold that proves completion.
+    validations:
+      required: true

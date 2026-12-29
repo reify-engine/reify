@@ -1,0 +1,98 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "t2_t3_common.glsl"
+
+// engine/modules/gfx/shaders/t2_gpu_expand_prefix.comp
+// Pass 2 of 3-pass deterministic T2 GPU expansion.
+// Computes exclusive prefix sums across workgroup summaries (up to 256 WGs = 65,536 instances)
+// and writes indirect_p1 + T2CullStatsGpu totals.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) uniform TierBlock {
+    T2TierFrameUbo tier;
+};
+layout(set = 0, binding = 1) uniform CullUboBlock {
+    AeGpuCullUboGpu cull;
+};
+layout(std430, set = 0, binding = 2) readonly buffer SceneXformBuf {
+    AeMat3x4Gpu sceneXforms[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer ScenePrevXformBuf {
+    AeMat3x4Gpu scenePrevXforms[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer SceneMetaBuf {
+    AeGpuInstanceMetaGpu sceneMetas[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer MeshDescBuf {
+    AeGpuMeshDescGpu meshTable[];
+};
+layout(std430, set = 0, binding = 6) buffer WgSummaryBuf {
+    T2WgSummaryGpu wgSummary[];
+};
+layout(std430, set = 0, binding = 7) buffer T2InstBuf {
+    T2InstanceGpu t2Instances[];
+};
+layout(std430, set = 0, binding = 8) buffer T2TaskItemBuf {
+    T2TaskWorkItemGpu taskItems[];
+};
+layout(std430, set = 0, binding = 9) buffer T2GlobalOwnerBuf {
+    uvec2 globalOwners[];
+};
+layout(std430, set = 0, binding = 10) writeonly buffer T2IndirectP1Buf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint pad0;
+} indirectP1;
+layout(std430, set = 0, binding = 11) buffer T2CullStatsBuf {
+    T2CullStatsGpu stats;
+};
+
+shared T2WgSummaryGpu s_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint num_wg = (cull.instance_count + 255u) >> 8u;
+    if (tid < num_wg) {
+        s_sum[tid] = wgSummary[tid];
+    } else {
+        s_sum[tid] = T2WgSummaryGpu(0u, 0u, 0u, 0u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint inst_acc  = 0u;
+        uint item_acc  = 0u;
+        uint ml_acc    = 0u;
+        uint fcull_acc = 0u;
+        uint max_items = uint(taskItems.length());
+        uint max_inst  = uint(t2Instances.length());
+        uint max_ml    = min(cull.max_global_meshlets, uint(globalOwners.length()));
+        for (uint i = 0u; i < num_wg; ++i) {
+            T2WgSummaryGpu cur = s_sum[i];
+            wgSummary[i] = T2WgSummaryGpu(inst_acc, item_acc, ml_acc, 0u);
+            inst_acc  += cur.inst_count;
+            item_acc  += cur.item_count;
+            ml_acc    += cur.ml_count;
+            fcull_acc += cur.pad0;
+        }
+        uint safe_items = min(item_acc, max_items);
+        uint safe_inst  = min(inst_acc, max_inst);
+        indirectP1.groupCountX = safe_items;
+        indirectP1.groupCountY = 1u;
+        indirectP1.groupCountZ = 1u;
+        indirectP1.pad0        = 0u;
+
+        stats.visible_instances       = safe_inst;
+        stats.task_workgroups         = safe_items;
+        stats.frustum_culled_meshlets = fcull_acc;
+        uint ovf = 0u;
+        if (item_acc > max_items) ovf += (item_acc - max_items);
+        if (inst_acc > max_inst)  ovf += (inst_acc - max_inst);
+        if (ml_acc   > max_ml)    ovf += (ml_acc   - max_ml);
+        if (ovf > 0u) {
+            atomicAdd(stats.overflow_count, ovf);
+        }
+    }
+}

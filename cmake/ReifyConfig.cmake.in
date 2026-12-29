@@ -1,0 +1,200 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(REIFY_VERSION "@PROJECT_VERSION@")
+set(REIFY_PRECOMPILED_SDK ON)
+
+# 100% relocatable prefix derived solely from this installed file's relative location
+get_filename_component(_reify_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(REIFY_PREFIX "${_reify_prefix}")
+set(REIFY_INCLUDE_DIR "${_reify_prefix}/@CMAKE_INSTALL_INCLUDEDIR@")
+set(REIFY_LIB_DIR "${_reify_prefix}/@CMAKE_INSTALL_LIBDIR@")
+set(REIFY_BIN_DIR "${_reify_prefix}/@CMAKE_INSTALL_BINDIR@")
+set(REIFY_SHADER_DIR "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/shaders")
+set(REIFY_FONT_DIR "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/fonts")
+set(REIFY_DEFAULT_FONT "${REIFY_FONT_DIR}/NanumGothic.ttf")
+set(REIFY_DOCS_DIR "${_reify_prefix}/docs")
+set(REIFY_SCHEMA_DIR "${_reify_prefix}/schemas")
+set(REIFY_SUPPORTED_MODULES_JSON "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/SUPPORTED_MODULES.json")
+set(REIFY_CLI_EXECUTABLE "${REIFY_BIN_DIR}/reify")
+set(REIFY_PLUGIN_WORKER_EXECUTABLE "${REIFY_BIN_DIR}/ae_plugin_worker")
+set(REIFY_INSTALLED_MODULES "@REIFY_INSTALLED_MODULES@")
+set(REIFY_GFX_NEEDS_VULKAN "@REIFY_GFX_NEEDS_VULKAN@")
+set(REIFY_HAS_VULKAN_DEP "@REIFY_HAS_VULKAN_DEP@")
+set(REIFY_HAS_PNG_DEP "@REIFY_HAS_PNG_DEP@")
+set(REIFY_HAS_OPENSSL_DEP "@REIFY_HAS_OPENSSL_DEP@")
+set(REIFY_VFX_HAS_GFX "@REIFY_VFX_HAS_GFX@")
+
+# Normalize requested COMPONENTS and expand transitive module dependencies
+set(_reify_requested_raw "${Reify_FIND_COMPONENTS}")
+set(_reify_has_explicit_components OFF)
+if(_reify_requested_raw)
+  set(_reify_has_explicit_components ON)
+endif()
+
+set(_reify_resolved_mods "")
+if(_reify_has_explicit_components)
+  foreach(_raw_comp IN LISTS _reify_requested_raw)
+    set(_canon "")
+    if(_raw_comp STREQUAL "ae_geo_anim" OR _raw_comp STREQUAL "geo_anim")
+      set(_canon "geo;anim")
+    elseif(_raw_comp STREQUAL "ae_e2_core" OR _raw_comp STREQUAL "Reify::ae_e2_core")
+      set(_canon "gfx")
+    else()
+      string(REGEX REPLACE "^Reify::" "" _c "${_raw_comp}")
+      string(REGEX REPLACE "^ae_" "" _c "${_c}")
+      set(_canon "${_c}")
+    endif()
+
+    set(_comp_ok TRUE)
+    foreach(_m IN LISTS _canon)
+      if(_m IN_LIST REIFY_INSTALLED_MODULES)
+        list(APPEND _reify_resolved_mods "${_m}")
+        # Transitive module closure (mirrors cmake/ae_factory.cmake)
+        if(_m STREQUAL "anim")
+          list(APPEND _reify_resolved_mods core geo)
+        elseif(_m STREQUAL "scene")
+          list(APPEND _reify_resolved_mods core geo anim)
+        elseif(_m STREQUAL "audio_device")
+          list(APPEND _reify_resolved_mods core audio)
+        elseif(_m STREQUAL "vfx")
+          list(APPEND _reify_resolved_mods core)
+          if(REIFY_VFX_HAS_GFX)
+            list(APPEND _reify_resolved_mods gfx)
+          endif()
+        elseif(NOT _m STREQUAL "rt_gfx")
+          list(APPEND _reify_resolved_mods core)
+        endif()
+      else()
+        set(_comp_ok FALSE)
+      endif()
+    endforeach()
+    set("Reify_${_raw_comp}_FOUND" "${_comp_ok}")
+  endforeach()
+  list(REMOVE_DUPLICATES _reify_resolved_mods)
+else()
+  set(_reify_resolved_mods "${REIFY_INSTALLED_MODULES}")
+  foreach(_m IN LISTS REIFY_INSTALLED_MODULES)
+    set("Reify_${_m}_FOUND" TRUE)
+    set("Reify::ae_${_m}_FOUND" TRUE)
+  endforeach()
+endif()
+
+# Component-isolated system dependency discovery:
+#   - `core` (and `sim`, `geo`, `anim`, `scene`, `audio`, `audio_device`, `world`, `ui`,
+#     `session`, `physics`, `platform`) require ONLY Threads — ZERO Vulkan, Shaderc, PNG,
+#     OpenSSL, SDL3, or Jolt external package probes!
+#   - `verify` requires PNG.
+#   - `gfx` requires PNG, OpenSSL, and (on non-Apple) Vulkan.
+#   - `rt_gfx` requires Vulkan.
+find_dependency(Threads)
+
+if(_reify_has_explicit_components)
+  if((("gfx" IN_LIST _reify_resolved_mods) AND REIFY_GFX_NEEDS_VULKAN) OR ("rt_gfx" IN_LIST _reify_resolved_mods))
+    if(REIFY_HAS_VULKAN_DEP)
+      find_dependency(Vulkan)
+    endif()
+  endif()
+  if(("gfx" IN_LIST _reify_resolved_mods) OR ("verify" IN_LIST _reify_resolved_mods))
+    if(REIFY_HAS_PNG_DEP)
+      find_dependency(PNG)
+    endif()
+  endif()
+  if("gfx" IN_LIST _reify_resolved_mods)
+    if(REIFY_HAS_OPENSSL_DEP)
+      find_dependency(OpenSSL)
+    endif()
+  endif()
+else()
+  # Legacy no-COMPONENTS `find_package(Reify CONFIG REQUIRED)`: probe optional system
+  # backends QUIETly so headless/core-only machines never fail when Vulkan/PNG/OpenSSL
+  # are absent; `ae_require_module()` enforces REQUIRED only if gfx/rt_gfx/verify is used.
+  if(REIFY_HAS_VULKAN_DEP)
+    find_package(Vulkan QUIET)
+  endif()
+  if(REIFY_HAS_PNG_DEP)
+    find_package(PNG QUIET)
+  endif()
+  if(REIFY_HAS_OPENSSL_DEP)
+    find_package(OpenSSL QUIET)
+  endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/ReifyTargets.cmake")
+
+# Enable pure C consumers (`project(... LANGUAGES C)`) to link `Reify::ae_core` / `Reify::core`
+# without requiring a C++ compiler/linker when only C23 ABI headers (`ae/abi_v3.h`) are used.
+if(NOT CMAKE_CXX_COMPILER_LOADED AND TARGET Reify::ae_core)
+  get_target_property(_reify_core_feats Reify::ae_core INTERFACE_COMPILE_FEATURES)
+  if(_reify_core_feats)
+    list(FILTER _reify_core_feats EXCLUDE REGEX "^cxx_")
+    set_target_properties(Reify::ae_core PROPERTIES
+      INTERFACE_COMPILE_FEATURES "${_reify_core_feats}"
+    )
+  endif()
+  foreach(_cfg "" "_RELEASE" "_DEBUG" "_RELWITHDEBINFO" "_MINSIZEREL")
+    set_target_properties(Reify::ae_core PROPERTIES
+      "IMPORTED_LINK_INTERFACE_LANGUAGES${_cfg}" "C"
+    )
+  endforeach()
+endif()
+
+# Attach relocatable installed shader & font paths dynamically from _reify_prefix
+if(TARGET Reify::ae_gfx)
+  set(REIFY_GFX_SHADER_SRC_DIR "${REIFY_SHADER_DIR}/gfx/src")
+  set(REIFY_GFX_SHADER_SPV_DIR "${REIFY_SHADER_DIR}/gfx/spv")
+  set_property(TARGET Reify::ae_gfx APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "AE_SHADER_SRC_DIR=\"${REIFY_GFX_SHADER_SRC_DIR}\""
+    "AE_SHADER_SPV_DIR=\"${REIFY_GFX_SHADER_SPV_DIR}\""
+  )
+endif()
+if(TARGET Reify::ae_rt_gfx)
+  set(REIFY_RT_GFX_SHADER_DIR "${REIFY_SHADER_DIR}/rt_gfx/spv")
+  set_property(TARGET Reify::ae_rt_gfx APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "AE_RT_GFX_SHADER_DIR=\"${REIFY_RT_GFX_SHADER_DIR}\""
+  )
+endif()
+if(TARGET Reify::ae_vfx)
+  set(REIFY_VFX_SHADER_SPV_DIR "${REIFY_SHADER_DIR}/vfx/spv")
+  set_property(TARGET Reify::ae_vfx APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "AE_VFX_SHADER_SPV_DIR=\"${REIFY_VFX_SHADER_SPV_DIR}\""
+  )
+endif()
+if(TARGET Reify::ae_ui)
+  set_property(TARGET Reify::ae_ui APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "AE_DEFAULT_FONT_PATH=\"${REIFY_DEFAULT_FONT}\""
+  )
+endif()
+
+# Provide short `Reify::<mod>` and unscoped/legacy compatibility targets for installed modules
+foreach(_mod core sim physics gfx geo anim scene audio audio_device world verify ui platform session rt_gfx vfx)
+  set(_mod_tgt "ae_${_mod}")
+  if(TARGET "Reify::${_mod_tgt}")
+    if(NOT TARGET "Reify::${_mod}")
+      add_library("Reify::${_mod}" INTERFACE IMPORTED)
+      set_target_properties("Reify::${_mod}" PROPERTIES INTERFACE_LINK_LIBRARIES "Reify::${_mod_tgt}")
+    endif()
+    if(NOT TARGET "${_mod_tgt}")
+      add_library("${_mod_tgt}" INTERFACE IMPORTED)
+      set_target_properties("${_mod_tgt}" PROPERTIES INTERFACE_LINK_LIBRARIES "Reify::${_mod_tgt}")
+    endif()
+  endif()
+endforeach()
+if(TARGET Reify::ae_gfx AND NOT TARGET ae_e2_core)
+  add_library(ae_e2_core INTERFACE IMPORTED)
+  set_target_properties(ae_e2_core PROPERTIES INTERFACE_LINK_LIBRARIES "Reify::ae_gfx")
+endif()
+if(TARGET Reify::ae_anim AND NOT TARGET ae_geo_anim)
+  add_library(ae_geo_anim INTERFACE IMPORTED)
+  set_target_properties(ae_geo_anim PROPERTIES INTERFACE_LINK_LIBRARIES "Reify::ae_anim")
+endif()
+
+# Include relocatable module factory for reify_game() / reify_game_plugin() / ae_game()
+include("${CMAKE_CURRENT_LIST_DIR}/ae_factory.cmake")
+
+unset(_reify_prefix)
+unset(_reify_requested_raw)
+unset(_reify_has_explicit_components)
+unset(_reify_resolved_mods)
+check_required_components(Reify)

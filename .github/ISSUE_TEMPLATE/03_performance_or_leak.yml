@@ -1,0 +1,75 @@
+name: "Performance Regression or Memory Leak"
+description: "Report a throughput regression, latency tail spike, callback heap allocation, or long-run memory leak."
+title: "[PERF/LEAK]: "
+labels: ["performance", "memory"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Measurement Honesty Rule**: Reify strictly separates **Accelerated Headless Simulation (`ticks/s`)** from **Realtime Frame/Audio Loop (`ms`)**, reports binary `MiB = bytes / 1,048,576` alongside raw byte counts, and requires `>= 3` checkpoints across `>= 100,000` ticks for leak-slope OLS claims.
+
+  - type: dropdown
+    id: measurement_regime
+    attributes:
+      label: Measurement Regime (Strictly Separated)
+      options:
+        - "Accelerated Headless Simulation (ticks/s, branch switching us, CoW RAM)"
+        - "Realtime Frame / GPU Render Loop (CPU submit ms, GPU ms, VRAM MiB)"
+        - "Realtime 48 kHz Audio / DSP Callback Loop (block us, callback heap allocs, ring underruns)"
+        - "Long-Run Memory Endurance (B/tick OLS slope across >= 100,000 ticks)"
+        - "GPU Memory Suballocator (64 MiB Slab+TLSF vkAllocateMemory / Metal heap count)"
+        - "Incremental SDK Build / Asset Cache Latency (`reify build` / `ContentAssetCache`)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: memory_and_allocations
+    attributes:
+      label: Memory Endurance Slope & Allocator Counters
+      description: |
+        Provide raw bytes and binary `MiB` (`bytes / 1,048,576`) at `>= 3` checkpoints (e.g., `25k, 50k, 75k, 100k` ticks), OLS `B/tick` slope for `engine_bytes`, process `RssAnon`, and `heapLive` (`mallinfo2`/`uordblks`), plus runtime callback heap alloc counts and GPU `vkAllocateMemory` / Metal heap counts.
+      placeholder: |
+        ticks: [25000, 50000, 75000, 100000]
+        engine_bytes: [..., ..., ..., ...] -> OLS slope = +X.XX B/tick
+        RssAnon_bytes: [..., ..., ..., ...] -> OLS slope = +X.XX B/tick
+        callback_heap_allocs: 0 (or N)
+        vkAllocateMemory_calls: <= 32 (or N)
+    validations:
+      required: true
+
+  - type: textarea
+    id: latency_distribution
+    attributes:
+      label: Latency Distribution & Workload Parameters
+      description: Report sample count `n`, `p50`, `p95`, `p99`, and `max` (in `ms` or `ticks/s`), thread count, resolution, and exact workload scale (entities, 3D instances, skinned actors, lights, UI commands, audio voices, particles).
+      placeholder: |
+        n = 600 frames @ 1920x1080 (excluding readback) | threads = 8
+        workload: 50,000 instances, 1,000 skinned actors, 2,048 lights, 4,096 UI, 32 audio voices
+        CPU submit: p50=X.XXX ms, p95=X.XXX ms, p99=X.XXX ms
+        GPU time:   p50=X.XXX ms, p95=X.XXX ms, p99=X.XXX ms
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware_and_build
+    attributes:
+      label: Hardware, OS Kernel, GPU Driver & Build Configuration
+      description: Exact CPU microarchitecture, GPU model, RAM/VRAM, OS kernel, GPU driver / Vulkan or Metal version, compiler version, `CMAKE_BUILD_TYPE`, and host load contention status.
+      placeholder: |
+        CPU: AMD EPYC / Intel Core / Apple M-series (cores, ISA)
+        GPU: Model, VRAM, Driver version, Vulkan/Metal version
+        OS: Ubuntu 24.04 (kernel 6.8) / macOS 15.x
+        Build: Release, Clang 18.1.3 / GCC 13.3.0, AE_ENABLED_MODULES="..."
+        Contention: dedicated idle host (load avg 0.1)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Reproducible Benchmark Command or Test Target
+      description: Provide the exact CTest target or CLI command that reproduces the regression/leak.
+      placeholder: |
+        ctest --test-dir build --output-on-failure -R ae_c24_composite_endurance_test
+    validations:
+      required: true
