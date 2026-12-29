@@ -1,0 +1,1268 @@
+// engine/modules/verify/src/verify/obligations_verifier.cpp
+// Future-Distinction Save-Pair Hyperproperty Verifier (`reify obligations`).
+// Zero value scoring: deterministic `keep` / `separate` verification + 4-run cross-version check +
+// exact integer-ratio Deterministic Greedy Set-Cover with lexicographical tie-breaking.
+
+#include "ae/verify/obligations_verifier.hpp"
+
+#include "ae/core/canonical_timeline.hpp"
+#include "ae/sha256.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace ae::verify {
+
+namespace {
+
+constexpr size_t kMaxWitnessHex = 16u;
+
+std::string bytesToHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2u + len * 2u);
+    out += "0x";
+    for (size_t i = 0u; i < len; ++i) {
+        out.push_back(kHex[data[i] >> 4]);
+        out.push_back(kHex[data[i] & 0x0Fu]);
+    }
+    return out;
+}
+
+std::vector<uint8_t> hexToBytes(const std::string& s) {
+    size_t pos = 0u;
+    if (s.size() >= 2u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) pos = 2u;
+    const size_t digits = s.size() - pos;
+    if ((digits % 2u) != 0u) {
+        throw std::runtime_error("obligations: hex string must have even number of nibbles: " + s);
+    }
+    auto nibble = [&](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + (c - 'A'));
+        throw std::runtime_error("obligations: invalid hex character in: " + s);
+    };
+    std::vector<uint8_t> out;
+    out.reserve(digits / 2u);
+    for (size_t i = pos; i < s.size(); i += 2u) {
+        out.push_back(static_cast<uint8_t>((nibble(s[i]) << 4) | nibble(s[i + 1u])));
+    }
+    return out;
+}
+
+void appendLe32(std::vector<uint8_t>& dst, uint32_t v) {
+    dst.push_back(static_cast<uint8_t>(v & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    dst.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void appendBytes(std::vector<uint8_t>& dst, const void* src, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    dst.insert(dst.end(), p, p + len);
+}
+
+// Canonical byte collector for build_frame
+struct ObligationFrameCollector {
+    std::vector<uint8_t> bytes;
+    void reset() { bytes.clear(); }
+
+    static int onCamera(void* ctx, const AeFrameCameraV3* cam) {
+        if (!ctx || !cam) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 1u);
+        appendBytes(c->bytes, cam, sizeof(*cam));
+        return AE_V3_OK;
+    }
+    static int onInst3D(void* ctx, const AeFrameInstance3DV3* inst) {
+        if (!ctx || !inst) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 2u);
+        appendBytes(c->bytes, inst, sizeof(*inst));
+        return AE_V3_OK;
+    }
+    static int onLight(void* ctx, const AeFrameLightV3* l) {
+        if (!ctx || !l) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 3u);
+        appendBytes(c->bytes, l, sizeof(*l));
+        return AE_V3_OK;
+    }
+    static int onRect2D(void* ctx, const AeFrame2DRectV3* r) {
+        if (!ctx || !r) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 4u);
+        appendBytes(c->bytes, r, sizeof(*r));
+        return AE_V3_OK;
+    }
+    static int onImage2D(void* ctx, const AeFrame2DImageV3* img) {
+        if (!ctx || !img) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 5u);
+        appendBytes(c->bytes, img, sizeof(*img));
+        return AE_V3_OK;
+    }
+    static int onText2D(void* ctx, const AeFrame2DTextV3* txt, const char* utf8) {
+        if (!ctx || !txt) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 6u);
+        appendBytes(c->bytes, txt, sizeof(*txt));
+        if (utf8 && txt->text_byte_len > 0u) appendBytes(c->bytes, utf8, txt->text_byte_len);
+        return AE_V3_OK;
+    }
+    static int onAudio(void* ctx, const AeAudioEventV3* ev) {
+        if (!ctx || !ev) return AE_V3_ERR_INVALID_ARG;
+        auto* c = static_cast<ObligationFrameCollector*>(ctx);
+        appendLe32(c->bytes, 7u);
+        appendBytes(c->bytes, ev, sizeof(*ev));
+        return AE_V3_OK;
+    }
+
+    AeFrameRecorderV3 makeRecorder() const {
+        AeFrameRecorderV3 rec{};
+        rec.recorder_version = AE_FRAME_RECORDER_V3_VER;
+        rec.struct_size      = sizeof(AeFrameRecorderV3);
+        rec.layout_hash      = ae_abi_v3_compute_layout_hash();
+        rec.set_camera       = &onCamera;
+        rec.push_instance_3d = &onInst3D;
+        rec.push_light       = &onLight;
+        rec.push_2d_rect     = &onRect2D;
+        rec.push_2d_image    = &onImage2D;
+        rec.push_2d_text_utf8 = &onText2D;
+        rec.push_audio_event = &onAudio;
+        return rec;
+    }
+};
+
+DivergenceWitness findFirstChannelMapDiff(
+    const std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>>& map_a,
+    const std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>>& map_b) {
+    DivergenceWitness best{};
+
+    // Collect union of channel keys in deterministic enum order.
+    std::set<ProjectionChannelKind> keys;
+    for (const auto& [k, _] : map_a) keys.insert(k);
+    for (const auto& [k, _] : map_b) keys.insert(k);
+
+    for (ProjectionChannelKind ch : keys) {
+        const auto ita = map_a.find(ch);
+        const auto itb = map_b.find(ch);
+        static const std::vector<std::vector<uint8_t>> kEmpty;
+        const auto& sa = (ita != map_a.end()) ? ita->second : kEmpty;
+        const auto& sb = (itb != map_b.end()) ? itb->second : kEmpty;
+        const size_t n = std::max(sa.size(), sb.size());
+
+        for (size_t t = 0u; t < n; ++t) {
+            const bool has_a = (t < sa.size());
+            const bool has_b = (t < sb.size());
+            bool diff = false;
+            size_t off = 0u;
+
+            if (!has_a || !has_b) {
+                diff = true;
+                off = 0u;
+            } else {
+                const auto& ba = sa[t];
+                const auto& bb = sb[t];
+                const size_t m = std::min(ba.size(), bb.size());
+                while (off < m && ba[off] == bb[off]) ++off;
+                if (off < m || ba.size() != bb.size()) diff = true;
+            }
+
+            if (diff) {
+                const uint64_t tick_u64 = static_cast<uint64_t>(t);
+                const bool earlier = !best.found ||
+                                     (tick_u64 < best.tick) ||
+                                     (tick_u64 == best.tick && static_cast<uint8_t>(ch) < static_cast<uint8_t>(best.channel));
+                if (earlier) {
+                    best.found       = true;
+                    best.channel     = ch;
+                    best.tick        = tick_u64;
+                    best.byte_offset = static_cast<uint64_t>(off);
+                    if (has_a) {
+                        best.digest_a = Sha256::hex(sa[t].data(), sa[t].size());
+                        if (off < sa[t].size()) {
+                            const size_t take = std::min(kMaxWitnessHex, sa[t].size() - off);
+                            best.hex_a = bytesToHex(sa[t].data() + off, take);
+                        } else {
+                            best.hex_a = "0x";
+                        }
+                    } else {
+                        best.digest_a = Sha256::hex(nullptr, 0u);
+                        best.hex_a = "0x";
+                    }
+                    if (has_b) {
+                        best.digest_b = Sha256::hex(sb[t].data(), sb[t].size());
+                        if (off < sb[t].size()) {
+                            const size_t take = std::min(kMaxWitnessHex, sb[t].size() - off);
+                            best.hex_b = bytesToHex(sb[t].data() + off, take);
+                        } else {
+                            best.hex_b = "0x";
+                        }
+                    } else {
+                        best.digest_b = Sha256::hex(nullptr, 0u);
+                        best.hex_b = "0x";
+                    }
+                }
+                break; // First differing tick on this channel found
+            }
+        }
+    }
+
+    return best;
+}
+
+std::vector<uint8_t> captureStateMasked(const AlignedStateBuffer& state,
+                                        const std::vector<ObligationByteRange>& mask) {
+    if (mask.empty()) {
+        return std::vector<uint8_t>(state.data(), state.data() + state.size());
+    }
+    std::vector<uint8_t> out;
+    for (const auto& r : mask) {
+        if (r.offset >= state.size() || r.length == 0u) continue;
+        const size_t len = std::min<size_t>(r.length, state.size() - r.offset);
+        appendBytes(out, state.data() + r.offset, len);
+    }
+    return out;
+}
+
+std::vector<uint8_t> capturePublicView(const GamePlugin& plugin,
+                                       const AlignedStateBuffer& state,
+                                       const AeStepSummaryV3* summary) {
+    std::vector<uint8_t> out;
+    const AeGameV3* api = plugin.v3Api();
+    const AeGameSpecV3& spec = plugin.v3Spec();
+
+    if (summary) {
+        appendLe32(out, summary->exec_state);
+        appendLe32(out, summary->outcome_id);
+        appendLe32(out, summary->entity_count);
+    }
+
+    if (api && api->extract_entities) {
+        AeEntityObsHeader hdr{};
+        const uint32_t cap = std::min<uint32_t>(spec.max_entities ? spec.max_entities : 64u, 4096u);
+        std::vector<AeEntityObsRecord> recs(cap);
+        const int rc = plugin.extractEntitiesV3(state.data(), &hdr, recs.data(), cap);
+        if (rc == AE_V3_OK) {
+            appendBytes(out, &hdr, sizeof(hdr));
+            const uint32_t cnt = std::min(hdr.entity_count, cap);
+            if (cnt > 0u) appendBytes(out, recs.data(), static_cast<size_t>(cnt) * sizeof(AeEntityObsRecord));
+        }
+    }
+
+    if (api && api->extract_step_events) {
+        uint32_t hud_n = std::max<uint32_t>(spec.max_hud_slots, 16u);
+        uint32_t cnt_n = 64u;
+        uint32_t aud_n = 64u;
+        std::vector<AeHudSlotV2> hud(hud_n);
+        std::vector<AeContactEventV2> contacts(cnt_n);
+        std::vector<AeAudioEventV3> audio(aud_n);
+        const int rc = api->extract_step_events(
+            state.data(),
+            hud.data(), &hud_n,
+            contacts.data(), &cnt_n,
+            audio.data(), &aud_n);
+        if (rc == AE_V3_OK) {
+            appendLe32(out, hud_n);
+            if (hud_n > 0u) appendBytes(out, hud.data(), static_cast<size_t>(hud_n) * sizeof(AeHudSlotV2));
+            appendLe32(out, cnt_n);
+            if (cnt_n > 0u) appendBytes(out, contacts.data(), static_cast<size_t>(cnt_n) * sizeof(AeContactEventV2));
+            appendLe32(out, aud_n);
+            if (aud_n > 0u) appendBytes(out, audio.data(), static_cast<size_t>(aud_n) * sizeof(AeAudioEventV3));
+        }
+    }
+
+    return out;
+}
+
+void captureTickChannels(const GamePlugin& plugin,
+                         const AlignedStateBuffer& state,
+                         const AlignedStateBuffer& prev_state,
+                         const AeStepSummaryV3* summary,
+                         uint64_t sample_cursor,
+                         const std::vector<ProjectionChannelKind>& channels,
+                         const std::vector<ObligationByteRange>& state_mask,
+                         std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>>& dst) {
+    const AeGameV3* api = plugin.v3Api();
+    const uint32_t sample_hz = plugin.sampleHz();
+    const uint64_t spt       = plugin.samplesPerTick();
+
+    for (ProjectionChannelKind ch : channels) {
+        switch (ch) {
+            case ProjectionChannelKind::StateMask: {
+                dst[ch].push_back(captureStateMasked(state, state_mask));
+                break;
+            }
+            case ProjectionChannelKind::FrameDraw: {
+                ObligationFrameCollector col;
+                AeFrameRecorderV3 rec = col.makeRecorder();
+                const int rc = plugin.buildFrameV3(state.data(), prev_state.data(), 1.0, &rec, &col);
+                if (rc != AE_V3_OK) {
+                    throw std::runtime_error("obligations: buildFrameV3 failed with code " + std::to_string(rc));
+                }
+                dst[ch].push_back(std::move(col.bytes));
+                break;
+            }
+            case ProjectionChannelKind::AudioPcm: {
+                std::vector<uint8_t> pcm_bytes;
+                if (api && api->synth_audio_block && spt > 0ULL) {
+                    std::vector<float> buf(static_cast<size_t>(spt) * 2u, 0.0f);
+                    const int rc = api->synth_audio_block(
+                        state.data(), sample_cursor, static_cast<uint32_t>(spt), sample_hz, buf.data());
+                    if (rc != AE_V3_OK) {
+                        throw std::runtime_error("obligations: synth_audio_block failed with code " + std::to_string(rc));
+                    }
+                    pcm_bytes.resize(buf.size() * sizeof(float));
+                    std::memcpy(pcm_bytes.data(), buf.data(), pcm_bytes.size());
+                }
+                dst[ch].push_back(std::move(pcm_bytes));
+                break;
+            }
+            case ProjectionChannelKind::PublicView: {
+                dst[ch].push_back(capturePublicView(plugin, state, summary));
+                break;
+            }
+            case ProjectionChannelKind::Outcome: {
+                std::vector<uint8_t> ob;
+                if (summary) {
+                    appendLe32(ob, summary->exec_state);
+                    appendLe32(ob, summary->outcome_id);
+                } else {
+                    appendLe32(ob, 0u);
+                    appendLe32(ob, 0u);
+                }
+                dst[ch].push_back(std::move(ob));
+                break;
+            }
+        }
+    }
+}
+
+bool initCanonicalTapeSpeed(const AeInputTapeHeaderV3& hdr,
+                            AeHostSpeedV3& out_speed,
+                            std::string& out_error) {
+    if (hdr.speed_den == 0u && hdr.speed_num == 0u) {
+        out_speed = ae_host_speed_v3_make(1u, 1u);
+        return true;
+    }
+    const auto serr = ae::core::validateHostSpeedV3(hdr.speed_num, hdr.speed_den, &out_speed);
+    if (!serr.ok) {
+        out_error = "invalid tape header speed: " + serr.formatted();
+        return false;
+    }
+    return true;
+}
+
+bool extractTickEventsAndSpeed(const std::map<uint64_t, std::vector<AeInputEventV3>>& by_tick,
+                               uint32_t tick,
+                               AeHostSpeedV3& io_speed,
+                               std::vector<AeInputEventV3>& out_events,
+                               std::string& out_error) {
+    out_events.clear();
+    const auto it = by_tick.find(static_cast<uint64_t>(tick));
+    if (it == by_tick.end()) return true;
+    for (const auto& ev : it->second) {
+        if (ev.source == ae::core::kTapeSourceHostControl) {
+            if (ev.action == ae::core::kTapeHostActionSpeed) {
+                AeHostSpeedV3 decoded{};
+                const auto derr = ae::core::decodeTapeSpeedEventV3(ev, decoded);
+                if (!derr.ok) {
+                    out_error = "invalid speed event at tick " + std::to_string(tick) + ": " + derr.formatted();
+                    return false;
+                }
+                io_speed = decoded;
+            }
+            continue;
+        }
+        out_events.push_back(ev);
+    }
+    return true;
+}
+
+bool executeHistoryToCheckpoint(const GamePlugin& plugin,
+                                const InputTapeV3Data& history,
+                                uint64_t seed,
+                                uint32_t ticks,
+                                const ObligationsRunOptions& opts,
+                                AlignedStateBuffer& out_state,
+                                AeStepSummaryV3& out_last_summary,
+                                std::string& out_error) {
+    out_state.resize(plugin.stateBytes(), plugin.stateAlign());
+    const int crc = plugin.createV3(
+        seed,
+        opts.config_bytes.empty() ? nullptr : opts.config_bytes.data(),
+        static_cast<uint32_t>(opts.config_bytes.size()),
+        opts.data_pack_bytes.empty() ? nullptr : opts.data_pack_bytes.data(),
+        static_cast<uint32_t>(opts.data_pack_bytes.size()),
+        out_state.data());
+    if (crc != AE_V3_OK) {
+        out_error = "createV3 failed rc=" + std::to_string(crc);
+        return false;
+    }
+
+    std::map<uint64_t, std::vector<AeInputEventV3>> by_tick;
+    for (const auto& ev : history.events) {
+        by_tick[ev.tick].push_back(ev);
+    }
+
+    AeHostSpeedV3 speed{};
+    if (!initCanonicalTapeSpeed(history.header, speed, out_error)) {
+        plugin.destroyV3(out_state.data());
+        return false;
+    }
+    PausedCommandQueue pq;
+    std::vector<AeCommandResultV3> cmd_res;
+
+    for (uint32_t t = 0u; t < ticks; ++t) {
+        std::vector<AeInputEventV3> evs;
+        if (!extractTickEventsAndSpeed(by_tick, t, speed, evs, out_error)) {
+            plugin.destroyV3(out_state.data());
+            return false;
+        }
+        // Canonical 0/1 PAUSED semantics (canonical_timeline.cpp:702-714).
+        if (speed.speed_num == 0u) {
+            out_last_summary.exec_state = AE_EXEC_PAUSED;
+            out_last_summary.speed_num  = speed.speed_num;
+            out_last_summary.speed_den  = speed.speed_den;
+            break;
+        }
+        cmd_res.clear();
+        const int src = plugin.stepWithPausedQueue(
+            out_state.data(),
+            evs.empty() ? nullptr : evs.data(),
+            static_cast<uint32_t>(evs.size()),
+            history.payload_bytes.empty() ? nullptr : history.payload_bytes.data(),
+            static_cast<uint32_t>(history.payload_bytes.size()),
+            speed,
+            pq,
+            &out_last_summary,
+            cmd_res);
+        if (src != AE_V3_OK) {
+            plugin.destroyV3(out_state.data());
+            out_error = "history stepV3 failed at tick " + std::to_string(t) + " rc=" + std::to_string(src);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Run a follow-up tape from a cloned checkpoint state, capturing requested channels.
+bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
+                               const AlignedStateBuffer& checkpoint_state,
+                               const AeStepSummaryV3& checkpoint_summary,
+                               const InputTapeV3Data& follow_tape,
+                               uint32_t horizon_ticks,
+                               bool capture_initial_tick0,
+                               const std::vector<ProjectionChannelKind>& channels,
+                               const std::vector<ObligationByteRange>& state_mask,
+                               std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>>& out_traces,
+                               bool& out_applicable,
+                               std::string* out_error = nullptr) {
+    out_applicable = true;
+    AlignedStateBuffer state(checkpoint_state.size(), checkpoint_state.alignment());
+    AlignedStateBuffer prev(checkpoint_state.size(), checkpoint_state.alignment());
+    std::memcpy(state.data(), checkpoint_state.data(), checkpoint_state.size());
+    std::memcpy(prev.data(), checkpoint_state.data(), checkpoint_state.size());
+
+    if (capture_initial_tick0) {
+        captureTickChannels(plugin, state, prev, &checkpoint_summary,
+                            checkpoint_summary.audio_sample_cursor,
+                            channels, state_mask, out_traces);
+    }
+
+    std::map<uint64_t, std::vector<AeInputEventV3>> by_tick;
+    for (const auto& ev : follow_tape.events) {
+        by_tick[ev.tick].push_back(ev);
+    }
+
+    AeHostSpeedV3 speed{};
+    std::string spd_err;
+    if (!initCanonicalTapeSpeed(follow_tape.header, speed, spd_err)) {
+        out_applicable = false;
+        if (out_error) *out_error = spd_err;
+        return false;
+    }
+    PausedCommandQueue pq;
+    std::vector<AeCommandResultV3> cmd_res;
+    const uint64_t base_samples = checkpoint_summary.audio_sample_cursor;
+    const uint64_t spt          = plugin.samplesPerTick();
+
+    for (uint32_t t = 0u; t < horizon_ticks; ++t) {
+        std::vector<AeInputEventV3> evs;
+        if (!extractTickEventsAndSpeed(by_tick, t, speed, evs, spd_err)) {
+            out_applicable = false;
+            if (out_error) *out_error = spd_err;
+            return false;
+        }
+        // Canonical 0/1 PAUSED semantics (canonical_timeline.cpp:702-714).
+        if (speed.speed_num == 0u) {
+            break;
+        }
+        std::memcpy(prev.data(), state.data(), state.size());
+        AeStepSummaryV3 summary{};
+        cmd_res.clear();
+        const int rc = plugin.stepWithPausedQueue(
+            state.data(),
+            evs.empty() ? nullptr : evs.data(),
+            static_cast<uint32_t>(evs.size()),
+            follow_tape.payload_bytes.empty() ? nullptr : follow_tape.payload_bytes.data(),
+            static_cast<uint32_t>(follow_tape.payload_bytes.size()),
+            speed,
+            pq,
+            &summary,
+            cmd_res);
+        if (rc != AE_V3_OK || summary.exec_state == AE_EXEC_ERROR) {
+            out_applicable = false;
+            if (out_error) {
+                *out_error = "follow-up stepV3 failed at tick " + std::to_string(t) +
+                             " rc=" + std::to_string(rc) +
+                             " exec_state=" + std::to_string(static_cast<uint32_t>(summary.exec_state));
+            }
+            return false;
+        }
+        for (const auto& cr : cmd_res) {
+            if (cr.status == AE_CMD_REJECTED) {
+                out_applicable = false;
+            }
+        }
+        captureTickChannels(plugin, state, prev, &summary,
+                            base_samples + static_cast<uint64_t>(t) * spt,
+                            channels, state_mask, out_traces);
+    }
+    return true;
+}
+
+std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>> parseChannelMapJson(const Json& obj) {
+    std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>> out;
+    if (!obj.isObject()) return out;
+    for (const auto& [k, v] : obj.asObject()) {
+        const ProjectionChannelKind ch = parseProjectionChannelName(k);
+        std::vector<std::vector<uint8_t>> samples;
+        for (const auto& el : v.asArray()) {
+            if (el.isString()) {
+                const std::string& s = el.asString();
+                if (s.size() >= 2u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+                    samples.push_back(hexToBytes(s));
+                } else {
+                    samples.emplace_back(s.begin(), s.end());
+                }
+            } else if (el.isInt()) {
+                std::vector<uint8_t> b;
+                const int64_t iv = el.asInt();
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    b.push_back(static_cast<uint8_t>((static_cast<uint64_t>(iv) >> (i * 8u)) & 0xFFu));
+                }
+                samples.push_back(std::move(b));
+            } else {
+                throw std::runtime_error("obligations: trace sample must be string/hex or integer");
+            }
+        }
+        out[ch] = std::move(samples);
+    }
+    return out;
+}
+
+} // namespace
+
+// =========================================================================
+// Name Helpers
+// =========================================================================
+const char* projectionChannelName(ProjectionChannelKind k) noexcept {
+    switch (k) {
+        case ProjectionChannelKind::StateMask:  return "state_mask";
+        case ProjectionChannelKind::FrameDraw:  return "frame_draw";
+        case ProjectionChannelKind::AudioPcm:   return "audio_pcm";
+        case ProjectionChannelKind::PublicView: return "public_view";
+        case ProjectionChannelKind::Outcome:    return "outcome";
+        default:                                return "unknown";
+    }
+}
+
+ProjectionChannelKind parseProjectionChannelName(const std::string& name) {
+    if (name == "state_mask" || name == "state") return ProjectionChannelKind::StateMask;
+    if (name == "frame_draw" || name == "frame") return ProjectionChannelKind::FrameDraw;
+    if (name == "audio_pcm" || name == "audio") return ProjectionChannelKind::AudioPcm;
+    if (name == "public_view" || name == "public") return ProjectionChannelKind::PublicView;
+    if (name == "outcome") return ProjectionChannelKind::Outcome;
+    throw std::runtime_error("obligations: unknown projection channel '" + name + "'");
+}
+
+const char* obligationVerdictName(ObligationVerdict v) noexcept {
+    switch (v) {
+        case ObligationVerdict::Matched:         return "matched";
+        case ObligationVerdict::LeakDetected:    return "leak_detected";
+        case ObligationVerdict::LostDistinction: return "lost_distinction";
+        case ObligationVerdict::Unreachable:     return "unreachable";
+        case ObligationVerdict::Retired:         return "retired";
+        default:                                 return "unknown";
+    }
+}
+
+const char* matrixCellStatusName(MatrixCellStatus s) noexcept {
+    switch (s) {
+        case MatrixCellStatus::Distinguishes: return "distinguishes";
+        case MatrixCellStatus::Identical:     return "identical";
+        case MatrixCellStatus::Inapplicable:  return "inapplicable";
+        default:                              return "unverified";
+    }
+}
+
+// =========================================================================
+// JSON Serializers
+// =========================================================================
+Json DivergenceWitness::toJson() const {
+    Json o = Json::object();
+    o["found"] = found;
+    if (found) {
+        o["channel"]     = std::string(projectionChannelName(channel));
+        o["tick"]        = tick;
+        o["byte_offset"] = byte_offset;
+        o["digest_a"]    = digest_a;
+        o["digest_b"]    = digest_b;
+        o["hex_a"]       = hex_a;
+        o["hex_b"]       = hex_b;
+    }
+    return o;
+}
+
+Json MatrixCellResult::toJson() const {
+    Json o = Json::object();
+    o["pair_id"]          = pair_id;
+    o["policy_id"]        = policy_id;
+    o["status"]           = std::string(matrixCellStatusName(status));
+    o["four_run_checked"] = four_run_checked;
+    if (witness.found) {
+        o["witness"] = witness.toJson();
+    }
+    if (four_run_checked) {
+        o["old_status"]             = std::string(matrixCellStatusName(old_status));
+        o["regression_lost_in_new"] = regression_lost_in_new;
+        if (old_witness.found) {
+            o["old_witness"] = old_witness.toJson();
+        }
+    }
+    return o;
+}
+
+Json PairVerificationResult::toJson() const {
+    Json o = Json::object();
+    o["pair_id"]                  = pair_id;
+    o["verdict"]                  = std::string(obligationVerdictName(verdict));
+    o["retired"]                  = retired;
+    if (retired && !retired_reason.empty()) o["retired_reason"] = retired_reason;
+    o["four_run_mode"]            = four_run_mode;
+    o["reachable"]                = reachable;
+    if (!reachable && !unreachable_reason.empty()) o["unreachable_reason"] = unreachable_reason;
+    o["keep_checked"]             = keep_checked;
+    o["keep_ok"]                  = keep_ok;
+    if (leak_witness.found) {
+        o["leak_witness"] = leak_witness.toJson();
+    }
+    o["separate_checked"]         = separate_checked;
+    o["separate_ok"]              = separate_ok;
+    o["cross_version_regression"] = cross_version_regression;
+
+    Json dp = Json::array();
+    for (const auto& pid : distinguishing_policies) dp.push(pid);
+    o["distinguishing_policies"] = std::move(dp);
+
+    Json carr = Json::array();
+    for (const auto& c : cells) carr.push(c.toJson());
+    o["cells"] = std::move(carr);
+    return o;
+}
+
+Json SetCoverStep::toJson() const {
+    Json o = Json::object();
+    o["policy_id"] = policy_id;
+    o["cost"]      = cost;
+    Json arr = Json::array();
+    for (const auto& pid : newly_covered_pairs) arr.push(pid);
+    o["newly_covered_pairs"] = std::move(arr);
+    return o;
+}
+
+Json GreedySetCoverResult::toJson() const {
+    Json o = Json::object();
+    o["algorithm"]               = "deterministic_greedy_lex_tiebreak";
+    o["total_selected_cost"]     = total_selected_cost;
+    o["total_active_pairs"]      = total_active_pairs;
+    o["covered_pair_count"]      = covered_pair_count;
+    o["all_obligations_covered"] = all_obligations_covered;
+
+    Json pids = Json::array();
+    for (const auto& pid : selected_policy_ids) pids.push(pid);
+    o["selected_policy_ids"] = std::move(pids);
+
+    Json steps = Json::array();
+    for (const auto& st : selected_steps) steps.push(st.toJson());
+    o["selected_steps"] = std::move(steps);
+
+    Json uncov = Json::array();
+    for (const auto& u : uncovered_pairs) uncov.push(u);
+    o["uncovered_pairs"] = std::move(uncov);
+    return o;
+}
+
+Json ObligationsVerifyResult::toJson() const {
+    Json o = Json::object();
+    o["protocol"]               = "reify.obligations/1";
+    o["value_scoring"]          = "none";
+    o["ok"]                     = ok;
+    if (!ok) {
+        o["error_code"]    = error_code;
+        o["error_message"] = error_message;
+    }
+    o["four_run_mode"]          = four_run_mode;
+    o["total_pairs"]            = total_pairs;
+    o["matched_count"]          = matched_count;
+    o["leak_detected_count"]    = leak_detected_count;
+    o["lost_distinction_count"] = lost_distinction_count;
+    o["unreachable_count"]      = unreachable_count;
+    o["retired_count"]          = retired_count;
+
+    Json parr = Json::array();
+    for (const auto& p : pairs) parr.push(p.toJson());
+    o["pairs"] = std::move(parr);
+
+    o["minimal_verification_set"] = minimal_verification_set.toJson();
+    return o;
+}
+
+// =========================================================================
+// Deterministic Greedy Set-Cover (exact 128-bit integer ratio, lex tie-break)
+// =========================================================================
+GreedySetCoverResult ObligationsVerifier::solveGreedySetCover(
+    const std::vector<PairVerificationResult>& pairs,
+    const std::vector<SetCoverPolicyCost>& policies) {
+    GreedySetCoverResult res{};
+
+    // Build sorted policy cost map (cost >= 1)
+    std::map<std::string, uint64_t> policy_cost;
+    for (const auto& p : policies) {
+        policy_cost[p.policy_id] = std::max<uint64_t>(1ULL, p.cost);
+    }
+
+    // Active pairs (non-retired) and policy -> covered pair_ids
+    std::set<std::string> uncovered;
+    std::map<std::string, std::set<std::string>> policy_covers;
+
+    for (const auto& pr : pairs) {
+        if (pr.retired || !pr.separate_enabled) continue;
+        uncovered.insert(pr.pair_id);
+        for (const auto& cell : pr.cells) {
+            if (cell.status == MatrixCellStatus::Distinguishes) {
+                policy_covers[cell.policy_id].insert(pr.pair_id);
+                if (policy_cost.find(cell.policy_id) == policy_cost.end()) {
+                    policy_cost[cell.policy_id] = 1ULL;
+                }
+            }
+        }
+    }
+
+    res.total_active_pairs = static_cast<uint64_t>(uncovered.size());
+
+    std::set<std::string> selected_set;
+    while (!uncovered.empty()) {
+        bool        found_candidate = false;
+        std::string best_pid;
+        uint64_t    best_cost = 1ULL;
+        uint64_t    best_gain = 0ULL;
+        std::vector<std::string> best_newly_covered;
+
+        for (const auto& [pid, cost] : policy_cost) {
+            if (selected_set.count(pid) > 0u) continue;
+            const auto it = policy_covers.find(pid);
+            if (it == policy_covers.end() || it->second.empty()) continue;
+
+            std::vector<std::string> newly;
+            for (const auto& pair_id : it->second) {
+                if (uncovered.count(pair_id) > 0u) newly.push_back(pair_id);
+            }
+            if (newly.empty()) continue;
+
+            const uint64_t gain = static_cast<uint64_t>(newly.size());
+            bool better = false;
+            if (!found_candidate) {
+                better = true;
+            } else {
+                const __uint128_t lhs = static_cast<__uint128_t>(cost) * static_cast<__uint128_t>(best_gain);
+                const __uint128_t rhs = static_cast<__uint128_t>(best_cost) * static_cast<__uint128_t>(gain);
+                if (lhs < rhs) {
+                    better = true;
+                } else if (lhs == rhs && pid < best_pid) {
+                    // Exact ratio tie -> strict lexicographical tie-break on policy_id
+                    better = true;
+                }
+            }
+
+            if (better) {
+                found_candidate    = true;
+                best_pid           = pid;
+                best_cost          = cost;
+                best_gain          = gain;
+                best_newly_covered = std::move(newly);
+            }
+        }
+
+        if (!found_candidate) break;
+
+        selected_set.insert(best_pid);
+        for (const auto& pair_id : best_newly_covered) {
+            uncovered.erase(pair_id);
+        }
+        res.total_selected_cost += best_cost;
+        res.selected_policy_ids.push_back(best_pid);
+        res.selected_steps.push_back(SetCoverStep{best_pid, best_cost, std::move(best_newly_covered)});
+    }
+
+    for (const auto& u : uncovered) {
+        res.uncovered_pairs.push_back(u);
+    }
+    res.covered_pair_count      = res.total_active_pairs - static_cast<uint64_t>(res.uncovered_pairs.size());
+    res.all_obligations_covered = res.uncovered_pairs.empty();
+    return res;
+}
+
+// =========================================================================
+// Verify Canonical Pre-Collected Observations (2-run or 4-run)
+// =========================================================================
+ObligationsVerifyResult ObligationsVerifier::verifyCanonicalObservations(
+    const std::vector<CanonicalPairObservation>& observations,
+    const std::vector<SetCoverPolicyCost>& policies,
+    bool enforce_old_separation) {
+    ObligationsVerifyResult res{};
+    res.total_pairs = static_cast<uint64_t>(observations.size());
+
+    // Deterministic sorted policy IDs
+    std::vector<std::string> policy_ids;
+    policy_ids.reserve(policies.size());
+    for (const auto& p : policies) policy_ids.push_back(p.policy_id);
+    std::sort(policy_ids.begin(), policy_ids.end());
+    policy_ids.erase(std::unique(policy_ids.begin(), policy_ids.end()), policy_ids.end());
+
+    for (const auto& obs : observations) {
+        PairVerificationResult pr{};
+        pr.pair_id       = obs.pair_id;
+        pr.retired       = obs.retired;
+        pr.retired_reason = obs.retired_reason;
+        pr.four_run_mode = obs.four_run_mode;
+        if (obs.four_run_mode) res.four_run_mode = true;
+
+        if (obs.retired) {
+            pr.verdict = ObligationVerdict::Retired;
+            ++res.retired_count;
+            res.pairs.push_back(std::move(pr));
+            continue;
+        }
+
+        if (!obs.reachable) {
+            pr.reachable          = false;
+            pr.unreachable_reason = obs.unreachable_reason;
+            pr.verdict            = ObligationVerdict::Unreachable;
+            ++res.unreachable_count;
+            res.pairs.push_back(std::move(pr));
+            continue;
+        }
+
+        // 1. Evaluate `keep` (pre-reveal non-interference)
+        if (!obs.keep_a.empty() || !obs.keep_b.empty()) {
+            pr.keep_checked = true;
+            pr.leak_witness = findFirstChannelMapDiff(obs.keep_a, obs.keep_b);
+            pr.keep_ok      = !pr.leak_witness.found;
+        }
+
+        // 2. Evaluate `separate` across all policies (only when enabled on this pair)
+        pr.separate_enabled = obs.separate_enabled;
+        if (!obs.separate_enabled) {
+            pr.separate_checked = false;
+            pr.separate_ok      = true;
+        } else {
+            pr.separate_checked = true;
+            bool any_new_distinguishes = false;
+            bool any_old_distinguishes = false;
+
+            std::vector<std::string> eval_pids = policy_ids;
+            if (eval_pids.empty()) {
+                for (const auto& [pid, _] : obs.new_policy_traces) eval_pids.push_back(pid);
+                std::sort(eval_pids.begin(), eval_pids.end());
+            }
+
+            for (const auto& pid : eval_pids) {
+                MatrixCellResult cell{};
+                cell.pair_id          = obs.pair_id;
+                cell.policy_id        = pid;
+                cell.four_run_checked = obs.four_run_mode;
+
+                const auto nit = obs.new_policy_traces.find(pid);
+                if (nit == obs.new_policy_traces.end()) {
+                    cell.status = MatrixCellStatus::Unverified;
+                } else if (!nit->second.applicable) {
+                    cell.status = MatrixCellStatus::Inapplicable;
+                } else {
+                    cell.witness = findFirstChannelMapDiff(nit->second.trace_a, nit->second.trace_b);
+                    if (cell.witness.found) {
+                        cell.status = MatrixCellStatus::Distinguishes;
+                        any_new_distinguishes = true;
+                        pr.distinguishing_policies.push_back(pid);
+                    } else {
+                        cell.status = MatrixCellStatus::Identical;
+                    }
+                }
+
+                if (obs.four_run_mode) {
+                    const auto oit = obs.old_policy_traces.find(pid);
+                    if (oit == obs.old_policy_traces.end()) {
+                        cell.old_status = MatrixCellStatus::Unverified;
+                    } else if (!oit->second.applicable) {
+                        cell.old_status = MatrixCellStatus::Inapplicable;
+                    } else {
+                        cell.old_witness = findFirstChannelMapDiff(oit->second.trace_a, oit->second.trace_b);
+                        if (cell.old_witness.found) {
+                            cell.old_status = MatrixCellStatus::Distinguishes;
+                            any_old_distinguishes = true;
+                        } else {
+                            cell.old_status = MatrixCellStatus::Identical;
+                        }
+                    }
+                    if (cell.old_status == MatrixCellStatus::Distinguishes &&
+                        cell.status != MatrixCellStatus::Distinguishes) {
+                        cell.regression_lost_in_new = true;
+                    }
+                }
+
+                pr.cells.push_back(std::move(cell));
+            }
+
+            pr.separate_ok = any_new_distinguishes &&
+                             (!obs.four_run_mode || !enforce_old_separation || any_old_distinguishes);
+            if (obs.four_run_mode && any_old_distinguishes && !any_new_distinguishes) {
+                pr.cross_version_regression = true;
+            }
+        }
+
+        if (!pr.keep_ok) {
+            pr.verdict = ObligationVerdict::LeakDetected;
+            ++res.leak_detected_count;
+            if (!pr.separate_ok) ++res.lost_distinction_count;
+        } else if (!pr.separate_ok) {
+            pr.verdict = ObligationVerdict::LostDistinction;
+            ++res.lost_distinction_count;
+        } else {
+            pr.verdict = ObligationVerdict::Matched;
+            ++res.matched_count;
+        }
+
+        res.pairs.push_back(std::move(pr));
+    }
+
+    res.minimal_verification_set = solveGreedySetCover(res.pairs, policies);
+    res.ok = (res.leak_detected_count == 0ULL &&
+              res.lost_distinction_count == 0ULL &&
+              res.unreachable_count == 0ULL);
+    if (!res.ok) {
+        if (res.leak_detected_count > 0ULL) res.error_code = "LEAK_DETECTED";
+        else if (res.lost_distinction_count > 0ULL) res.error_code = "LOST_DISTINCTION";
+        else res.error_code = "UNREACHABLE_SAVE_PAIR";
+        res.error_message = "Obligation verification detected contract violation(s)";
+    }
+    return res;
+}
+
+// =========================================================================
+// Real ABI v3 Plugin Verifier (2-run and 4-run save+migrate)
+// =========================================================================
+ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
+    const GamePlugin& new_plugin,
+    const GamePlugin* old_plugin,
+    const std::vector<ObligationPairSpec>& pairs,
+    const std::vector<FollowUpPolicySpec>& policies,
+    const ObligationsRunOptions& opts) {
+    if (!new_plugin.loaded()) {
+        ObligationsVerifyResult err{};
+        err.ok            = false;
+        err.error_code    = "PLUGIN_NOT_LOADED";
+        err.error_message = "ObligationsVerifier::verifyPlugins requires a loaded new_plugin";
+        return err;
+    }
+
+    const bool four_run = (old_plugin != nullptr && old_plugin->loaded());
+
+    std::map<std::string, const FollowUpPolicySpec*> policy_map;
+    std::vector<SetCoverPolicyCost> policy_costs;
+    for (const auto& p : policies) {
+        policy_map[p.policy_id] = &p;
+        policy_costs.push_back(SetCoverPolicyCost{p.policy_id, std::max<uint64_t>(1ULL, p.cost)});
+    }
+
+    std::vector<CanonicalPairObservation> observations;
+    observations.reserve(pairs.size());
+
+    for (const auto& pair : pairs) {
+        CanonicalPairObservation obs{};
+        obs.pair_id       = pair.pair_id;
+        obs.retired       = pair.retired;
+        obs.retired_reason = pair.retired_reason;
+        obs.four_run_mode = four_run;
+
+        if (pair.retired) {
+            observations.push_back(std::move(obs));
+            continue;
+        }
+
+        uint32_t hist_ticks = pair.history_ticks;
+        if (hist_ticks == 0u) {
+            hist_ticks = std::max(pair.history_a.header.tick_count, pair.history_b.header.tick_count);
+            for (const auto& ev : pair.history_a.events) {
+                if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
+            }
+            for (const auto& ev : pair.history_b.events) {
+                if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
+            }
+            if (hist_ticks == 0u) hist_ticks = 1u;
+        }
+
+        const uint64_t seed_a = pair.override_seed ? pair.seed : pair.history_a.header.seed;
+        const uint64_t seed_b = pair.override_seed ? pair.seed : pair.history_b.header.seed;
+
+        AlignedStateBuffer old_state_a, old_state_b;
+        AeStepSummaryV3    old_sum_a{}, old_sum_b{};
+        AlignedStateBuffer new_state_a, new_state_b;
+        AeStepSummaryV3    new_sum_a{}, new_sum_b{};
+
+        std::string err_msg;
+        if (four_run) {
+            if (!executeHistoryToCheckpoint(*old_plugin, pair.history_a, seed_a, hist_ticks, opts,
+                                            old_state_a, old_sum_a, err_msg) ||
+                !executeHistoryToCheckpoint(*old_plugin, pair.history_b, seed_b, hist_ticks, opts,
+                                            old_state_b, old_sum_b, err_msg)) {
+                obs.reachable          = false;
+                obs.unreachable_reason = "old_plugin " + err_msg;
+                observations.push_back(std::move(obs));
+                continue;
+            }
+
+            // Save on old_plugin, then load/migrate atomically onto new_plugin
+            const uint32_t save_cap = static_cast<uint32_t>(
+                std::max<size_t>(old_plugin->stateBytes(), new_plugin.stateBytes()) * 4u + 4096u);
+            std::vector<uint8_t> blob_a(save_cap, 0u);
+            std::vector<uint8_t> blob_b(save_cap, 0u);
+            uint32_t len_a = 0u, len_b = 0u;
+            const int sa_rc = old_plugin->saveStateV3(old_state_a.data(), blob_a.data(), save_cap, &len_a);
+            const int sb_rc = old_plugin->saveStateV3(old_state_b.data(), blob_b.data(), save_cap, &len_b);
+            if (sa_rc != AE_V3_OK || sb_rc != AE_V3_OK) {
+                old_plugin->destroyV3(old_state_a.data());
+                old_plugin->destroyV3(old_state_b.data());
+                obs.reachable          = false;
+                obs.unreachable_reason = "old_plugin saveStateV3 failed (rc_a=" + std::to_string(sa_rc) +
+                                         ", rc_b=" + std::to_string(sb_rc) + ")";
+                observations.push_back(std::move(obs));
+                continue;
+            }
+
+            new_state_a.resize(new_plugin.stateBytes(), new_plugin.stateAlign());
+            new_state_b.resize(new_plugin.stateBytes(), new_plugin.stateAlign());
+            const int ca = new_plugin.createV3(seed_a,
+                                               opts.config_bytes.empty() ? nullptr : opts.config_bytes.data(),
+                                               static_cast<uint32_t>(opts.config_bytes.size()),
+                                               opts.data_pack_bytes.empty() ? nullptr : opts.data_pack_bytes.data(),
+                                               static_cast<uint32_t>(opts.data_pack_bytes.size()),
+                                               new_state_a.data());
+            const int cb = new_plugin.createV3(seed_b,
+                                               opts.config_bytes.empty() ? nullptr : opts.config_bytes.data(),
+                                               static_cast<uint32_t>(opts.config_bytes.size()),
+                                               opts.data_pack_bytes.empty() ? nullptr : opts.data_pack_bytes.data(),
+                                               static_cast<uint32_t>(opts.data_pack_bytes.size()),
+                                               new_state_b.data());
+            if (ca != AE_V3_OK || cb != AE_V3_OK) {
+                old_plugin->destroyV3(old_state_a.data());
+                old_plugin->destroyV3(old_state_b.data());
+                obs.reachable          = false;
+                obs.unreachable_reason = "new_plugin createV3 failed prior to migration";
+                observations.push_back(std::move(obs));
+                continue;
+            }
+
+            const uint32_t from_ver = old_plugin->stateSchemaVersion();
+            const int ma = new_plugin.loadOrMigrateV3Atomic(new_state_a.data(), from_ver, blob_a.data(), len_a);
+            const int mb = new_plugin.loadOrMigrateV3Atomic(new_state_b.data(), from_ver, blob_b.data(), len_b);
+            if (ma != AE_V3_OK || mb != AE_V3_OK) {
+                old_plugin->destroyV3(old_state_a.data());
+                old_plugin->destroyV3(old_state_b.data());
+                new_plugin.destroyV3(new_state_a.data());
+                new_plugin.destroyV3(new_state_b.data());
+                obs.reachable          = false;
+                obs.unreachable_reason = "new_plugin loadOrMigrateV3Atomic failed (rc_a=" + std::to_string(ma) +
+                                         ", rc_b=" + std::to_string(mb) + ")";
+                observations.push_back(std::move(obs));
+                continue;
+            }
+            new_sum_a = old_sum_a;
+            new_sum_b = old_sum_b;
+        } else {
+            if (!executeHistoryToCheckpoint(new_plugin, pair.history_a, seed_a, hist_ticks, opts,
+                                            new_state_a, new_sum_a, err_msg) ||
+                !executeHistoryToCheckpoint(new_plugin, pair.history_b, seed_b, hist_ticks, opts,
+                                            new_state_b, new_sum_b, err_msg)) {
+                obs.reachable          = false;
+                obs.unreachable_reason = "new_plugin " + err_msg;
+                observations.push_back(std::move(obs));
+                continue;
+            }
+        }
+
+        obs.separate_enabled = pair.separate.enabled;
+
+        // Evaluate `keep` on new_plugin
+        if (pair.keep.enabled) {
+            std::vector<ProjectionChannelKind> kch = pair.keep.channels;
+            if (kch.empty()) kch = {ProjectionChannelKind::PublicView};
+            bool app_a = true, app_b = true;
+            std::string keep_err_a, keep_err_b;
+            const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
+                                                        pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
+                                                        kch, pair.keep.state_mask, obs.keep_a, app_a, &keep_err_a);
+            const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
+                                                        pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
+                                                        kch, pair.keep.state_mask, obs.keep_b, app_b, &keep_err_b);
+            if (!ok_a || !ok_b) {
+                if (four_run) {
+                    old_plugin->destroyV3(old_state_a.data());
+                    old_plugin->destroyV3(old_state_b.data());
+                }
+                new_plugin.destroyV3(new_state_a.data());
+                new_plugin.destroyV3(new_state_b.data());
+                obs.reachable          = false;
+                obs.unreachable_reason = "keep execution failed (" +
+                    (!ok_a ? ("branch_a: " + keep_err_a) : std::string()) +
+                    (!ok_a && !ok_b ? "; " : "") +
+                    (!ok_b ? ("branch_b: " + keep_err_b) : std::string()) + ")";
+                observations.push_back(std::move(obs));
+                continue;
+            }
+        }
+
+        // Evaluate `separate` policies
+        if (pair.separate.enabled) {
+            std::vector<ProjectionChannelKind> sch = pair.separate.channels;
+            if (sch.empty()) {
+                sch = {ProjectionChannelKind::PublicView, ProjectionChannelKind::StateMask,
+                       ProjectionChannelKind::FrameDraw, ProjectionChannelKind::AudioPcm};
+            }
+
+            std::vector<std::string> pids = pair.separate.candidate_policy_ids;
+            if (pids.empty()) {
+                for (const auto& p : policies) pids.push_back(p.policy_id);
+            }
+
+            for (const auto& pid : pids) {
+                const auto pit = policy_map.find(pid);
+                if (pit == policy_map.end()) continue;
+                const FollowUpPolicySpec& pol = *pit->second;
+                const uint32_t horizon = (pol.max_ticks > 0u) ? pol.max_ticks : pair.separate.horizon_ticks;
+
+                CanonicalPairObservation::PolicyTrace new_pt{};
+                bool app_a = true, app_b = true;
+                const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
+                                                            pol.tape, horizon, false,
+                                                            sch, pair.separate.state_mask, new_pt.trace_a, app_a);
+                const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
+                                                            pol.tape, horizon, false,
+                                                            sch, pair.separate.state_mask, new_pt.trace_b, app_b);
+                new_pt.applicable = ok_a && ok_b && app_a && app_b;
+                obs.new_policy_traces[pid] = std::move(new_pt);
+
+                if (four_run) {
+                    CanonicalPairObservation::PolicyTrace old_pt{};
+                    bool oapp_a = true, oapp_b = true;
+                    const bool ook_a = runFollowUpFromCheckpoint(*old_plugin, old_state_a, old_sum_a,
+                                                                 pol.tape, horizon, false,
+                                                                 sch, pair.separate.state_mask, old_pt.trace_a, oapp_a);
+                    const bool ook_b = runFollowUpFromCheckpoint(*old_plugin, old_state_b, old_sum_b,
+                                                                 pol.tape, horizon, false,
+                                                                 sch, pair.separate.state_mask, old_pt.trace_b, oapp_b);
+                    old_pt.applicable = ook_a && ook_b && oapp_a && oapp_b;
+                    obs.old_policy_traces[pid] = std::move(old_pt);
+                }
+            }
+        }
+
+        if (four_run) {
+            old_plugin->destroyV3(old_state_a.data());
+            old_plugin->destroyV3(old_state_b.data());
+        }
+        new_plugin.destroyV3(new_state_a.data());
+        new_plugin.destroyV3(new_state_b.data());
+
+        observations.push_back(std::move(obs));
+    }
+
+    return verifyCanonicalObservations(observations, policy_costs, opts.enforce_old_separation);
+}
+
+// =========================================================================
+// Declarative JSON Spec (`reify.obligations_spec/1`)
+// =========================================================================
+ObligationsVerifyResult ObligationsVerifier::verifyJsonSpec(
+    const Json& spec,
+    const GamePlugin* /*cli_new_plugin*/,
+    const GamePlugin* /*cli_old_plugin*/) {
+    if (!spec.isObject()) {
+        throw std::runtime_error("obligations: spec root must be a JSON object");
+    }
+
+    std::vector<SetCoverPolicyCost> policy_costs;
+    if (spec.has("policies") && spec.at("policies").isArray()) {
+        for (const auto& p : spec.at("policies").asArray()) {
+            const std::string pid = p.at("policy_id").asString();
+            const uint64_t cost   = p.has("cost") ? std::max<uint64_t>(1ULL, p.at("cost").asU64()) : 1ULL;
+            policy_costs.push_back(SetCoverPolicyCost{pid, cost});
+        }
+    }
+
+    if (!spec.has("pairs") || !spec.at("pairs").isArray()) {
+        throw std::runtime_error("obligations: spec requires 'pairs' array");
+    }
+
+    std::vector<CanonicalPairObservation> observations;
+    for (const auto& po : spec.at("pairs").asArray()) {
+        CanonicalPairObservation obs{};
+        obs.pair_id       = po.at("pair_id").asString();
+        obs.retired       = po.has("retired") ? po.at("retired").asBool() : false;
+        obs.retired_reason = po.has("retired_reason") ? po.at("retired_reason").asString() : std::string();
+        obs.reachable     = po.has("reachable") ? po.at("reachable").asBool() : true;
+        obs.unreachable_reason = po.has("unreachable_reason") ? po.at("unreachable_reason").asString() : std::string();
+        obs.four_run_mode    = po.has("four_run_mode") ? po.at("four_run_mode").asBool() : false;
+        obs.separate_enabled = po.has("separate_enabled") ? po.at("separate_enabled").asBool() : true;
+
+        if (po.has("keep_a")) obs.keep_a = parseChannelMapJson(po.at("keep_a"));
+        if (po.has("keep_b")) obs.keep_b = parseChannelMapJson(po.at("keep_b"));
+
+        auto parsePolicyTraces = [&](const char* key, std::map<std::string, CanonicalPairObservation::PolicyTrace>& dst) {
+            if (!po.has(key) || !po.at(key).isObject()) return;
+            for (const auto& [pid, pobj] : po.at(key).asObject()) {
+                CanonicalPairObservation::PolicyTrace pt{};
+                pt.applicable = pobj.has("applicable") ? pobj.at("applicable").asBool() : true;
+                if (pobj.has("trace_a")) pt.trace_a = parseChannelMapJson(pobj.at("trace_a"));
+                if (pobj.has("trace_b")) pt.trace_b = parseChannelMapJson(pobj.at("trace_b"));
+                dst[pid] = std::move(pt);
+            }
+        };
+
+        parsePolicyTraces("new_policy_traces", obs.new_policy_traces);
+        parsePolicyTraces("old_policy_traces", obs.old_policy_traces);
+        if (!obs.old_policy_traces.empty()) obs.four_run_mode = true;
+
+        observations.push_back(std::move(obs));
+    }
+
+    const bool enforce_old_sep = spec.has("enforce_old_separation") && spec.at("enforce_old_separation").asBool();
+    return verifyCanonicalObservations(observations, policy_costs, enforce_old_sep);
+}
+
+} // namespace ae::verify

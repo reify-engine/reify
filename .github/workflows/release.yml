@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag (select the matching tag ref to publish)'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.2.0'
       dry_run:
         description: 'Build, verify, and archive artifacts without publishing a GitHub Release'
         required: false
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 env:
-  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx"
+  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit"
   REIFY_RELAX_TIMING_GATES: "1"
 
 jobs:
@@ -290,6 +290,7 @@ jobs:
           grep -Fq "Reify $TAG ABI" "$base/my_game/verify.py"
           reify build --project "$base/my_game" --jobs 2
           python3 "$base/my_game/verify.py"
+          reify multiverse --synthetic-bench --variants 4 --universes 64 --ticks 16
 
       - name: Upload portable SDK artifact
         uses: actions/upload-artifact@v4
@@ -350,7 +351,7 @@ jobs:
             NOTES_ARGS=(--notes-file "RELEASE_NOTES_${TAG}.md")
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-dist/* --clobber
+            echo "Release ${TAG} already exists (preserving signed release assets); skipping clobber."
           else
             gh release create "${TAG}" --verify-tag \
               --title "Reify ${TAG} — Pure Deterministic C++23 Game Engine for AI Agents" \

@@ -36,6 +36,7 @@
           "audio_device",
           "rt_gfx",
           "vfx",
+          "jit",
           "core_abi",
           "sim_kernel",
           "geo_rig",

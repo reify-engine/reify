@@ -26,6 +26,10 @@
 #include "ae/gfx/t1_types.hpp"
 #endif
 
+#if defined(AE_CLI_HAS_ANIM)
+#include "ae/anim/kinematics.hpp"
+#endif
+
 #include <png.h>
 
 #include <algorithm>
@@ -1390,6 +1394,11 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             std::vector<std::array<float, 3>> extremities_world;
         };
         std::vector<MotionSampleInfo> sampleInfos(sampleCount);
+#if defined(AE_CLI_HAS_ANIM)
+        std::vector<ae::anim::PoseSequenceFrame> kinematicFrames;
+        kinematicFrames.reserve(sampleCount);
+        uint32_t kinematicBoneCount = 0u;
+#endif
         WorldAabb unionActorBox{};
 
         for (uint32_t k = 0u; k < sampleCount; ++k) {
@@ -1415,6 +1424,26 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
                                     transformPointCol4x4(inst.transform, skins[i].joint_positions_local[ji]));
                             }
                         }
+#if defined(AE_CLI_HAS_ANIM)
+                        ae::anim::PoseSequenceFrame kf{};
+                        kf.tick = info.tick;
+                        const uint32_t nb = static_cast<uint32_t>(std::min<size_t>(
+                            skins[i].joint_positions_local.size(), ae::motion::kMaxBones));
+                        kf.worldPose.count = nb;
+                        kf.localPose.count = nb;
+                        for (uint32_t bi = 0u; bi < nb; ++bi) {
+                            const auto wp = transformPointCol4x4(inst.transform, skins[i].joint_positions_local[bi]);
+                            kf.worldPose.pos[bi] = {wp[0], wp[1], wp[2]};
+                            if (bi < skins[i].bones.size()) {
+                                const auto& br = skins[i].bones[bi].real;
+                                kf.worldPose.rot[bi] = ae::anim::Quat::normalize({br[0], br[1], br[2], br[3]});
+                            } else {
+                                kf.worldPose.rot[bi] = ae::anim::Quat::identity();
+                            }
+                        }
+                        kinematicBoneCount = std::max(kinematicBoneCount, nb);
+                        kinematicFrames.push_back(kf);
+#endif
                     } else {
                         // Rigid moving body extremities: top center & bottom center
                         info.extremities_world.push_back(
@@ -1864,6 +1893,33 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         rep["auto_framing"]            = af;
         rep["samples"]                 = samplesArr;
         rep["tiles"]                   = tilesArr;
+#if defined(AE_CLI_HAS_ANIM)
+        if (!kinematicFrames.empty()) {
+            ae::anim::KinematicDiagnosticsConfig kdCfg{};
+            kdCfg.checkSupportPlane = true;
+            kdCfg.supportPlaneY = 0.0f;
+            kdCfg.checkWorldRotations = true;
+            const ae::anim::KinematicDiagnostics kd = ae::anim::measurePoseSequence(
+                kinematicFrames.data(), static_cast<uint32_t>(kinematicFrames.size()), kdCfg);
+            Json kdj = Json::object();
+            kdj["read_only"]                     = true;
+            kdj["frame_count"]                   = static_cast<int64_t>(kd.frameCount);
+            kdj["bone_count"]                    = static_cast<int64_t>(kinematicBoneCount);
+            kdj["socket_sample_count"]           = static_cast<int64_t>(kd.activeSocketSamples);
+            kdj["joint_limit_sample_count"]      = static_cast<int64_t>(kd.jointLimitSamples);
+            // Never emit deceptive 0.0 when sample_count == 0; output JSON null honestly.
+            kdj["max_socket_gap_mm"]             = (kd.activeSocketSamples > 0u)
+                                                       ? Json(round4(static_cast<double>(kd.max_socket_gap_mm)))
+                                                       : Json();
+            kdj["max_joint_limit_excess_rad"]    = (kd.jointLimitSamples > 0u)
+                                                       ? Json(round4(static_cast<double>(kd.max_joint_limit_excess_rad)))
+                                                       : Json();
+            kdj["max_support_penetration_mm"]    = round4(static_cast<double>(kd.max_support_penetration_mm));
+            kdj["max_frame_snap_m_per_tick"]     = round4(static_cast<double>(kd.max_frame_snap_m_per_tick));
+            kdj["max_angular_snap_rad_per_tick"] = round4(static_cast<double>(kd.max_angular_snap_rad_per_tick));
+            rep["kinematic_diagnostics"]         = kdj;
+        }
+#endif
     }
 
     if (gpuShutdownStarted && gpuShutdownThread.joinable()) {

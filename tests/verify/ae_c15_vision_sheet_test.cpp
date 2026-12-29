@@ -666,6 +666,16 @@ int main(int argc, char** argv) {
     require(jMs.at("nan_inf_count").asInt() == 0, "NaN/Inf detected in motion-strip");
     require(jMs.at("validation_errors").asInt() == 0 && jMs.at("validation_warnings").asInt() == 0,
             "Vulkan validation errors/warnings in motion-strip");
+    // [Astra P1-9] sample_count == 0 kinematic metrics must report JSON null (never fake 0.0)!
+    require(jMs.has("kinematic_diagnostics"), "Motion-strip JSON must include kinematic_diagnostics");
+    {
+        const Json& kd = jMs.at("kinematic_diagnostics");
+        require(kd.at("socket_sample_count").asInt() == 0, "P1-9: expected socket_sample_count == 0");
+        require(kd.at("joint_limit_sample_count").asInt() == 0, "P1-9: expected joint_limit_sample_count == 0");
+        require(kd.at("max_socket_gap_mm").isNull(), "P1-9: max_socket_gap_mm must be JSON null when socket_sample_count == 0");
+        require(kd.at("max_joint_limit_excess_rad").isNull(),
+                "P1-9: max_joint_limit_excess_rad must be JSON null when joint_limit_sample_count == 0");
+    }
 
     const PngImage msPng = readPngRgb24(valMsDir / "motion_strip_sheet.png");
     require(msPng.width == 2048u && msPng.height == 1024u, "Motion-strip PNG must be 2048x1024");

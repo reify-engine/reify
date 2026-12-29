@@ -16,6 +16,10 @@ add_library(ae_verify STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/scene_manifest.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/anomaly_scanner.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/scan_sheet_png.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/deadline_analyzer.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/obligations_verifier.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/affine_prover.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/spacetime_ledger.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/cli_registry.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/schemas.cpp"
 )
@@ -35,6 +39,11 @@ if(TARGET ae_sim)
   target_compile_definitions(ae_verify PUBLIC AE_VERIFY_HAS_SIM=1)
 endif()
 target_compile_options(ae_verify PRIVATE -Wall -Wextra -Werror -O2)
+set_source_files_properties(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/deadline_analyzer.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/obligations_verifier.cpp"
+  PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
+)
 target_compile_features(ae_verify PUBLIC cxx_std_23)
 target_compile_definitions(ae_verify PUBLIC
   AE_HAS_VERIFY=1
@@ -70,6 +79,11 @@ add_library(reify_cli_obj OBJECT
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/scan_gpu_radar.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/scan_explore_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/sweep_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/deadline_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/obligations_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/jit_multiverse_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/prove_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/query_causal_cli.cpp"
 )
 target_include_directories(reify_cli_obj PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -86,7 +100,27 @@ set_source_files_properties(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/scan_gpu_radar.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/scan_explore_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/sweep_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/deadline_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/obligations_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/jit_multiverse_cli.cpp"
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
+)
+set(_ae_v02_det_opts
+  -fno-fast-math
+  -ffp-contract=off
+  -fno-associative-math
+  -fno-reciprocal-math
+  -fno-unsafe-math-optimizations
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  list(APPEND _ae_v02_det_opts -mno-fma)
+endif()
+set_source_files_properties(
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/affine_prover.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/spacetime_ledger.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/prove_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/query_causal_cli.cpp"
+  PROPERTIES COMPILE_OPTIONS "${_ae_v02_det_opts}"
 )
 target_compile_definitions(reify_cli_obj PRIVATE
   REIFY_GIT_COMMIT="${REIFY_GIT_COMMIT}"
@@ -98,7 +132,7 @@ if(TARGET ae_sim)
 endif()
 target_compile_features(reify_cli_obj PRIVATE cxx_std_23)
 
-# Official Reify v0.1.0 deterministic headless CLI (`reify`)
+# Official Reify v0.2.0 deterministic headless CLI (`reify`)
 add_executable(reify $<TARGET_OBJECTS:reify_cli_obj>)
 target_link_libraries(reify PRIVATE ae_verify)
 add_dependencies(reify ae_plugin_worker)
@@ -122,8 +156,8 @@ install(TARGETS reify ae ae_plugin_worker
 if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO_ROOT)
   add_library(game_v3_full MODULE "${AE_REPO_ROOT}/tests/e5_verify/plugins/game_v3_full.cpp")
   target_link_libraries(game_v3_full PRIVATE ae_core)
+  ae_apply_det_flags(game_v3_full)
   target_compile_options(game_v3_full PRIVATE -Wall -Wextra -Werror -O2)
-  target_compile_features(game_v3_full PRIVATE cxx_std_23)
   set_target_properties(game_v3_full PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     PREFIX "lib"
@@ -132,8 +166,8 @@ if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO
   add_library(game_v3_paused_queue MODULE "${AE_REPO_ROOT}/tests/e5_verify/plugins/game_v3_full.cpp")
   target_link_libraries(game_v3_paused_queue PRIVATE ae_core)
   target_compile_definitions(game_v3_paused_queue PRIVATE TEST_V3_NO_PAUSED_CALLBACK=1)
+  ae_apply_det_flags(game_v3_paused_queue)
   target_compile_options(game_v3_paused_queue PRIVATE -Wall -Wextra -Werror -O2)
-  target_compile_features(game_v3_paused_queue PRIVATE cxx_std_23)
   set_target_properties(game_v3_paused_queue PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     PREFIX "lib"
@@ -511,6 +545,46 @@ if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO
     endif()
   endfunction()
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_purity_lane4b_test)
+
+  # Stage 1 Worker B (v0.2): cut_desc_v1.h + `reify deadline` + `reify obligations` exit-gate suite
+  function(_ae_register_v02_cut_deadline_obligations_test)
+    if(TARGET ae_verify AND TARGET ae_anim AND TARGET reify AND TARGET game_v3_full)
+      add_executable(ae_v02_cut_deadline_obligations_test
+        "${AE_REPO_ROOT}/tests/verify/ae_v02_cut_deadline_obligations_test.cpp"
+      )
+      target_link_libraries(ae_v02_cut_deadline_obligations_test PRIVATE ae_verify ae_anim ae_core)
+      ae_apply_det_flags(ae_v02_cut_deadline_obligations_test)
+      target_compile_options(ae_v02_cut_deadline_obligations_test PRIVATE -Wall -Wextra -Werror -O2)
+      target_compile_features(ae_v02_cut_deadline_obligations_test PRIVATE cxx_std_23)
+      add_dependencies(ae_v02_cut_deadline_obligations_test reify game_v3_full)
+      set_target_properties(ae_v02_cut_deadline_obligations_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+      )
+      add_test(NAME ae_v02_cut_deadline_obligations_test
+        COMMAND ae_v02_cut_deadline_obligations_test
+          "$<TARGET_FILE:reify>"
+          "$<TARGET_FILE:game_v3_full>"
+          "${AE_REPO_ROOT}"
+          "${CMAKE_C_COMPILER}"
+          "${CMAKE_CXX_COMPILER}"
+      )
+    endif()
+  endfunction()
+  cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_v02_cut_deadline_obligations_test)
+
+  # Stage 1 Worker D (v0.2): ULP Affine Continuous Interval Prover (`reify prove`) &
+  # Algebraic Spacetime Columnar Ledger (`reify query-causal`)
+  add_executable(ae_v02_prove_ledger_test "${AE_REPO_ROOT}/tests/verify/ae_v02_prove_ledger_test.cpp")
+  target_link_libraries(ae_v02_prove_ledger_test PRIVATE ae_verify)
+  ae_apply_det_flags(ae_v02_prove_ledger_test)
+  target_compile_options(ae_v02_prove_ledger_test PRIVATE -Werror -O2)
+  add_dependencies(ae_v02_prove_ledger_test reify)
+  set_target_properties(ae_v02_prove_ledger_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  )
+  add_test(NAME ae_v02_prove_ledger_test
+    COMMAND ae_v02_prove_ledger_test "$<TARGET_FILE:reify>"
+  )
 endif()
 
 if(DEFINED AE_REPO_ROOT AND EXISTS "${AE_REPO_ROOT}/tests/r2_runtime/register_r2a_tests.cmake")

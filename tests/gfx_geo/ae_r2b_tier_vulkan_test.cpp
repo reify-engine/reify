@@ -669,10 +669,10 @@ PrebuiltSceneCpu build_cpu_scene(const std::string& font_path) {
 
     // Build UTF-8 Hangul MSDF Font Atlas
     const std::vector<std::string> ui_strings = {
-        "Reify v0.1.0 · T1 래스터 (1080p)",
-        "Reify v0.1.0 · T2 메시릿 + Hi-Z VisBuf (1080p)",
-        "Reify v0.1.0 · T3 하이브리드 RT (1080p)",
-        "Reify v0.1.0 · T3 하이브리드 RT (1440p → 4K 업스케일)",
+        "Reify v0.2.0 · T1 래스터 (1080p)",
+        "Reify v0.2.0 · T2 메시릿 + Hi-Z VisBuf (1080p)",
+        "Reify v0.2.0 · T3 하이브리드 RT (1080p)",
+        "Reify v0.2.0 · T3 하이브리드 RT (1440p → 4K 업스케일)",
         "동일 64B 정점 · 동일 장면 표 · 동일 shade() · 100명 32본 GPU DQS",
         "RQ 그림자 · 반해상도 1-Bounce GI · 반투명/수면 · Froxel 볼륨 · 한글 MSDF UI"
     };
@@ -1502,9 +1502,9 @@ int main(int argc, char** argv) {
         };
 
         T1ReadbackData rb_t1{}, rb_t2{}, rb_t3{};
-        det_t1_ok      = run_det_3x(QualityTier::T1, 2u,  "Reify v0.1.0 · T1 래스터 (1080p)",              sha_t1,      nan_t1,      rb_t1);
-        det_t2_ok      = run_det_3x(QualityTier::T2, 4u,  "Reify v0.1.0 · T2 메시릿 + Hi-Z VisBuf (1080p)", sha_t2,      nan_t2,      rb_t2);
-        det_t3_1080_ok = run_det_3x(QualityTier::T3, 24u, "Reify v0.1.0 · T3 하이브리드 RT (1080p)",        sha_t3_1080, nan_t3_1080, rb_t3);
+        det_t1_ok      = run_det_3x(QualityTier::T1, 2u,  "Reify v0.2.0 · T1 래스터 (1080p)",              sha_t1,      nan_t1,      rb_t1);
+        det_t2_ok      = run_det_3x(QualityTier::T2, 4u,  "Reify v0.2.0 · T2 메시릿 + Hi-Z VisBuf (1080p)", sha_t2,      nan_t2,      rb_t2);
+        det_t3_1080_ok = run_det_3x(QualityTier::T3, 24u, "Reify v0.2.0 · T3 하이브리드 RT (1080p)",        sha_t3_1080, nan_t3_1080, rb_t3);
 
         // Compute T1 vs T2 exact parity (ObjectID, Depth RMSE, and RGB parity outside HUD area!)
         {
@@ -1637,7 +1637,7 @@ int main(int argc, char** argv) {
             T1FrameStats st{};
             for (uint32_t f = 0; f < 24u; ++f) {
                 record_high_density_frame(rec, sc, g, sc.hero_a, sc.hero_b, cam4k, 0u,
-                                          "Reify v0.1.0 · T3 하이브리드 RT (1440p → 4K 업스케일)", true, true);
+                                          "Reify v0.2.0 · T3 하이브리드 RT (1440p → 4K 업스케일)", true, true);
                 const bool last = (f + 1u == 24u);
                 T1ReadbackData* dst = last ? (r == 0 ? &rb_4k : (r == 1 ? &rb_4k_r1 : &rb_4k_r2)) : nullptr;
                 (void)renderer.render_frame(rec, last, false, st, dst);
@@ -1693,15 +1693,15 @@ int main(int argc, char** argv) {
     // =========================================================================
     const BenchSummary b_t2_1080 = run_tier_benchmark(
         sc, samples_dir, "T2_1080p", QualityTier::T2, 1920u, 1080u, 1920u, 1080u, bench_n,
-        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.1.0 · T2 메시릿 + Hi-Z VisBuf (1080p)");
+        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.2.0 · T2 메시릿 + Hi-Z VisBuf (1080p)");
 
     const BenchSummary b_t3_1080 = run_tier_benchmark(
         sc, samples_dir, "T3_1080p", QualityTier::T3, 1920u, 1080u, 1920u, 1080u, bench_n,
-        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.1.0 · T3 하이브리드 RT (1080p)");
+        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.2.0 · T3 하이브리드 RT (1080p)");
 
     const BenchSummary b_t3_4k = run_tier_benchmark(
         sc, samples_dir, "T3_1440p_to_4K", QualityTier::T3, 2560u, 1440u, 3840u, 2160u, bench_n,
-        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.1.0 · T3 하이브리드 RT (1440p → 4K 업스케일)");
+        hero_cam, sc.hero_a, sc.hero_b, "Reify v0.2.0 · T3 하이브리드 RT (1440p → 4K 업스케일)");
 
     // =========================================================================
     // Write METRICS.json

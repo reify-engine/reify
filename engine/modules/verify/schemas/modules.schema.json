@@ -39,6 +39,9 @@
         "gfx": [
           "core"
         ],
+        "jit": [
+          "core"
+        ],
         "physics": [
           "core"
         ],
@@ -79,7 +82,8 @@
       "const": [
         "audio_device",
         "rt_gfx",
-        "vfx"
+        "vfx",
+        "jit"
       ],
       "type": "array"
     },
@@ -87,9 +91,9 @@
       "const": "rt_gfx"
     },
     "version": {
-      "const": "0.1.0"
+      "const": "0.2.0"
     }
   },
-  "title": "Reify v0.1.0 Zero-Bloat Selective Module Registry",
+  "title": "Reify v0.2.0 Zero-Bloat Selective Module Registry",
   "type": "object"
 }

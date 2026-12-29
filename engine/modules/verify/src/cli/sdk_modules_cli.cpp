@@ -54,22 +54,23 @@ struct ModuleMeta {
 
 const std::vector<ModuleMeta>& canonicalModuleTable() {
     static const std::vector<ModuleMeta> kTable = {
-        {"core",         "canonical", {},                      {"Threads"}, {"abi_v3", "det_math", "xxh3_64", "lss2_save", "canonical_timeline", "thread_pool", "cow_arena"}},
+        {"core",         "canonical", {},                      {"Threads"}, {"abi_v3", "cut_desc_v1", "det_math", "xxh3_64", "lss2_save", "canonical_timeline", "thread_pool", "cow_arena"}},
         {"sim",          "canonical", {"core"},                {"Threads"}, {"branch_worlds", "spatial_grid", "los", "orca_crowd"}},
         {"physics",      "canonical", {"core"},                {"Threads"}, {"jolt_rigid_body", "mesh_collider", "recast_detour_navmesh", "contact_events"}},
         {"gfx",          "canonical", {"core"},                {"Threads", "PNG", "OpenSSL"}, {"t1_raster", "t2_visbuf", "t3_rtgi", "inspect_6ch", "vision_sheet", "shader_hot_swap"}},
         {"geo",          "canonical", {"core"},                {"Threads"}, {"geo_op_sdf", "dual_contour", "surf_program", "bc7_encoder", "gltf_importer", "ktx2_loader", "png_rgba8_loader", "atomic_asset_cache"}},
-        {"anim",         "canonical", {"core", "geo"},         {"Threads"}, {"dqs_skinning", "motion_64bone", "critical_spring", "fabrik_gait"}},
+        {"anim",         "canonical", {"core", "geo"},         {"Threads"}, {"dqs_skinning", "motion_64bone", "critical_spring", "fabrik_gait", "kinematics", "viscera"}},
         {"scene",        "canonical", {"core", "geo", "anim"}, {"Threads"}, {"scene_abi_v1", "ground_field"}},
         {"audio",        "canonical", {"core"},                {"Threads"}, {"dsp_synth", "acoustics_fdn", "room_er24", "realtime_mixer"}},
         {"world",        "canonical", {"core"},                {"Threads"}, {"aepak_v5", "chunk_streamer"}},
-        {"verify",       "canonical", {"core"},                {"Threads", "PNG"}, {"reify_cli", "schema_validator", "diff", "fuzzer", "gate", "fork_patch"}},
+        {"verify",       "canonical", {"core"},                {"Threads", "PNG"}, {"reify_cli", "schema_validator", "diff", "fuzzer", "gate", "fork_patch", "deadline", "obligations", "multiverse", "prove", "query_causal"}},
         {"ui",           "canonical", {"core"},                {"Threads"}, {"hangul_msdf", "ui_tree", "layout", "input_ui"}},
         {"platform",     "canonical", {"core"},                {"Threads"}, {"sdl3_window", "action_map", "ime"}},
         {"session",      "canonical", {"core"},                {"Threads"}, {"stepper_v3", "wal", "tape_v3", "input_fate", "hot_swap"}},
         {"audio_device", "optional",  {"core", "audio"},       {"Threads"}, {"miniaudio_48khz", "fake_sound", "audio_trace"}},
         {"rt_gfx",       "optional",  {},                      {"Threads", "Vulkan"}, {"vulkan_rt_pipeline"}},
-        {"vfx",          "optional",  {"core"},                {"Threads"}, {"simd_particles_100k", "catmull_rom_ribbons", "reversed_z_decals", "wboit_translucency", "why_invisible_vfx"}}
+        {"vfx",          "optional",  {"core"},                {"Threads"}, {"simd_particles_100k", "catmull_rom_ribbons", "reversed_z_decals", "wboit_translucency", "why_invisible_vfx"}},
+        {"jit",          "optional",  {"core"},                {"Threads"}, {"reify_ir_v1", "wavefront_simd", "slack_budget", "x86_64_avx2", "arm64_neon_map_jit"}}
     };
     return kTable;
 }

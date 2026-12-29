@@ -2,7 +2,7 @@
 # Zero-bloat selective module factory (cmake/ae_factory.cmake) + single pinned third-party registry (cmake/ae_third_party.cmake).
 # Strict dependency rule: engine/ and root CMakeLists.txt NEVER hardcode or reverse-reference games/.
 cmake_minimum_required(VERSION 3.24)
-project(Reify VERSION 0.1.0 LANGUAGES C CXX)
+project(Reify VERSION 0.2.0 LANGUAGES C CXX)
 
 if(APPLE)
   enable_language(OBJCXX)
@@ -260,6 +260,18 @@ if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_gfx AND NOT APPLE)
     if(TARGET ae)
       target_link_libraries(ae PRIVATE ae_anim)
     endif()
+  endif()
+endif()
+
+# Wire deterministic silicon JIT compiler & Reify-Wavefront (`reify multiverse`) into CLI when ae_jit is active
+if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_jit)
+  target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_JIT=1)
+  target_include_directories(reify_cli_obj PRIVATE
+    "${AE_MODULES_ROOT}/jit/include"
+  )
+  target_link_libraries(reify PRIVATE ae_jit)
+  if(TARGET ae)
+    target_link_libraries(ae PRIVATE ae_jit)
   endif()
 endif()
 
@@ -554,6 +566,27 @@ if(AE_BUILD_TESTS)
       target_compile_options(ae_c02_sdk_doc_6_5_compile_test PRIVATE -Wall -Wextra -Werror -O2)
       set_target_properties(ae_c02_sdk_doc_6_5_compile_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
       add_test(NAME ae_c02_sdk_doc_6_5_compile_test COMMAND ae_c02_sdk_doc_6_5_compile_test)
+    endif()
+  endif()
+
+  if(TARGET ae_jit)
+    add_executable(ae_v02_jit_wavefront_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/jit/ae_v02_jit_wavefront_test.cpp")
+    ae_apply_det_flags(ae_v02_jit_wavefront_test)
+    if(NOT MSVC)
+      target_compile_options(ae_v02_jit_wavefront_test PRIVATE -Werror -Wno-unused-parameter)
+    endif()
+    target_link_libraries(ae_v02_jit_wavefront_test PRIVATE ae_jit ae_core)
+    set_target_properties(ae_v02_jit_wavefront_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    if(TARGET reify)
+      target_compile_definitions(ae_v02_jit_wavefront_test PRIVATE AE_JIT_TEST_HAS_CLI=1)
+      add_dependencies(ae_v02_jit_wavefront_test reify)
+      add_test(NAME ae_v02_jit_wavefront_test
+        COMMAND ae_v02_jit_wavefront_test "$<TARGET_FILE:reify>"
+      )
+    else()
+      add_test(NAME ae_v02_jit_wavefront_test COMMAND ae_v02_jit_wavefront_test)
     endif()
   endif()
 
@@ -933,7 +966,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
 
   # Generate platform-specific SUPPORTED_MODULES.json & SUPPORTED_MODULES.md (0 host paths)
-  set(_all_known_mods core sim physics gfx geo anim scene audio world verify ui platform session audio_device rt_gfx vfx)
+  set(_all_known_mods core sim physics gfx geo anim scene audio world verify ui platform session audio_device rt_gfx vfx jit)
   set(_sm_entries_json "")
   set(_sm_md_rows "")
   set(_sm_idx 0)
@@ -945,7 +978,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       set(_km_inst "false")
       set(_km_inst_md "no")
     endif()
-    if(_km STREQUAL "audio_device" OR _km STREQUAL "rt_gfx" OR _km STREQUAL "vfx")
+    if(_km STREQUAL "audio_device" OR _km STREQUAL "rt_gfx" OR _km STREQUAL "vfx" OR _km STREQUAL "jit")
       set(_km_tier "optional")
     else()
       set(_km_tier "canonical")
@@ -1034,13 +1067,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   )
 
   # Install authoritative AI-only SDK docs & unmeasured boundaries (0 host paths)
-  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.1.0.md)
+  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.2.0.md)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}")
       install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}"
         DESTINATION "docs"
       )
     endif()
   endforeach()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md"
+      DESTINATION "docs"
+    )
+  endif()
 
   # Install all authoritative JSON Schemas (`schemas/*.schema.json` + `abi.layout.json`)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/modules/verify/schemas")
