@@ -8,7 +8,8 @@ Reify is a native C23/C++23 deterministic game engine designed to execute, fuzz,
 
 | Version | Security Support | ABI Contract |
 |---|---|---|
-| `0.1.x` | **Supported** (active fixes) | Frozen `ABI v3` (`0x2aef63a7477ad85e`) / `Scene ABI` (`0xdd55abc5503b9d68`) |
+| `0.2.x` | **Supported** (active fixes) | Frozen `ABI v3` (`0x2aef63a7477ad85e`) / `Scene ABI` (`0xdd55abc5503b9d68`) / `cut_desc_v1` (`0x00b785ba8dc37f7a`) |
+| `0.1.x` | Security fixes only (upgrade to `0.2.x`) | Frozen `ABI v3` (`0x2aef63a7477ad85e`) / `Scene ABI` (`0xdd55abc5503b9d68`) |
 | `< 0.1.0` | End of life (unsupported) | Pre-freeze legacy revisions |
 
 ---
@@ -54,4 +55,4 @@ Instead, report vulnerabilities privately through **GitHub Security Advisories**
 ### Response Targets
 - **Acknowledgement**: Within **3 business days**.
 - **Triage & Severity Classification**: Within **7 business days**.
-- **Fix & Coordinated Disclosure**: Patches for P0 memory safety or gate-integrity bypasses are prioritized for immediate `0.1.x` release along with a permanent regression test in CTest (ASan+UBSan verified). We coordinate disclosure timing with reporters and credit researchers upon request.
+- **Fix & Coordinated Disclosure**: Patches for P0 memory safety or gate-integrity bypasses are prioritized for immediate `0.2.x` release along with a permanent regression test in CTest (ASan+UBSan verified). We coordinate disclosure timing with reporters and credit researchers upon request.

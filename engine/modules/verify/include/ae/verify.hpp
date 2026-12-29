@@ -14,7 +14,7 @@
 namespace ae {
 
 #ifndef REIFY_VERSION_STRING
-#define REIFY_VERSION_STRING "0.1.0"
+#define REIFY_VERSION_STRING "0.2.0"
 #endif
 inline constexpr const char* kReifyVersionString = REIFY_VERSION_STRING;
 

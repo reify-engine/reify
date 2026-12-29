@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI Lint: Enforce 0 libm transcendental calls in engine/modules/{core,sim,anim,audio,scene,ui,geo,vfx}.
+# CI Lint: Enforce 0 libm transcendental calls in engine/modules/{core,sim,anim,audio,scene,ui,geo,vfx,jit}.
 # Strips C/C++ comments and string literals before scanning the full token stream (catching multiline calls).
 set -euo pipefail
 
@@ -13,6 +13,7 @@ TARGETS=(
   "${ROOT_DIR}/engine/modules/ui"
   "${ROOT_DIR}/engine/modules/geo"
   "${ROOT_DIR}/engine/modules/vfx"
+  "${ROOT_DIR}/engine/modules/jit"
 )
 
 python3 - "${TARGETS[@]}" <<'PY'
@@ -107,5 +108,5 @@ if violations:
         print(f"  {path}:{lineno}: {tok}  -->  {src_line}", file=sys.stderr)
     sys.exit(1)
 
-print(f"[lint_det_math] PASS: 0 libm transcendental calls across {scanned_files} files in engine/modules/{{core,sim,anim,audio,scene,ui,geo,vfx}}.")
+print(f"[lint_det_math] PASS: 0 libm transcendental calls across {scanned_files} files in engine/modules/{{core,sim,anim,audio,scene,ui,geo,vfx,jit}}.")
 PY

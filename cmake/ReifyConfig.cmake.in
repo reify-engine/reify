@@ -83,7 +83,7 @@ endif()
 
 # Component-isolated system dependency discovery:
 #   - `core` (and `sim`, `geo`, `anim`, `scene`, `audio`, `audio_device`, `world`, `ui`,
-#     `session`, `physics`, `platform`) require ONLY Threads — ZERO Vulkan, Shaderc, PNG,
+#     `session`, `physics`, `platform`, `jit`) require ONLY Threads — ZERO Vulkan, Shaderc, PNG,
 #     OpenSSL, SDL3, or Jolt external package probes!
 #   - `verify` requires PNG.
 #   - `gfx` requires PNG, OpenSSL, and (on non-Apple) Vulkan.
@@ -168,7 +168,7 @@ if(TARGET Reify::ae_ui)
 endif()
 
 # Provide short `Reify::<mod>` and unscoped/legacy compatibility targets for installed modules
-foreach(_mod core sim physics gfx geo anim scene audio audio_device world verify ui platform session rt_gfx vfx)
+foreach(_mod core sim physics gfx geo anim scene audio audio_device world verify ui platform session rt_gfx vfx jit)
   set(_mod_tgt "ae_${_mod}")
   if(TARGET "Reify::${_mod_tgt}")
     if(NOT TARGET "Reify::${_mod}")

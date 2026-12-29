@@ -282,7 +282,9 @@ int main(int argc, char** argv) {
     const std::string cxx_compiler = argv[7];
 
     const bool is_sanitizer = (AE_C17_IS_SANITIZER != 0);
-    const double budget_mult = (is_sanitizer || std::getenv("REIFY_RELAX_TIMING_GATES")) ? 10.0 : 1.0;
+    // Combined ASan+UBSan across 16 modules + Vulkan ICD init adds ~4.3x wall-clock overhead;
+    // Release builds strictly enforce 1.0x (200 ms / 500 ms) hard budgets.
+    const double budget_mult = is_sanitizer ? 6.0 : 1.0;
 
     const fs::path work_root = fs::temp_directory_path() /
         ("ae_c17_fork_patch_" + std::to_string(static_cast<unsigned long long>(::getpid())));

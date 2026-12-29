@@ -156,8 +156,8 @@ for i in "${!MACH_O_FILES[@]}"; do
   if [[ "$kind" == "exec" ]]; then
     codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$bin"
     codesign --verify --deep --strict --verbose=2 "$bin"
-    if ! codesign -d --entitlements - --xml "$bin" 2>/dev/null | python3 -c 'import plistlib, sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.cs.disable-library-validation") is not True)'; then
-      echo "[sign_macos_release] ERROR: Missing disable-library-validation entitlement on $bin" >&2
+    if ! codesign -d --entitlements - --xml "$bin" 2>/dev/null | python3 -c 'import plistlib, sys; d=plistlib.loads(sys.stdin.buffer.read()); sys.exit(not (d.get("com.apple.security.cs.disable-library-validation") is True and d.get("com.apple.security.cs.allow-jit") is True))'; then
+      echo "[sign_macos_release] ERROR: Missing disable-library-validation or allow-jit entitlement on $bin" >&2
       exit 1
     fi
   else

@@ -831,7 +831,7 @@ Json buildAllSchemas() {
         "type": "string",
         "enum": [
           "core", "sim", "physics", "gfx", "geo", "anim", "scene", "audio", "world", "verify",
-          "ui", "platform", "session", "audio_device", "rt_gfx", "vfx",
+          "ui", "platform", "session", "audio_device", "rt_gfx", "vfx", "jit",
           "core_abi", "sim_kernel", "geo_rig", "motion_ik", "render_cpu_ref", "audio_dsp", "hud_layout", "verify_fuzz", "gate_v1"
         ]
       }
@@ -1135,7 +1135,7 @@ Json buildAllSchemas() {
     // 6. modules.schema.json (Reify selective-link module registry)
     schemas["modules.schema.json"] = Json::parse(R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Reify v0.1.0 Zero-Bloat Selective Module Registry",
+  "title": "Reify v0.2.0 Zero-Bloat Selective Module Registry",
   "type": "object",
   "properties": {
     "engine": {"const": "Reify"},
@@ -1146,7 +1146,7 @@ Json buildAllSchemas() {
     },
     "optional_modules": {
       "type": "array",
-      "const": ["audio_device", "rt_gfx", "vfx"]
+      "const": ["audio_device", "rt_gfx", "vfx", "jit"]
     },
     "optional_rt_module": {"const": "rt_gfx"},
     "dependencies": {
@@ -1167,7 +1167,8 @@ Json buildAllSchemas() {
         "platform": ["core"],
         "session": ["core"],
         "rt_gfx": [],
-        "vfx": ["core"]
+        "vfx": ["core"],
+        "jit": ["core"]
       }
     }
   }
@@ -2796,7 +2797,8 @@ Json computeBuildPlan(const Json& spec, const Json* prev_hashes, const std::stri
         {"platform",     {"core"}},
         {"session",      {"core"}},
         {"rt_gfx",       {}},
-        {"vfx",          {"core"}}
+        {"vfx",          {"core"}},
+        {"jit",          {"core"}}
     };
 
     // Legacy ae.spec/1 module DAG (backward compatible)

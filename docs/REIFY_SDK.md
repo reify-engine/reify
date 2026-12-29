@@ -1,6 +1,6 @@
-# Reify v0.1.0 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
+# Reify v0.2.0 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
 
-> **AI-Only Zero-Source-Edit Guarantee**: External AI agents and automation pipelines build, play, record, replay, diff, fuzz, inspect, and gate games strictly through the **relocatable precompiled SDK** (`<SDK_PREFIX>/include/`, `<SDK_PREFIX>/lib/`, `<SDK_PREFIX>/share/reify/fonts/`, Linux `<SDK_PREFIX>/share/reify/shaders/`, `<SDK_PREFIX>/bin/reify`), **frozen C23/C++23 zero-padding ABIs** (`ae/abi_v3.h`, `ae/scene/scene_abi.h`), **JSON Schemas** (`reify schema`), and **component-isolated selective CMake linking** (`find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core sim ui audio)` — requesting only `core` or `core sim geo session` performs zero unrelated probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt, and pure C23 projects can link `Reify::ae_core` / `Reify::core`). **You never need engine source files.**
+> **AI-Only Zero-Source-Edit Guarantee**: External AI agents and automation pipelines build, play, record, replay, diff, fuzz, inspect, and gate games strictly through the **relocatable precompiled SDK** (`<SDK_PREFIX>/include/`, `<SDK_PREFIX>/lib/`, `<SDK_PREFIX>/share/reify/fonts/`, Linux `<SDK_PREFIX>/share/reify/shaders/`, `<SDK_PREFIX>/bin/reify`), **frozen C23/C++23 zero-padding ABIs** (`ae/abi_v3.h`, `ae/scene/scene_abi.h`), **JSON Schemas** (`reify schema`), and **component-isolated selective CMake linking** (`find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)` — requesting only `core` or `core sim geo session` performs zero unrelated probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt, and pure C23 projects can link `Reify::ae_core` / `Reify::core`). **You never need engine source files.**
 
 ---
 
@@ -12,13 +12,14 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 <SDK_PREFIX>/
 ├── REIFY_SDK_VERSION.json    # Authoritative SDK provenance (`git_commit`, `git_commit_full`, ABI layout hashes, compiler, active modules)
 ├── bin/
-│   ├── reify                 # Official CLI (`build`, `play`, `run`, `diff`, `fuzz`, `selfplay`, `inspect`, `gate`, `new-game`, `abi`, `schema`, `plan`)
+│   ├── reify                 # Official CLI (26 commands: 12 built-in + 14 registered incl. `deadline`, `obligations`, `multiverse`, `prove`, `query-causal`)
 │   ├── ae                    # Backward-compatible CLI alias
 │   └── ae_plugin_worker      # Isolated sandbox child worker used by `reify run/fuzz/gate` (supports `--version`)
 ├── include/
 │   └── ae/
 │       ├── abi_v3.h          # Frozen ABI v3 contract (`0x2aef63a7477ad85e`, 0 implicit padding)
 │       ├── abi_v2.h          # Rational clock, coordinate contract, entity/HUD/contact structs + HUD color conversion helpers
+│       ├── cut_desc_v1.h     # Independent zero-padding relational state & channel boundary descriptor (`ae_cut_v1_entry`, 0 changes to `abi_v3.h`)
 │       ├── core/             # `det_math.hpp` (0 libm), `hash.hpp` (`xxh3_64`), `save_format.hpp` (`LSS2`), `diagnostics.hpp` (`reify.diagnostics/1`), `types.hpp`
 │       ├── platform/         # `window.hpp` (SDL3 window/IME/input, ZERO SDL_GPU), `action_map.hpp`, `ui_bridge.hpp`
 │       ├── session/          # `session.hpp` (`SessionV3`, `StepperV3`, `TapeV3`, `replayTapeV3`, `recoverV3`, `proveBranchCausality`)
@@ -26,23 +27,26 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 │       ├── ui/               # `font_atlas.hpp` (`default_sdk_font_path()`, Hangul UTF-8 MSDF/SDF), `layout.hpp`, `draw_cmd.hpp`, `det_util.hpp`, `input_ui.hpp`, `frame_bridge.hpp`, `utf8.hpp`
 │       ├── gfx/              # `t1_types.hpp` (`QualityTier` T1/T2/T3), `t1_rhi.hpp`, `t1_renderer.hpp`, `inspect_causal.hpp` (`InspectCapture`, `CausalReverseQuery`), `rhi.hpp`, `scene.hpp`
 │       ├── geo/              # SDF, glTF 2.0/GLB PBR importer (`gltf_importer.hpp`), `png_loader.hpp` (`loadPngRgba8`), `ktx2_loader.hpp`, `gltf_anim_player.hpp`, `content_asset_cache.hpp` (multiprocess atomic), rigging, mesh export
-│       ├── anim/             # 32-bone DQS, inertialization, Foot-Lock IK, XPBD cloth
+│       ├── anim/             # 32/64-bone DQS, inertialization, Foot-Lock IK, XPBD cloth, `kinematics.hpp` (retarget, asymmetric swing-twist, 6-DOF 2-bone IK, phase sockets), `viscera.hpp` (subframe integrator, transition windows, hitstop, 6-DOF inertial impulse, active ragdoll impedance)
 │       ├── scene/            # `scene_abi.h` (`0xdd55abc5503b9d68`), `ground_field.hpp`, `skinned_actor.hpp`, `frame_packet.hpp`, `renderer_bridge.hpp`
 │       ├── sim/              # Snapshot serialization, `parallel_worlds.hpp`, `v3_branch_pool.hpp` (`V3SnapshotBlob`)
 │       ├── physics/          # Deterministic Jolt + Recast/Detour wrapper
 │       ├── world/            # Procedural worldgen, `.aepak`, streaming
-│       └── verify/           # Verification library headers (includes `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate)
+│       ├── vfx/              # Deterministic 100k SIMD particles, Catmull-Rom ribbons, Reversed-Z decals, WBOIT translucency
+│       ├── jit/              # `jit.hpp`, `reify_ir.hpp`, `kernel_builder.hpp`, `compiler.hpp`, `jit_slab.hpp`, `interpreter.hpp`, `emit_x86_64.hpp`, `emit_arm64.hpp` (Reify-IR v1 + Wavefront AVX2/NEON + Slack)
+│       └── verify/           # Verification library headers (includes `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate, `deadline_analyzer.hpp`, `obligations_verifier.hpp`, `affine_prover.hpp`, `spacetime_ledger.hpp`)
 ├── lib/
-│   ├── libae_*.a             # Precompiled static module archives (zero-bloat selective linking)
+│   ├── libae_*.a             # Precompiled static module archives (16 unified modules incl. `libae_jit.a`, zero-bloat selective linking)
 │   ├── reify_third_party/    # Precompiled pinned third-party static libs (SDL3-static, Jolt, Recast, ae_meshopt, fastgltf, ...)
 │   └── cmake/Reify/
-│       ├── ReifyConfig.cmake # Relocatable component-isolated `find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS ...)` entry point (`REIFY_FONT_DIR`, `REIFY_DEFAULT_FONT`, `AE_SHADER_SPV_DIR`)
+│       ├── ReifyConfig.cmake # Relocatable component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS ...)` entry point (`REIFY_FONT_DIR`, `REIFY_DEFAULT_FONT`, `AE_SHADER_SPV_DIR`)
 │       ├── ReifyTargets.cmake
 │       └── ae_factory.cmake  # `reify_game(...)`, `reify_game_plugin(...)`, `ae_apply_det_flags(...)`
 ├── docs/
 │   ├── REIFY_SDK.md          # Authoritative AI-only SDK reference
+│   ├── CHANGELOG.md          # Version release notes (`v0.2.0`)
 │   ├── UNMEASURED.md         # Measured guarantees vs. unmeasured boundaries
-│   ├── UNMEASURED_v0.1.0.md  # Versioned snapshot identical to UNMEASURED.md
+│   ├── UNMEASURED_v0.2.0.md  # Versioned snapshot identical to UNMEASURED.md
 │   ├── SUPPORTED_MODULES.md  # Auto-generated platform module & external system dependency matrix
 │   ├── SUPPORTED_MODULES.json
 │   └── schemas/              # All Draft 2020-12 `.schema.json` files + `abi.layout.json`
@@ -66,34 +70,35 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 
 ---
 
-## 2. Selective-Link Module Registry (13 Canonical + 3 Optional)
+## 2. Selective-Link Module Registry (13 Canonical + 4 Optional; 16 Unified SDK Modules)
 
 External games link **only** the modules they declare (`-ffunction-sections -fdata-sections` + `-Wl,--gc-sections` / `-Wl,-dead_strip`). Unrequested modules emit **0** symbols into the output binary.
 
 | Module Name | Imported CMake Target | Direct Deps | Compile Defines | Responsibility |
 |---|---|---|---|---|
-| `core` | `Reify::ae_core` | *(none)* | `AE_HAS_CORE=1`, `AE_ABI_V2=1`, `AE_ABI_V3=1` | Bit-exact `ae::core::det_math` (0 `libm`), `ae::core::xxh3_64`, frozen `ae/abi_v3.h` & `ae/abi_v2.h`, `LSS2` versioned save/migrate (`save_format.hpp`), structured `reify.diagnostics/1` (`diagnostics.hpp`) |
+| `core` | `Reify::ae_core` | *(none)* | `AE_HAS_CORE=1`, `AE_ABI_V2=1`, `AE_ABI_V3=1` | Bit-exact `ae::core::det_math` (0 `libm`), `ae::core::xxh3_64`, frozen `ae/abi_v3.h`, `ae/abi_v2.h`, `ae/cut_desc_v1.h`, `LSS2` versioned save/migrate (`save_format.hpp`), structured `reify.diagnostics/1` (`diagnostics.hpp`) |
 | `sim` | `Reify::ae_sim` | `core` | `AE_HAS_SIM=1` | Deterministic snapshot serialization, parallel multi-world stepper (`1T == 8T`), `V3SnapshotBlob` / `v3_branch_pool.hpp` |
 | `physics` | `Reify::ae_physics` | `core` | `AE_HAS_PHYSICS=1` | Deterministic Jolt rigid-body/mesh/convex/heightfield/raycast & Recast/Detour navmesh (Zone B cross-ISA verified) |
-| `gfx` | `Reify::ae_gfx` *(alias `ae_e2_core`)* | `core` | `AE_HAS_GFX=1`, `AE_SHADER_SPV_DIR=...` | Unified **T1 / T2 / T3** Vulkan renderer (`T1VulkanDevice`, `T1Renderer`, `QualityTier`, 32-bone GPU DQS, 3-Cascade CSM+SSCS, T2 Meshlet+Hi-Z VisBuf, T3 Hybrid RT), 6-channel `InspectCapture`, `CausalReverseQuery` (`reify.inspect_pixel/1`) |
+| `gfx` | `Reify::ae_gfx` *(alias `ae_e2_core`)* | `core` | `AE_HAS_GFX=1`, `AE_SHADER_SPV_DIR=...` | Unified **T1 / T2 / T3** Vulkan renderer (`T1VulkanDevice`, `T1Renderer`, `QualityTier`, 8-bone GPU DQS + 64 morph targets, 3-Cascade CSM+SSCS, T2 Meshlet+Hi-Z VisBuf, T3 Hybrid RT), macOS Metal-T1 3-Ring TBDR, 6-channel `InspectCapture`, `CausalReverseQuery` (`reify.inspect_pixel/1`) |
 | `geo` | `Reify::ae_geo` | `core` | `AE_HAS_GEO=1`, `AE_HAS_FASTGLTF=1` | SDF graph, dual contouring, manifold retopo, glTF 2.0/GLB PBR importer, `Ktx2Loader` (KTX2/BC7/Zstd), `GltfAnimPlayer` (TRS + deterministic pose sampling), `ContentAssetCache` (SHA-256 content-addressed cache), rigging, GLB export |
-| `anim` | `Reify::ae_anim` *(alias `ae_geo_anim`)* | `core`, `geo` | `AE_HAS_ANIM=1` | 32-bone DQS (`AE-RIG-26+6`), C2 quintic inertialization, Foot-Lock IK, XPBD cloth |
+| `anim` | `Reify::ae_anim` *(alias `ae_geo_anim`)* | `core`, `geo` | `AE_HAS_ANIM=1` | 32/64-bone DQS (`AE-RIG-26+6`), C2 quintic inertialization, Foot-Lock IK, XPBD cloth, `kinematics.hpp` (proportional retargeting, asymmetric swing-twist, 6-DOF 2-bone IK, phase sockets), `viscera.hpp` (subframe input, transition windows, momentum-conserving hitstop, 6-DOF inertial impulse, active ragdoll impedance) |
 | `scene` | `Reify::ae_scene` | `core`, `geo`, `anim` | `AE_HAS_SCENE=1` | Multi-layer `GroundField::query_surface`, `AeSupportContact`, `SkinnedActorInstance`, `SceneFramePacket` (`0xdd55abc5503b9d68`, 0 Vulkan deps, 0 `libm`) |
 | `audio` | `Reify::ae_audio` | `core` | `AE_HAS_AUDIO=1` | Pure CPU deterministic 48 kHz / 128-sample DSP SFX, procedural music, `RealtimeMixer` (144-frame lookahead limiter), LUFS/dBTP QA (0 `libm`) |
 | `audio_device` *(optional)* | `Reify::ae_audio_device` | `core`, `audio` | `AE_HAS_AUDIO_DEVICE=1` | Lock-free SPSC `AudioRingBuffer`, `TickAudioPipeline` (6-6-6-7 tick cadence + 1:1 `cause_event_id`), `FakeSound`, `systemSound()`, hotplug `Speaker` |
 | `world` | `Reify::ae_world` | `core` | `AE_HAS_WORLD=1` | Procedural world generation, `.aepak` container, streaming loader, spatial director |
-| `verify` | `Reify::ae_verify` | `core` | `AE_HAS_VERIFY=1`, `AE_HAS_LIBPNG=1`, `AE_HAS_FASTGLTF=1` | Verification library (`reify` CLI, `ae`, `ae_plugin_worker`, `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate) |
+| `verify` | `Reify::ae_verify` | `core` | `AE_HAS_VERIFY=1`, `AE_HAS_LIBPNG=1`, `AE_HAS_FASTGLTF=1` | Verification library (`reify` CLI 26 commands, `ae`, `ae_plugin_worker`, `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate, `deadline_analyzer`, `obligations_verifier`, `affine_prover`, `spacetime_ledger`) |
 | `ui` | `Reify::ae_ui` | `core` | `AE_HAS_UI=1`, `AE_DEFAULT_FONT_PATH=...` | Deterministic pure-C++23 TrueType UTF-8 Hangul MSDF/SDF `FontAtlas` (with bundled OFL-1.1 `NanumGothic.ttf`), `UiTree` layout, `AeUiDrawList`, `UiInputState`/`ImeTextBuffer`, `UiFrameRecorderBridge` (0 SDL3 deps, 0 `libm`) |
 | `platform` | `Reify::ae_platform` | `core` | `AE_HAS_PLATFORM=1` | SDL3 OS `Window`, physical input, UTF-8 Korean IME (`imeActive` guard), focus-lost release, Vulkan surface / Metal layer extraction (ZERO `SDL_GPUDevice`), `AeActionMap`, `dispatchHappenToUi` |
 | `session` | `Reify::ae_session` | `core` | `AE_HAS_SESSION=1` | ABI v3 `PluginV3`, `StepperV3`, `SessionV3`, 1 MiB mmap WAL (`Tail`), atomic `SaveV3`, `TapeV3`, `replayTapeV3`, `recoverV3`, `proveBranchCausality` |
-| `vfx` *(optional)* | `Reify::ae_vfx` | `core` | `AE_HAS_VFX=1` | CPU particles and ribbons, plus GPU passes with Vulkan graphics |
-| `rt_gfx` *(optional)* | `Reify::ae_rt_gfx` | *(standalone)* | `AE_RT_GFX_SHADER_DIR=...` | Optional standalone Vulkan 1.4 ray-traced GI static library |
+| `vfx` *(optional)* | `Reify::ae_vfx` | `core` | `AE_HAS_VFX=1` | Deterministic 100k SIMD CPU particles (`SIMD == Scalar` 0-bit), Catmull-Rom ribbons, Reversed-Z decals, Linux Vulkan WBOIT render pass, `why_invisible_vfx` |
+| `jit` *(optional)* | `Reify::ae_jit` | `core` | `AE_HAS_JIT=1` | Pure C++23 deterministic silicon compiler (0 external compiler deps): `Reify-IR v1` SSA verifier, `KernelBuilder`, `Reify-Wavefront` SIMD (`x86_64` 8-wide AVX2 / `ARM64` 4-wide NEON + `MAP_JIT` W^X), `Reify-Slack` budget, 0-bit Interpreter == Native parity |
+| `rt_gfx` *(optional)* | `Reify::ae_rt_gfx` | *(standalone)* | `AE_RT_GFX_SHADER_DIR=...` | Optional standalone Vulkan 1.4 ray-traced GI static library (Linux Vulkan only) |
 
 ---
 
 ## 3. Out-of-Tree CMake Usage (`reify_game_plugin` & `reify_game`)
 
-`reify new-game` generates a clean out-of-tree `CMakeLists.txt` that uses **only** component-isolated `find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS ...)` (zero `REIFY_ENGINE_ROOT` or source-tree fallback branches).
+`reify new-game` generates a clean out-of-tree `CMakeLists.txt` that uses **only** component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS ...)` (zero `REIFY_ENGINE_ROOT` or source-tree fallback branches).
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)
@@ -111,7 +116,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # Component-isolated discovery: requesting only `core` (or `core sim geo session`) performs
 # ZERO external package probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt!
 # Pure C23 projects (`project(my_c_app LANGUAGES C)`) can also link `Reify::ae_core` / `Reify::core`.
-find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core sim ui audio)
+find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)
 
 # 1. Shared ABI v3 plugin -> build/bin/libmy_game.so
 #    Keep MODULES minimal for zero bloat (e.g. `core` or `core sim ui audio`).
@@ -153,11 +158,11 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 
 | Command | Key Flags | Purpose & Output |
 |---|---|---|
-| `reify --version` | *(none)* | Prints `Reify 0.1.0`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
+| `reify --version` | *(none)* | Prints `Reify 0.2.0`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
 | `reify abi` | *(none)* | Live ABI introspection JSON (`abi_version: 3`, `abi_v3_layout_hash`, `scene_abi_layout_hash`, all struct `sizeof`/`alignof`/`offsets`). |
 | `reify --list-commands` | *(none)* | Lists all built-in and `CliCommandRegistry`-registered subcommands as structured JSON (`reify.cli_commands/1`). |
 | `reify schema` | `[--out <dir>]` / `--validate <file.json> --schema <name>` | Dumps all JSON Schemas (Draft 2020-12: `game.spec`, `policy`, `bundle`, `gate.verdict`, `abi.layout`, `modules`, `scene_manifest`) OR validates a JSON document against the single entry-point schema validator (`exit 0` on pass, `exit 1` with `SCHEMA_VIOLATION` / `issues` on failure). |
-| `reify new-game` | `--name <id> --out <dir> [--modules 'core;sim;ui;audio']` | Scaffolds minimal ABI v3 project (`CMakeLists.txt` with pure component-isolated `find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core sim ui audio)` — zero unrelated package probes, `src/game_v3.cpp`, honest `policy.json`, `game.spec.json`, `verify.py`). Generated `game.spec.json` and `policy.json` pass `reify schema --validate` with 0 edits and 0 violations; first run passes `reify build` + `verify.py`. |
+| `reify new-game` | `--name <id> --out <dir> [--modules 'core;sim;ui;audio']` | Scaffolds minimal ABI v3 project (`CMakeLists.txt` with pure component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)` — zero unrelated package probes, `src/game_v3.cpp`, honest `policy.json`, `game.spec.json`, `verify.py`). Generated `game.spec.json` and `policy.json` pass `reify schema --validate` with 0 edits and 0 violations; first run passes `reify build` + `verify.py`. |
 | `reify modules` | `[--sdk <prefix>]` | Registered via `CliCommandRegistry`. Emits module registry, dependency DAG, platform/backend info, and installed SDK capabilities strictly conforming to `modules.schema.json`. |
 | `reify build` | `--project <dir> [--sdk <prefix>] [--build-dir <dir>] [--config Release] [--jobs 4] [--cflags <f>] [--cxxflags <f>] [--ldflags <f>] [--c-compiler <cc>] [--cxx-compiler <cxx>] [--force]` | Accurate content-fingerprinted incremental CMake+Ninja build against the precompiled SDK (`v2` fingerprint hashes plugin sources, transitive local `#include` headers, SDK `ae/abi_v3.h` & referenced engine public headers, compiler version & compile/link flags, and linked engine `.a` libraries). Emits `reify-build/v1` JSON with `cache_hit`, `recompiled_count`, `rebuild_reason`, and `fingerprint`. |
 | `reify play` | `--game <lib.so> [--record <tape.aei3>] [--replay <tape.aei3>] [--resume-save <save.lss2>] [--save-out <save.lss2>] [--assets <manifest.json>] [--tier T1\|T2\|T3] [--ticks <n>] [--seed <u64>] [--speed <num/den>] [--config <file>] [--data-pack <file>] [--out <wal_dir>] [--width 1280] [--height 720] [--late-ms 8] [--headless-window] [--no-gpu] [--validate] [--inject-key '<tick>:<key>[:<action>]']... [--inject-mouse '<tick>:<x>,<y>,<button>[,down\|up\|click\|move]']... [--inject-cmd '<tick>:<action>[:<hex_or_int_payload>]']...` | Real-time playable runtime (`SessionV3` generation-tagged read-only committed snapshot pairs + SDL3 `Window` + unified `AeActionMap` + per-frame `T1Renderer`/`UiFrameRecorderBridge` + `TickAudioPipeline`). Always distinguishes **`"mode": "realtime"`** (OS window), **`"mode": "headless_realtime"`** (`--headless-window`), **`"mode": "replay"`** (`--replay`), and **`"mode": "save_wal_replay"`** (`--resume-save <save.lss2> --replay <wal.aei3>`, atomic `LSS2` restore + `.aei3` WAL tail canonical replay with 0-bit parity against continuous runs and 0-byte mutation on corrupt/foreign saves or WALs). Reports honest per-frame & device telemetry: `frames_rendered`, `frames_presented` (`0` when offscreen headless), `audio_backend` (`"system_speaker"` \| `"headless_ring"` \| `"none"`), `audio_frames_queued`, `audio_frames_consumed`, `asset_binding` (`"MANIFEST_VERIFIED"` \| `"FALLBACK_UNIT_CUBE"` \| `"UI_ONLY"`), `paused`, `advanced_ticks`, and `final_frame_sha256`. `--headless-window --speed 0/1` without resume exits deterministically (`rc 0`, `paused: true`, `advanced_ticks: 0`). Plugin `create_v3()` failures immediately print structured error JSON + `stderr` diagnostics and exit non-zero. |
@@ -171,6 +176,11 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 | `reify why-ignored` | `--game <lib.so> [--tape <.aei3>] [--tick <t>] [--command-id <u32>] [--key <name>] [--mouse <x,y[,btn]>] [--speed <num/den>] [--seed <u64>] [--config <f>] [--data-pack <f>] [--unfocused] [--ime-active] [--ui-rect <id,x,y,w,h>] [--ui-focused]` | Registered via `CliCommandRegistry`. Reverse causal 7-stage input fate tracer (`InputFateRing`, 256 fixed POD slots, 0 heap allocs when disabled and 0 allocs in tick loop when enabled). Emits deterministic single-line `reify.why_ignored/1` JSON identifying `WINDOW_UNFOCUSED`, `IME_COMPOSING_GUARD`, `UNBOUND_INPUT`, `CONSUMED_BY_UI`, `QUEUED_WHILE_PAUSED`, `PLUGIN_REJECTED_COMMAND`, `ACCEPTED_NO_STATE_DIFF` (direct & counterfactual 0-bit diff), or `APPLIED_STATE_CHANGED`. |
 | `reify gate` | `--policy <policy.json> --policy-sha <sha256> --bundle <bundle.json> --out <fresh_dir> [--gates <G1,G2,...>] [--config <f>] [--data-pack <f>] [--timeout-ms <ms>] [--mem-limit-mb <mb>]` | Independent zero-TOCTOU verifier inside isolated child `ae_plugin_worker`. Runs single entry-point Draft 2020-12 JSON Schema validation against canonical `policy.schema.json` and `bundle.schema.json` (`additionalProperties: false`), immediately rejecting unregistered gate names (`UNKNOWN_GATE`) and zero-check/empty obligations (`ZERO_CHECKS_REJECT`) while marking unexecuted gates `"not_run"` and reporting per-gate `checks_run`. Forwards bundle/CLI `config_bytes` & `data_pack_bytes` to independent replay, fuzzing, selfplay, and `G_SAVE_MIGRATE`. |
 | `reify plan` | `--spec <game.spec.json> [--prev-hashes <file.json>] [--sdk <prefix>] [--config Release] [--cflags <f>] [--cxxflags <f>] [--ldflags <f>] [--c-compiler <cc>] [--cxx-compiler <cxx>]` | Topological module DAG & v2 SHA-256 invalidation planner covering transitive local headers, `ae/abi_v3.h` & engine public headers, compiler/flags, and linked engine libraries. |
+| `reify deadline` | `--spec <spec.json> \| --game <lib.so> --tape-a <a.aei3> (--tape-b <b.aei3> \| --branch-tick <t> --alt-action <a>) [--horizon <n>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Latest-feasible-decision deadline back-calculator (`reify.deadline/1`) computing `L_safe` and `L_limit` across deterministic branch forks via `ae/cut_desc_v1.h` (`0%` aesthetic/value scoring). |
+| `reify obligations` | `--spec <spec.json> \| --game <new.so> [--old-game <old.so>] --history-a <a.aei3> --history-b <b.aei3> --policy-tape <p.aei3> [--out <out.json>]` | Registered via `CliCommandRegistry`. Future-distinction save-pair hyperproperty verifier & deterministic greedy set-cover (`reify.obligations/1`, `0%` value scoring). |
+| `reify multiverse` | `[--spec <spec.json> \| --batch-bin <batch.rfmb>] [--variants <N>] [--universes <M>] [--ticks <T>] [--backend auto\|wavefront\|scalar\|interpreter\|portable_simd] [--threads <K>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Compiles and executes `N` `Reify-IR v1` code variants × `M` parallel universes using `ae::jit` (`Reify-Wavefront` AVX2/NEON + `Reify-Slack` budget, `reify.multiverse/1`), guaranteeing 0-bit parity between native JIT and reference interpreter. |
+| `reify prove` | `(--model <name> \| --spec <file.json>) [--max-boxes <n>] [--domain <lo:hi,...>] [--out <cert.json>]` | Registered via `CliCommandRegistry`. Runs cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous formal verification (`reify.prove/1`), emitting verifiable proof certificates (`PROVEN` / `COUNTEREXAMPLE` / `UNKNOWN`). |
+| `reify query-causal` | `(--ledger <file.aelg> \| --input <file.json> \| --demo-multiverse) [--onset <p>] [--within-ticks <d>] [--target <p>] [--window <W>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Sub-millisecond temporal causal queries, `O(1)` pre-window sensitivity rankings, and parallel-universe bifurcation maps on binary columnar spacetime ledgers (`.aelg`, `reify.query_causal/1`). |
 
 ---
 
@@ -590,6 +600,62 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
      Active morph targets (`abs(w_m) > 1e-7`) are evaluated in single-pass GPU compute **immediately before** 8-bone DQS into the unified deformed `ReifyVertex` buffer, so CSM shadows, local 64-tile PCSS shadows, PBR / `CustomBsdf`, translucent passes, and `vision-sheet` / `why-invisible` automatically reflect facial/blendshape deformations with zero duplicate passes.
    - **glTF 2.0 / GLB Import (`ae::geo::importGltfFile`)**: Automatically parses optional `JOINTS_1` + `WEIGHTS_1` (joint 8-weight sum normalization + bounds checks) and primitive `targets` (`POSITION`, `NORMAL`, `TANGENT` + mesh default `weights`), remapping them losslessly through `meshoptimizer` and binding them directly in `scene_manifest` skinned GLB loading.
 
+### 6.14 Reify v0.1.4 Pure Mathematical Kinematics API Additions (`ae/anim/kinematics.hpp`)
+
+All five v0.1.4 kinematics primitives live in `ae::anim` (`#include "ae/anim/kinematics.hpp"`, linked via `ae_anim`), use zero `libm` transcendental calls (`ae::core::det_math` / `ae::anim::det*` only), perform zero heap allocations in hot-path solvers, and guarantee 0-bit cross-ISA determinism (`x86_64` Clang 18 / GCC 13 == `ARM64` AppleClang).
+
+1. **Root-Motion Trajectory, Contact-Phase Intervals & Proportional Limb Retargeting (`MotionClip`, `RetargetProfile`, `Retargeter`, `retargetPose`)**:
+   - `MotionClip` stores deterministic root trajectory samples (`RootMotionSample`: `timeSec`, 3D `position`, `yawRad`), end-effector contact-phase windows (`ContactPhaseInterval`: `effectorBone`, `[tStartSec, tEndSec]`, $C^1$ `blendInSec`/`blendOutSec` ramps, `localAnchorOffset`), and up-to-64-bone `MotionClipKeyframe` poses.
+   - `RetargetProfile::buildFromRigs(sourceRig, targetRig, limbSpecs, limbCount, maxBoneStretchRatio)` computes exact proportional segment ratios (`rootTranslationScaleXZ`, `pelvisHeightScale`, per-limb `limbScaleRatio`) across arbitrary skeleton proportions (e.g. `0.80x .. 1.25x`).
+   - `retargetPose(sourceRig, targetRig, profile, clip, timeSec, state, outLocal, outWorld)` scales root motion and pelvis travel proportionally while pinning planted end-effectors during active contact phases (`<= 0.01 mm` contact slip) and preserving exact target bone lengths (`0` stretch when `maxBoneStretchRatio == 0.0f`).
+
+2. **3-Axis Asymmetric Swing-Twist Joint Limits (`SwingTwistLimit`, `decomposeSwingTwist`, `clampSwingTwist`)**:
+   - Decomposes any local joint rotation $q = q_{\text{swing}} \cdot q_{\text{twist}}$ around an orthonormal local frame `(twistAxis, swingAxisY, twistAxis x swingAxisY)` with exact antipodal $180^\circ$ singularity handling (`0` NaN).
+   - Clamps signed axial twist to `[twistMinRad, twistMaxRad]` and swing tangent coordinates $(s_y, s_z)$ to a convex 4-quadrant asymmetric elliptical cone defined by `[swingYNegRad, swingYPosRad]` and `[swingZNegRad, swingZPosRad]` (degenerating cleanly to exact asymmetric 1-DOF hinges such as `[0, 2.5 rad]` or pure-twist joints).
+   - `SwingTwistClampResult` reports `clampedQuat`, `wasClamped`, and exact geodesic `excessAngleRad` (`0.0f` when inside limits; exact $SO(3)$ clamped delta in radians when outside), and is idempotent (`< 1e-5 rad` delta on re-clamp).
+
+3. **6-DOF End-Effector Locked Minimum-Twist Analytical 2-Bone Swivel Solver (`solveTwoBoneIk6Dof`)**:
+   - Analytically solves 2-bone chains $(A \to B \to C)$ for locked 6-DOF end-effector targets `(targetWorldPos, targetWorldRot)` with pole/swivel angle control (`poleRefWorld`, `swivelAngleRad`, optional deterministic `optimizeSwivelForLimits`), smooth lower-segment axial twist distribution (`lowerTwistShare`, returning `lowerTwistShareLocalRot`), and per-joint `SwingTwistLimit`s (`rootLimit`, `midLimit`, `tipLimit`).
+   - Provides both a standalone struct API `solveTwoBoneIk6Dof(const TwoBoneIk6DofInput&)` and a `RigTopology64` / `Pose64` convenience overload. Handles unreachable, collinear, zero-distance, and zero-length inputs with zero `NaN` and exact `positionErrorM` / `orientationErrorRad` diagnostics.
+
+4. **Generalized Multi-Effector Phase-Synchronized Kinematic Socket Primitive (`PhaseSocketBinding`, `SocketTrack`, `evaluatePhaseSocket`)**:
+   - Binds a reference world anchor (`bindingWorldFrame`), actor root alignment (`standAnchor` + optional `rootTrack`), a coupled articulated rigid-body trajectory (`drivenLocalTransform(u)`), and $1..8$ end-effector target sockets (`EffectorSocketDesc`: `effectorBone`, active phase window `[u0, u1]`, $C^1$/$C^2$ blend ramps, keyframed cubic Hermite / minimum-jerk or exact analytic arc `SocketTrack`).
+   - `evaluatePhaseSocket(binding, u)` evaluates synchronized actor root world pose, driven rigid-body transform, and per-effector 6-DOF world IK targets with continuous $C^1$/$C^2$ transitions at any normalized phase $u \in [0, 1]$.
+
+5. **Read-Only Kinematic Continuity & Alignment Telemetry (`KinematicDiagnostics`, `measurePoseSequence`, `motion-strip` JSON)**:
+   - `measurePoseSequence(frames, frameCount, config)` accumulates pure read-only measurements over a pose/socket sequence with zero heap allocations:
+     - `max_socket_gap_mm`: active-phase effector-to-socket Euclidean distance in mm.
+     - `max_joint_limit_excess_rad`: worst `SwingTwistLimit` angular violation in radians.
+     - `max_support_penetration_mm`: signed penetration below a support plane or height callback (`SupportHeightFn`) in mm.
+     - `max_frame_snap_m_per_tick` / `max_angular_snap_rad_per_tick`: frame-to-frame linear/angular velocity discontinuity spikes.
+   - `reify inspect --sheet motion-strip` emits an optional non-breaking read-only `"kinematic_diagnostics"` object in `vision_sheet.json` (`"read_only": true`) whenever skinned pose tracks are inspected. Per Reify core-purity rules, these metrics are strictly observational telemetry and never add pass/fail thresholds to `reify gate`.
+
+### 6.15 Reify v0.2.0 Subsystems (`cut_desc_v1.h`, `ae::anim::viscera`, `ae::jit`, Formal & Causal CLI)
+
+1. **Zero-Padding Relational State & Boundary Descriptor (`ae/cut_desc_v1.h`, `ae_core`)**:
+   - Exposes optional plugin symbol `ae_cut_v1_entry` (`AE_CUT_DESC_VERSION_1`) describing typed state fields (`AeStateFieldDescV1`), causal channels (`AeCutChannelKindV1`), and observation ports without modifying frozen `ae/abi_v3.h` (`0` bytes changed, layout hash `0x2aef63a7477ad85e`).
+   - Compiles with `-Wall -Wextra -Werror -Wpadded` clean in both C23 and C++23 with 0-bit cross-compiler/cross-ISA layout hash parity; plugins omitting `ae_cut_v1_entry` degrade honestly to `AE_CUT_CONF_OPAQUE`.
+
+2. **Genre-Neutral Kinesthetic & Viscera Dynamics (`ae/anim/viscera.hpp`, `ae_anim`)**:
+   - Five pure-math, zero-`libm`, zero-heap-allocation hot-path dynamics primitives in `ae::anim::viscera`:
+     - `SubframeInputIntegrator`: Q32 subframe timestamp pre-integration `((1 - theta) * dt)`.
+     - `TransitionWindowAutomaton`: Pure phase `u in [0, 1]` 64-bit channel masks, priority arbitration, and `InputHorizonBuffer` with zero-frame-latency cancel firing and `C2` inertializer sync.
+     - `MomentumConservingHitstop`: Asymmetric local time-scale curves `alpha_A(s)` / `alpha_B(s)`, normal-projected damped oscillation, and exact momentum-conserving release kernel (`integral(F_release dt) == J`).
+     - `InertialCameraImpulse6D`: Physics-driven 6-DOF `(J, r x J)` nonlinear asymmetric spring-damper (`zeta >= 1.0` return, `0` overshoot).
+     - `ActiveRagdollImpedance`: `SO(3)` PD-impedance torque sharing `kinematics.hpp` 3-axis asymmetric `clampSwingTwist` (`0` NaN, `0` inversion).
+
+3. **Deterministic Silicon JIT Compiler & Wavefront Multiverse (`ae/jit/jit.hpp`, `ae_jit`, `reify multiverse`)**:
+   - 100% pure C++23 with **zero** external compiler/JIT dependencies (no LLVM, Cranelift, AsmJit, or WASM).
+   - `Reify-IR v1` (`reify_ir.hpp`), C++23 `KernelBuilder` (`kernel_builder.hpp`), static SSA verifier (`verifier.cpp`), single-slab W^X `JitCodeSlab` (`mprotect` on Linux x86_64; `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on Apple Silicon ARM64), `Reify-Wavefront` native SIMD (`x86_64` 8-wide AVX2 / `ARM64` 4-wide NEON), and `Reify-Slack` budget tracking.
+   - `CompiledBatch::compile()` + `runMultiverse()` guarantee 0-bit identical state hashes across `Interpreter`, `PortableSimd`, `NativeScalar`, and `NativeWave`, and across `x86_64` Clang 18 / GCC 13 and `ARM64` AppleClang.
+   - Consumed cleanly via `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core jit)` with zero GPU/PNG/OpenSSL package probes (`Threads` only).
+
+4. **Formal Verification & Algebraic Spacetime Causal Tools (`ae/verify/{deadline_analyzer,obligations_verifier,affine_prover,spacetime_ledger}.hpp`)**:
+   - `reify deadline` (`deadline_analyzer.hpp`): Binary-searches latest feasible decision ticks (`L_safe`, `L_limit`) against deterministic branch forks with zero value scoring.
+   - `reify obligations` (`obligations_verifier.hpp`): Verifies future-distinction save-pair hyperproperties across history pairs and policy tapes with deterministic greedy set-cover.
+   - `reify prove` (`affine_prover.hpp`): Cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous interval prover emitting verifiable `PROVEN` / `COUNTEREXAMPLE` / `UNKNOWN` JSON certificates.
+   - `reify query-causal` (`spacetime_ledger.hpp`): Columnar binary spacetime ledger (`.aelg`) supporting sub-millisecond temporal onset queries, `O(1)` pre-window sensitivity rankings, and parallel-universe bifurcation maps.
+
 ---
 
 ## 7. 4-Zone Determinism Support Matrix
@@ -598,7 +664,7 @@ Reify enforces explicit, measured determinism boundaries across architectures an
 
 | Zone | Scope & Modules | Guarantee | Measured Cross-ISA / Platform Status |
 |---|---|---|---|
-| **Zone A (Bit-Exact Cross-ISA)** | `core` (`det_math`, `xxh3_64`, `LSS2`), `sim` (`1T == 8T`, `V3SnapshotBlob`), `ui` (`FontAtlas`, `UiTree`), `audio` (`DSP`, `RealtimeMixer`), `scene` (`GroundField`), `anim` (`DQS`), `session` (`StepperV3`, `TapeV3`) | **0-bit identical** across compilers (Clang 18, GCC 13), thread counts, and CPUs (zero `libm` transcendentals, `-fno-fast-math -ffp-contract=off`) | Linux x86_64 (Clang 18 / GCC 13) == macOS ARM64 (Apple M4 Max) **0-bit verified**; `_WIN32` POSIX header isolation audited (0 unguarded POSIX headers) |
+| **Zone A (Bit-Exact Cross-ISA)** | `core` (`det_math`, `xxh3_64`, `LSS2`, `cut_desc_v1`), `sim` (`1T == 8T`, `V3SnapshotBlob`), `ui` (`FontAtlas`, `UiTree`), `audio` (`DSP`, `RealtimeMixer`), `scene` (`GroundField`), `anim` (`DQS`, `kinematics`, `viscera`), `session` (`StepperV3`, `TapeV3`), `jit` (`Reify-IR v1` Wavefront/Interpreter), `verify` (`affine_prover`, `spacetime_ledger`, `deadline`, `obligations`) | **0-bit identical** across compilers (Clang 18, GCC 13, AppleClang), thread counts, and CPUs (zero `libm` transcendentals, `-fno-fast-math -ffp-contract=off`) | Linux x86_64 (Clang 18 / GCC 13) == macOS ARM64 (Apple M4 Max) **0-bit verified**; `_WIN32` POSIX header isolation audited (0 unguarded POSIX headers; native Windows hardware execution Not measured) |
 | **Zone B (Bounded Physics/Nav Cross-ISA)** | `physics` (Jolt rigid-body/mesh/convex/heightfield + Recast/Detour navmesh) | **0-bit identical** on same ISA + compiler; bounded deterministic parity across x86_64 <-> ARM64 | 600-tick cross-ISA Jolt + Recast parity suite verified: same-ISA 0-bit match; cross-ISA drift bounded within explicit tolerance thresholds |
 | **Zone C (Same-GPU Deterministic Real Render)** | `gfx` (`T1`/`T2`/`T3` Vulkan renderer + Apple Silicon native Metal `T1` backend, 6-channel `InspectCapture`, `CausalReverseQuery`) | **0-bit identical** across repeated renders on the same GPU/driver (`3x` repeat verified); cross-GPU differences bounded by `G4` MAE/PSNR | NVIDIA RTX PRO 6000 Vulkan 1.4 (`T1`/`T2`/`T3` + 6-channel inspect) & Apple M4 Max native Metal `T1`: `0` Validation errors/warnings, 3x repeat 0-bit match |
 | **Zone D (OS / Wall-Clock Boundary)** | `platform` (SDL3 OS window, IME, focus), `audio_device` (`Speaker` hotplug), wall-clock pacing (`SessionV3`) | Non-deterministic OS timing is **strictly quarantined** at the input/ring boundary; once normalized into `TapeV3` (`.aei3`) + `TickAudioPipeline`, replay re-enters **Zone A (0-bit)** | Headless `--headless-window --inject-key` + `--record`/`--replay` 0-bit verified across all 5 hashes |

@@ -558,7 +558,7 @@ PrebuiltSceneCpu build_cpu_scene(const std::string& font_path) {
         sc.actor_b.stepAndSkin(42u, sc.ground, cmd_b, 1.0f / 60.0f, 8, ft_b);
     }
 
-    sc.ui_title_ko  = "Reify v0.1.0 · 6채널 실렌더 관측 및 인과 역추적";
+    sc.ui_title_ko  = "Reify v0.2.0 · 6채널 실렌더 관측 및 인과 역추적";
     sc.ui_status_ko = "엔티티 #B 접지 결함 진단: +50mm 부양 사건 0xCAFE0050 (틱 42)";
 
     std::vector<uint32_t> cps;

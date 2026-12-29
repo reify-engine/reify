@@ -1,7 +1,7 @@
 # cmake/ae_factory.cmake
 # Unified Zero-Bloat Selective Module Registry & Link Factory (P0-01 / R0-Clean).
 #
-# Single authoritative registry for all 13 canonical Reify modules (+ optional rt_gfx & audio_device):
+# Single authoritative registry for all 13 canonical Reify modules (+ optional audio_device, vfx, jit & rt_gfx):
 #   core     -> ae_core
 #   sim      -> ae_sim      (DEPENDS core)
 #   physics  -> ae_physics  (DEPENDS core; PRIVATE Jolt Recast Detour DetourCrowd)
@@ -17,6 +17,8 @@
 #   session  -> ae_session  (DEPENDS core; ABI v3 fixed-step runtime/WAL/save/replay)
 #   rt_gfx   -> ae_rt_gfx   (optional Vulkan 1.4 RTGI static module)
 #   audio_device -> ae_audio_device (optional 48kHz ring-buffer + miniaudio/FakeSound device layer)
+#   vfx      -> ae_vfx      (optional deterministic SIMD particles/ribbons/decals + Vulkan WBOIT)
+#   jit      -> ae_jit      (optional sub-microsecond Reify-IR v1 silicon compiler & Wavefront SIMD)
 #
 # Supports two seamless modes:
 #   1. Installed Precompiled SDK mode (REIFY_PRECOMPILED_SDK=ON via find_package(Reify)):
@@ -152,6 +154,9 @@ if(REIFY_PRECOMPILED_SDK)
   if(TARGET Reify::ae_vfx)
     ae_register_module(NAME vfx TARGET ae_vfx DEPENDS core)
   endif()
+  if(TARGET Reify::ae_jit)
+    ae_register_module(NAME jit TARGET ae_jit DEPENDS core)
+  endif()
 else()
   ae_register_module(NAME core     TARGET ae_core     SOURCE_DIR "${AE_MODULES_ROOT}/core")
   ae_register_module(NAME sim      TARGET ae_sim      SOURCE_DIR "${AE_MODULES_ROOT}/sim"      DEPENDS core)
@@ -172,6 +177,7 @@ else()
   endfunction()
   ae_register_module(NAME audio_device TARGET ae_audio_device FACTORY_FN _ae_factory_audio_device DEPENDS core audio)
   ae_register_module(NAME vfx          TARGET ae_vfx          SOURCE_DIR "${AE_MODULES_ROOT}/vfx" DEPENDS core)
+  ae_register_module(NAME jit          TARGET ae_jit          SOURCE_DIR "${AE_MODULES_ROOT}/jit" DEPENDS core)
 endif()
 
 # Register any future extension slots automatically if present
@@ -332,7 +338,7 @@ function(ae_game)
   message(STATUS "[ae_game] Registered '${G_NAME}' with targets: ${_norm_targets}")
 endfunction()
 
-# Reify v0.1.0 official aliases & out-of-tree C23/C++23 ABI v2 shared game plugin factory
+# Reify v0.2.0 official aliases & out-of-tree C23/C++23 ABI v2 shared game plugin factory
 function(reify_require_module raw_mod)
   ae_require_module("${raw_mod}")
 endfunction()

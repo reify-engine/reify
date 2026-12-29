@@ -252,7 +252,7 @@ void parseCmakeSourcesAndModules(const fs::path& cmake_path,
     }
     static const std::vector<std::string> kKnownMods = {
         "core", "sim", "physics", "gfx", "geo", "anim", "scene",
-        "audio", "audio_device", "world", "verify", "ui", "platform", "session", "rt_gfx", "vfx"
+        "audio", "audio_device", "world", "verify", "ui", "platform", "session", "rt_gfx", "vfx", "jit"
     };
     for (const auto& m : kKnownMods) {
         const std::regex modRe("\\b(?:Reify::)?(?:ae_)?" + m + "\\b");
@@ -279,7 +279,8 @@ void expandModuleDependencyClosure(std::set<std::string>& modules) {
         {"platform",     {"core"}},
         {"session",      {"core"}},
         {"rt_gfx",       {}},
-        {"vfx",          {"core"}}
+        {"vfx",          {"core"}},
+        {"jit",          {"core"}}
     };
     std::vector<std::string> work(modules.begin(), modules.end());
     for (size_t i = 0; i < work.size(); ++i) {
