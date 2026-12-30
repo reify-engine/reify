@@ -898,6 +898,7 @@ jobs:
           bash scripts/sign_macos_release.sh \
             --target build-macos-arm64/bin/reify \
             --mode adhoc \
+            --allow-sip-disabled-ci \
             --entitlements scripts/macos_entitlements.plist \
             --verify-negative-probe
           bash scripts/sign_macos_release.sh \
@@ -1112,17 +1113,24 @@ jobs:
               raise SystemExit(f"Expected >= {min_headers} public headers, found {len(all_headers)}")
 
           def check_header(hdr: Path):
+              rel = hdr.relative_to(inc_root).as_posix()
               if hdr.suffix == ".hpp":
                   cmd = [
                       "g++-13", "-std=c++23", "-Wall", "-Wextra", "-Werror",
-                      "-fsyntax-only", "-x", "c++", f"-I{inc_root}", str(hdr),
+                      "-fsyntax-only", f"-I{inc_root}", "-x", "c++", "-",
                   ]
               else:
                   cmd = [
-                      "gcc-13", "-std=c23", "-Wall", "-Wextra", "-Werror",
-                      "-fsyntax-only", "-x", "c", f"-I{inc_root}", str(hdr),
+                      "gcc-13", "-std=c2x", "-Wall", "-Wextra", "-Werror",
+                      "-fsyntax-only", f"-I{inc_root}", "-x", "c", "-",
                   ]
-              proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              proc = subprocess.run(
+                  cmd,
+                  input=f'#include "{rel}"\n',
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
               return (hdr, proc.returncode, proc.stderr)
 
           failures = []
