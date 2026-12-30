@@ -153,6 +153,10 @@ function(ae_ensure_fastgltf)
   endif()
 
   if(NOT TARGET fastgltf::fastgltf)
+    # Keep exported ReifyTargets hermetic: always use fastgltf's SHA-256-pinned
+    # static simdjson/simdutf rather than a host Homebrew/system package.
+    set(CMAKE_DISABLE_FIND_PACKAGE_simdjson TRUE)
+    set(CMAKE_DISABLE_FIND_PACKAGE_simdutf  TRUE)
     set(FASTGLTF_COMPILE_AS_CPP20 ON CACHE BOOL "" FORCE)
     set(_src_dir "")
     if(DEFINED AE_FASTGLTF_DIR AND EXISTS "${AE_FASTGLTF_DIR}/CMakeLists.txt")
