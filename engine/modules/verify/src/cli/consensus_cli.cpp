@@ -597,7 +597,7 @@ int handleConsensusCommand(const CliCommandContext& ctx) {
 
 const CliCommandRegistrar kRegConsensus(
     "consensus",
-    "Stateless Merkle-Witness consensus verifier, tamper audit, and 0-line rollback netcode simulator (reify.consensus/1)",
+    "Stateless Merkle-Witness consensus verifier, tamper audit, and transport-agnostic in-memory rollback state kernel (reify.consensus/1)",
     "reify consensus (--self-test | --tamper-audit | --rollback-sim) [--pages N] [--dirty-k K] [--ticks T] [--out <report.json>]",
     handleConsensusCommand);
 

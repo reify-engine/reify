@@ -96,7 +96,8 @@ Usage:
   reify build --project <dir> [--sdk <prefix>] [--build-dir <dir>] [--config <Release|Debug>] [--jobs <n>]
   reify play --game <plugin.so> [--record <tape.aei3>] [--replay <tape.aei3>]
              [--resume-save <save.lss2>] [--save-out <save.lss2>]
-             [--headless-window] [--relative-mouse] [--assets <scene_manifest.json>] [--tier <T1|T2|T3>]
+             [--headless-window] [--quiet-window] [--audio-backend <auto|headless|system|none>]
+             [--relative-mouse] [--assets <scene_manifest.json>] [--tier <T1|T2|T3>]
              [--inject-key '<tick>:<key>[:<action>]']...
              [--inject-mouse '<tick>:<x>,<y>,<button>[,down|up|click|move]']...
              [--inject-cmd '<tick>:<action>[:<hex_or_int_payload>]']...
@@ -4202,9 +4203,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         {"--game", "--record", "--replay", "--resume-save", "--save-out",
          "--inject-key", "--inject-mouse", "--inject-cmd",
          "--assets", "--tier", "--shader-dir", "--font", "--max-instances",
-         "--ticks", "--seed", "--speed",
+         "--ticks", "--seed", "--speed", "--audio-backend",
          "--config", "--data-pack", "--out", "--width", "--height", "--late-ms"},
-        {"--headless-window", "--relative-mouse", "--no-gpu", "--validate"},
+        {"--headless-window", "--quiet-window", "--relative-mouse", "--no-gpu", "--validate"},
         {"--inject-key", "--inject-mouse", "--inject-cmd"}
     );
 #if !defined(AE_CLI_HAS_RUNTIME)
@@ -4456,10 +4457,16 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     const std::string configPath = args.get("--config");
     const std::string dpPath     = args.get("--data-pack");
     const std::string outDir     = args.get("--out");
+    const std::string audioBackendArg = args.get("--audio-backend", "auto");
     const bool        headless   = args.has("--headless-window");
+    const bool        quietWin   = args.has("--quiet-window");
     const bool        relMouse   = args.has("--relative-mouse");
     const bool        forceNoGpu = args.has("--no-gpu");
     const bool        wantVal    = args.has("--validate");
+    if (audioBackendArg != "auto" && audioBackendArg != "headless" &&
+        audioBackendArg != "system" && audioBackendArg != "none") {
+        throw std::runtime_error("INVALID_ARG: --audio-backend must be one of auto|headless|system|none (got '" + audioBackendArg + "')");
+    }
     const uint64_t    seed       = args.getU64("--seed", 20261227ULL);
     const uint64_t    maxTicks   = args.getU64("--ticks", headless ? 30ULL : 0ULL);
     const int         width      = static_cast<int>(args.getU32("--width", 1280u, 1u, 16384u));
@@ -4496,12 +4503,13 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
     auto plugin = ae::session::PluginV3::load(gameSo);
 
-    // Real SDL3 window (dummy video driver when --headless-window, ZERO SDL_GPUDevice).
+    // Real SDL3 window (dummy video driver when --headless-window, non-intrusive background when --quiet-window, ZERO SDL_GPUDevice).
     ae::platform::WindowRequest wreq;
     wreq.title         = std::string("Reify Play — ") + plugin->gameId();
     wreq.width         = width;
     wreq.height        = height;
     wreq.headless      = headless;
+    wreq.quiet         = quietWin;
 #if defined(__APPLE__)
     wreq.vulkanSurface = false;
 #else
@@ -5344,7 +5352,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["status"]                 = "ok";
         rep["mode"]                   = "save_wal_replay";
         rep["input_source"]           = "save_plus_wal_tape";
-        rep["window_mode"]            = headless ? "headless_dummy" : "os_window";
+        rep["window_mode"]            = headless ? "headless_dummy" : (quietWin ? "os_window_quiet" : "os_window");
+    rep["quiet_window"]           = quietWin;
         rep["visual_quality"]         = "not_measured";
         rep["game_id"]                = plugin->gameId();
         rep["resume_save_path"]       = resumeSavePath;
@@ -5417,7 +5426,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         audioPipe.reset(tape.header.seed, false);
         ae::audio::FakeSound fakeDev(0.0, false);
         std::string why;
-        const bool ringOpened = fakeDev.open([](void* ctx, float* out, int frames) {
+        const bool ringOpened = (audioBackendArg != "none") && fakeDev.open([](void* ctx, float* out, int frames) {
             static_cast<ae::audio::AudioRingBuffer*>(ctx)->pullFrames(out, static_cast<uint32_t>(frames));
         }, &audioPipe.ring(), 256, 2, why);
 
@@ -5513,7 +5522,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["protocol"]               = "reify-play/v1";
         rep["mode"]                   = "replay";
         rep["input_source"]           = "recorded_tape_aei3";
-        rep["window_mode"]            = headless ? "headless_dummy" : "os_window";
+        rep["window_mode"]            = headless ? "headless_dummy" : (quietWin ? "os_window_quiet" : "os_window");
+    rep["quiet_window"]           = quietWin;
         rep["audio_backend"]          = ringOpened ? "headless_ring" : "none";
         rep["audio_device_mode"]      = ringOpened ? "headless_ring" : "none";
         rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());
@@ -5654,7 +5664,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
         ae::audio::FakeSound fakeDev(0.0, false);
         std::string audioWhy;
-        const bool ringOpened = fakeDev.open([](void* ctx, float* out, int frames) {
+        const bool ringOpened = (audioBackendArg != "none") && fakeDev.open([](void* ctx, float* out, int frames) {
             static_cast<ae::audio::AudioRingBuffer*>(ctx)->pullFrames(out, static_cast<uint32_t>(frames));
         }, &audioPipe.ring(), 256, 2, audioWhy);
 
@@ -5929,7 +5939,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["protocol"]               = "reify-play/v1";
         rep["mode"]                   = headless ? "headless_realtime" : "realtime";
         rep["input_source"]           = "platform_window_injected";
-        rep["window_mode"]            = headless ? "headless_dummy" : "os_window";
+        rep["window_mode"]            = headless ? "headless_dummy" : (quietWin ? "os_window_quiet" : "os_window");
+    rep["quiet_window"]           = quietWin;
         rep["audio_backend"]          = ringOpened ? "headless_ring" : "none";
         rep["audio_device_mode"]      = ringOpened ? "headless_ring" : "none";
         rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());
@@ -6007,7 +6018,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     std::unique_ptr<ae::audio::FakeSound> fakeDev;
     std::unique_ptr<ae::audio::Speaker>   sysSpeaker;
     std::string audioBackend = "none";
-    if (headless) {
+    const bool useHeadlessAudio = (audioBackendArg == "headless") || (audioBackendArg == "auto" && headless);
+    const bool useSystemAudio   = (audioBackendArg == "system")   || (audioBackendArg == "auto" && !headless);
+    if (useHeadlessAudio) {
         fakeDev = std::make_unique<ae::audio::FakeSound>(0.0, false);
         std::string audioWhy;
         if (fakeDev->open([](void* ctx, float* out, int frames) {
@@ -6015,7 +6028,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }, &audioPipe.ring(), 256, 2, audioWhy)) {
             audioBackend = "headless_ring";
         }
-    } else {
+    } else if (useSystemAudio) {
         auto sysDev = ae::audio::systemSound();
         if (sysDev) {
             ae::audio::SpeakerRequest spReq{};
@@ -6240,7 +6253,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["protocol"]               = "reify-play/v1";
     rep["mode"]                   = headless ? "headless_realtime" : "realtime";
     rep["input_source"]           = "platform_window";
-    rep["window_mode"]            = headless ? "headless_dummy" : "os_window";
+    rep["window_mode"]            = headless ? "headless_dummy" : (quietWin ? "os_window_quiet" : "os_window");
+    rep["quiet_window"]           = quietWin;
     rep["relative_mouse"]         = window.relativeMouseMode();
     rep["base_tick"]              = static_cast<int64_t>(rtBaseTick);
     rep["final_tick"]             = static_cast<int64_t>(rtBaseTick + dig.ticksCommitted);

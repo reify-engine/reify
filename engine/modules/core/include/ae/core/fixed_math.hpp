@@ -4,6 +4,8 @@
 
 #include "ae/core/types.hpp"
 
+#include <compare>
+
 namespace ae::core {
 
 [[nodiscard]] inline constexpr u32 isqrt64(u64 n) noexcept {

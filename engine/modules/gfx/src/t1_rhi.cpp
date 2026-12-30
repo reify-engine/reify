@@ -90,14 +90,20 @@ VKAPI_ATTR VkBool32 VKAPI_CALL T1VulkanDevice::debug_callback(
     const char* msg = (cb_data && cb_data->pMessage) ? cb_data->pMessage : "(null)";
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
         self->val_errors_.fetch_add(1u);
-        if (self->val_messages_.size() < 64u) {
-            self->val_messages_.push_back(std::string("[ERROR] ") + msg);
+        {
+            std::lock_guard<std::mutex> lk(self->val_messages_mutex_);
+            if (self->val_messages_.size() < 64u) {
+                self->val_messages_.push_back(std::string("[ERROR] ") + msg);
+            }
         }
         std::fprintf(stderr, "[ae::gfx::T1 Validation ERROR] %s\n", msg);
     } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
         self->val_warnings_.fetch_add(1u);
-        if (self->val_messages_.size() < 64u) {
-            self->val_messages_.push_back(std::string("[WARNING] ") + msg);
+        {
+            std::lock_guard<std::mutex> lk(self->val_messages_mutex_);
+            if (self->val_messages_.size() < 64u) {
+                self->val_messages_.push_back(std::string("[WARNING] ") + msg);
+            }
         }
         std::fprintf(stderr, "[ae::gfx::T1 Validation WARNING] %s\n", msg);
     }
@@ -113,7 +119,10 @@ bool T1VulkanDevice::init(const T1DeviceConfig& cfg, std::string& out_error) {
     out_error.clear();
     val_errors_.store(0u);
     val_warnings_.store(0u);
-    val_messages_.clear();
+    {
+        std::lock_guard<std::mutex> lk(val_messages_mutex_);
+        val_messages_.clear();
+    }
     stale_handle_rejects_.store(0u);
 
     ring_config_bytes_        = std::max<uint64_t>(cfg.async_upload_ring_bytes, 1024ull * 1024ull);

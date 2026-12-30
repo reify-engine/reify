@@ -1,0 +1,239 @@
+{
+  "schema": "reify.twin_mutants/1",
+  "version": "0.3.1",
+  "validation_contract": {
+    "hostile_required_rc": 1,
+    "hostile_must_contain_error_code": true,
+    "clean_twin_required_rc": 0
+  },
+  "mutants": [
+    {
+      "id": "TM01_manifest_invalid_texture_key",
+      "description": "Reject legacy/non-canonical base_color_texture key in scene_manifest; accept canonical textures[] + integer albedo_texture slot.",
+      "execution_place": "both",
+      "expected_error_code": "SCHEMA_VIOLATION",
+      "expected_clean_marker": "\"valid\": true",
+      "files": {
+        "hostile.json": {
+          "schema": "reify.scene_manifest/1",
+          "materials": [
+            {
+              "id": 0,
+              "base_color_factor": [1.0, 1.0, 1.0, 1.0],
+              "base_color_texture": "albedo.png",
+              "metallic": 0.1,
+              "roughness": 0.5
+            }
+          ],
+          "meshes": [
+            {
+              "id": 0,
+              "source": "procedural",
+              "preset": "unit_cube",
+              "default_material_id": 0
+            }
+          ]
+        },
+        "clean.json": {
+          "schema": "reify.scene_manifest/1",
+          "textures": [
+            {
+              "id": 0,
+              "path": "albedo.png",
+              "srgb": true
+            }
+          ],
+          "materials": [
+            {
+              "id": 0,
+              "base_color_factor": [1.0, 1.0, 1.0, 1.0],
+              "albedo_texture": 0,
+              "metallic": 0.1,
+              "roughness": 0.5
+            }
+          ],
+          "meshes": [
+            {
+              "id": 0,
+              "source": "procedural",
+              "preset": "unit_cube",
+              "default_material_id": 0
+            }
+          ]
+        }
+      },
+      "hostile_args": ["schema", "--validate", "{WORKDIR}/hostile.json", "--schema", "scene_manifest"],
+      "clean_args": ["schema", "--validate", "{WORKDIR}/clean.json", "--schema", "scene_manifest"]
+    },
+    {
+      "id": "TM02_game_spec_oversized_game_id",
+      "description": "Reject 24-byte game_id exceeding frozen ABI v3 23-byte ceiling; accept exact 23-byte game_id.",
+      "execution_place": "both",
+      "expected_error_code": "SCHEMA_VIOLATION",
+      "expected_clean_marker": "\"valid\": true",
+      "files": {
+        "hostile.json": {
+          "version": "ae.spec/1",
+          "game_id": "twenty_four_char_game_id",
+          "genre": "action",
+          "tick_hz": 60,
+          "sample_hz": 48000,
+          "modules": ["core", "sim"],
+          "plugin_source": "src/game.cpp"
+        },
+        "clean.json": {
+          "version": "ae.spec/1",
+          "game_id": "twenty_three_char_game1",
+          "genre": "action",
+          "tick_hz": 60,
+          "sample_hz": 48000,
+          "modules": ["core", "sim"],
+          "plugin_source": "src/game.cpp"
+        }
+      },
+      "hostile_args": ["schema", "--validate", "{WORKDIR}/hostile.json", "--schema", "game.spec"],
+      "clean_args": ["schema", "--validate", "{WORKDIR}/clean.json", "--schema", "game.spec"]
+    },
+    {
+      "id": "TM03_policy_unknown_additional_property",
+      "description": "Reject unknown top-level policy gate key with UNKNOWN_GATE; accept canonical ae.policy/2.",
+      "execution_place": "both",
+      "expected_error_code": "UNKNOWN_GATE",
+      "expected_clean_marker": "\"valid\": true",
+      "files": {
+        "hostile.json": {
+          "version": "ae.policy/2",
+          "capabilities": ["custom_invariants"],
+          "G1": {
+            "min_ticks": 120,
+            "independent_fuzz_ticks": 60,
+            "require_all_l3_cells": false
+          },
+          "G_BOGUS_GATE": {}
+        },
+        "clean.json": {
+          "version": "ae.policy/2",
+          "capabilities": ["custom_invariants"],
+          "G1": {
+            "min_ticks": 120,
+            "independent_fuzz_ticks": 60,
+            "require_all_l3_cells": false
+          }
+        }
+      },
+      "hostile_args": ["schema", "--validate", "{WORKDIR}/hostile.json", "--schema", "policy"],
+      "clean_args": ["schema", "--validate", "{WORKDIR}/clean.json", "--schema", "policy"]
+    },
+    {
+      "id": "TM04_prove_corner_defect_vs_safe",
+      "description": "Continuous affine prover rejects jump_landing_corner_defect with VIOLATED (rc=1) and proves jump_landing_safe with PROVED (rc=0).",
+      "execution_place": "both",
+      "expected_error_code": "VIOLATED",
+      "expected_clean_marker": "PROVED",
+      "files": {},
+      "hostile_args": ["prove", "--model", "jump_landing_corner_defect"],
+      "clean_args": ["prove", "--model", "jump_landing_safe"]
+    },
+    {
+      "id": "TM05_bundle_unknown_property_reject",
+      "description": "Reject forged top-level property in sealed evidence bundle JSON; accept canonical ae.bundle/3.",
+      "execution_place": "both",
+      "expected_error_code": "SCHEMA_VIOLATION",
+      "expected_clean_marker": "\"valid\": true",
+      "files": {
+        "hostile.json": {
+          "version": "ae.bundle/3",
+          "run_id": "twin-mutant-run-05",
+          "game_id": "clean_game",
+          "abi_version": 3,
+          "abi_layout_hash": "0x2aef63a7477ad85e",
+          "plugin_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "input_tape_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+          "tick_count": 120,
+          "artifacts": {
+            "plugin_so": {
+              "path": "libclean_game.so",
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "bytes": 4096
+            },
+            "input_tape": {
+              "path": "bot.aei3",
+              "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "bytes": 1024
+            },
+            "evidence_json": {
+              "path": "evidence.json",
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bytes": 512
+            }
+          },
+          "forged_bypass": true
+        },
+        "clean.json": {
+          "version": "ae.bundle/3",
+          "run_id": "twin-mutant-run-05",
+          "game_id": "clean_game",
+          "abi_version": 3,
+          "abi_layout_hash": "0x2aef63a7477ad85e",
+          "plugin_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "input_tape_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+          "tick_count": 120,
+          "artifacts": {
+            "plugin_so": {
+              "path": "libclean_game.so",
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "bytes": 4096
+            },
+            "input_tape": {
+              "path": "bot.aei3",
+              "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "bytes": 1024
+            },
+            "evidence_json": {
+              "path": "evidence.json",
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "bytes": 512
+            }
+          }
+        }
+      },
+      "hostile_args": ["schema", "--validate", "{WORKDIR}/hostile.json", "--schema", "bundle"],
+      "clean_args": ["schema", "--validate", "{WORKDIR}/clean.json", "--schema", "bundle"]
+    },
+    {
+      "id": "TM06_policy_wcag_contrast_bound",
+      "description": "Reject sub-1.0 WCAG contrast threshold in G5 text_ui policy; accept valid 4.5 WCAG AA threshold.",
+      "execution_place": "both",
+      "expected_error_code": "SCHEMA_VIOLATION",
+      "expected_clean_marker": "\"valid\": true",
+      "files": {
+        "hostile.json": {
+          "version": "ae.policy/2",
+          "capabilities": ["text_ui"],
+          "G1": {
+            "min_ticks": 120,
+            "independent_fuzz_ticks": 60,
+            "require_all_l3_cells": false
+          },
+          "G5": {
+            "min_wcag_contrast": 0.5
+          }
+        },
+        "clean.json": {
+          "version": "ae.policy/2",
+          "capabilities": ["text_ui"],
+          "G1": {
+            "min_ticks": 120,
+            "independent_fuzz_ticks": 60,
+            "require_all_l3_cells": false
+          },
+          "G5": {
+            "min_wcag_contrast": 4.5
+          }
+        }
+      },
+      "hostile_args": ["schema", "--validate", "{WORKDIR}/hostile.json", "--schema", "policy"],
+      "clean_args": ["schema", "--validate", "{WORKDIR}/clean.json", "--schema", "policy"]
+    }
+  ]
+}

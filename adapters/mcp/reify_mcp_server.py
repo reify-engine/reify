@@ -572,6 +572,8 @@ COMMAND_SPECS: list[dict[str, Any]] = [
             ("resume_save", "--resume-save", "opt", _s("string", "Input LSS2 save to resume from.")),
             ("save_out", "--save-out", "opt", _s("string", "Output LSS2 save path.")),
             ("headless_window", "--headless-window", "flag", _s("boolean", "Run with hidden headless window.")),
+            ("quiet_window", "--quiet-window", "flag", _s("boolean", "Run with non-intrusive background OS window (no focus steal).")),
+            ("audio_backend", "--audio-backend", "opt", _s("string", "Audio output backend.", enum=["auto", "headless", "system", "none"])),
             ("relative_mouse", "--relative-mouse", "flag", _s("boolean", "Enable relative mouse capture mode.")),
             ("assets", "--assets", "opt", _s("string", "Scene manifest JSON (`reify.scene_manifest/1`).")),
             ("tier", "--tier", "opt", _s("string", "Renderer tier.", enum=["T1", "T2", "T3"])),

@@ -17,6 +17,8 @@
 #include "ae/gfx/t1_renderer.hpp"
 #include "ae/gfx/t1_types.hpp"
 
+#if defined(AE_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -301,3 +303,5 @@ using ::ae::gfx::SweepTileResult;
 using ::ae::gfx::T1SweepCandidateGpu;
 using ::ae::gfx::T1SweepTileMetricsGpu;
 } // namespace reify::gfx
+
+#endif // defined(AE_ENABLE_VULKAN) || __has_include(<vulkan/vulkan.h>)

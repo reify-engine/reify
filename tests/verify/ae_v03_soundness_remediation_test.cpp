@@ -22,7 +22,7 @@
 #include "ae/plugin_loader.hpp"
 #include "ae/verify/spacetime_ledger.hpp"
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))
 #include "ae/gfx/t1_metal.hpp"
 #elif defined(AE_CLI_HAS_GFX_INSPECT)
 #include "ae/gfx/t1_renderer.hpp"
@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
     // =========================================================================
     // #14: reify inspect --sheet --no-gpu fails closed without touching GPU
     // =========================================================================
-#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
+#if (defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))) || defined(AE_CLI_HAS_GFX_INSPECT)
     {
         const auto r14 = runCmd({
             reifyExe, "inspect", "--game", practicalSo,
@@ -392,11 +392,11 @@ int main(int argc, char** argv) {
               "#16: AlignedStateBuffer guarantees 64-byte alignment for state snapshots");
 
         // #17: Recorder preserves explicit prev_weights (Metal on macOS, Vulkan on Linux)
-#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
+#if (defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))) || defined(AE_CLI_HAS_GFX_INSPECT)
         const float curW[1] = {0.9f};
         const float pA[1]   = {0.3f};
         const float pB[1]   = {0.8f};
-#  if defined(__APPLE__)
+#  if defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))
         ae::gfx::T1MetalFrameRecorder mrA, mrB;
         mrA.reset(256u, 256u); mrB.reset(256u, 256u);
         mrA.set_skinned_morph_weights(1u, curW, 1u, pA);
@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
 
         // #22 & #33: Direct renderer allocator tail-coalescing (alloc 60 -> free 60 -> alloc 80 in cap 100) + resize
         bool liveGpuAvailable = false;
-#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
+#if (defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))) || defined(AE_CLI_HAS_GFX_INSPECT)
         std::vector<ae::gfx::ReifyVertex> v60(60u), v80(80u);
         std::vector<uint32_t> i60(60u), i80(80u);
         for (uint32_t k = 0u; k < 60u; ++k) {
@@ -737,7 +737,7 @@ int main(int argc, char** argv) {
             v80[k].pos[0] = static_cast<float>(k % 3); v80[k].pos[1] = static_cast<float>((k / 3) % 3);
             v80[k].norm[2] = 1.0f; i80[k] = k;
         }
-#  if defined(__APPLE__)
+#  if defined(__APPLE__) && (defined(AE_CLI_HAS_METAL_GFX) || defined(AE_HAS_GFX))
         {
             ae::gfx::T1MetalRenderer mren;
             ae::gfx::T1MetalConfig mcfg{};

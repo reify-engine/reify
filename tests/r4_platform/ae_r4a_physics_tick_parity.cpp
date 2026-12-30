@@ -557,6 +557,24 @@ int main(int argc, char** argv) {
     }
 
     const bool sameIsaOk = arenaMtMatch && stressMtMatch;
+    bool crossIsaOk = true;
+    if (!compareDir.empty()) {
+        const bool arenaCrossOk =
+            cmpArena.compared &&
+            cmpArena.total_ticks == kTotalTicks &&
+            cmpArena.matched_a == kTotalTicks &&
+            cmpArena.matched_b == kTotalTicks &&
+            cmpArena.first_div_a < 0 &&
+            cmpArena.first_div_b < 0;
+        const bool stressCrossOk =
+            cmpStress.compared &&
+            cmpStress.total_ticks == kTotalTicks &&
+            cmpStress.matched_a == kTotalTicks &&
+            cmpStress.matched_b == kTotalTicks &&
+            cmpStress.first_div_a < 0 &&
+            cmpStress.first_div_b < 0;
+        crossIsaOk = arenaCrossOk && stressCrossOk;
+    }
 
     std::printf(
         "{\n"
@@ -604,12 +622,14 @@ int main(int argc, char** argv) {
     if (!compareDir.empty()) {
         std::printf(
             ",\n"
+            "  \"cross_isa_parity_ok\": %s,\n"
             "  \"cross_isa_comparison\": {\n"
             "    \"arena_100b_phys\": {\"compared\": %s, \"matched_ticks\": %u, \"total_ticks\": %u, \"first_divergent_tick\": %d, \"ref_hash\": \"0x%016llx\", \"got_hash\": \"0x%016llx\"},\n"
             "    \"arena_100b_query\": {\"compared\": %s, \"matched_ticks\": %u, \"total_ticks\": %u, \"first_divergent_tick\": %d, \"ref_hash\": \"0x%016llx\", \"got_hash\": \"0x%016llx\"},\n"
             "    \"stress_1000b_jolt\": {\"compared\": %s, \"matched_ticks\": %u, \"total_ticks\": %u, \"first_divergent_tick\": %d, \"ref_hash\": \"0x%016llx\", \"got_hash\": \"0x%016llx\"},\n"
             "    \"stress_100a_recast\": {\"compared\": %s, \"matched_ticks\": %u, \"total_ticks\": %u, \"first_divergent_tick\": %d, \"ref_hash\": \"0x%016llx\", \"got_hash\": \"0x%016llx\"}\n"
             "  }\n",
+            crossIsaOk ? "true" : "false",
             cmpArena.compared ? "true" : "false", cmpArena.matched_a, cmpArena.total_ticks, cmpArena.first_div_a,
             static_cast<unsigned long long>(cmpArena.ref_a_at_div), static_cast<unsigned long long>(cmpArena.got_a_at_div),
             cmpArena.compared ? "true" : "false", cmpArena.matched_b, cmpArena.total_ticks, cmpArena.first_div_b,
@@ -624,5 +644,5 @@ int main(int argc, char** argv) {
     }
     std::printf("}\n");
 
-    return sameIsaOk ? 0 : 1;
+    return (sameIsaOk && crossIsaOk) ? 0 : 1;
 }
