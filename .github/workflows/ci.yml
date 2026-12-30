@@ -1294,14 +1294,17 @@ jobs:
           done
           exit "${FAILED}"
 
-      - name: Enforce gate/ai-review == success on queued PR(s)
-        if: ${{ github.event_name == 'merge_group' }}
+      - name: Enforce gate/ai-review on merge_group & block active queue SHA replay
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_REF: ${{ github.ref }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          ALLOWED_GATEKEEPER_CREATORS: ${{ vars.GATEKEEPER_ALLOWED_CREATORS || 'Bot:reify-gatekeeper,User:moonsunkim' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1315,14 +1318,20 @@ jobs:
 
           REQUIRED_CONTEXT = "gate/ai-review"
           MAX_GQL_PAGES = 10
-          MAX_STATUS_PAGES = 20
+          MAX_REF_PAGES = 20
           HTTP_TIMEOUT_SEC = 30
+          HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          CREATOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
           token = os.environ.get("GH_TOKEN", "").strip()
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
           repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
-          commit_sha = os.environ.get("GITHUB_SHA", "").strip()
+          commit_sha = os.environ.get("GITHUB_SHA", "").strip().lower()
           git_ref = os.environ.get("GITHUB_REF", "").strip()
-          mg_base_sha = os.environ.get("MG_BASE_SHA", "").strip()
+          base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+          pr_head_sha = os.environ.get("PR_HEAD_SHA", "").strip().lower()
+          mg_base_sha = os.environ.get("MG_BASE_SHA", "").strip().lower()
+          allowed_raw = os.environ.get("ALLOWED_GATEKEEPER_CREATORS", "")
           api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
           graphql_url = os.environ.get("GITHUB_GRAPHQL_URL") or f"{api_base}/graphql"
 
@@ -1330,15 +1339,45 @@ jobs:
               print(f"[gate/merge] BLOCKED: {msg}", file=sys.stderr)
               sys.exit(1)
 
+          def parse_allowed_creators(raw: str):
+              text = raw.strip()
+              if not text:
+                  fail("ALLOWED_GATEKEEPER_CREATORS is empty")
+              allowed = set()
+              for part in text.split(","):
+                  tok = part.strip()
+                  if not tok or ":" not in tok:
+                      fail(f"Malformed ALLOWED_GATEKEEPER_CREATORS token: '{part}'")
+                  pieces = tok.split(":")
+                  if len(pieces) != 2:
+                      fail(f"Malformed ALLOWED_GATEKEEPER_CREATORS token: '{part}'")
+                  c_type, c_login = pieces[0].strip(), pieces[1].strip()
+                  if c_type not in ("Bot", "User"):
+                      fail(
+                          f"Invalid creator type '{c_type}' in ALLOWED_GATEKEEPER_CREATORS "
+                          "(expected 'Bot' or 'User')"
+                      )
+                  if not CREATOR_LOGIN_RE.match(c_login):
+                      fail(f"Invalid creator login '{c_login}' in ALLOWED_GATEKEEPER_CREATORS")
+                  allowed.add((c_type, c_login.lower()))
+              if not allowed:
+                  fail("ALLOWED_GATEKEEPER_CREATORS resolved to empty set")
+              return allowed
+
           if not token:
               fail("GH_TOKEN is missing")
+          if not event_name:
+              fail("GITHUB_EVENT_NAME is missing")
           if "/" not in repo_slug:
               fail(f"GITHUB_REPOSITORY is invalid: '{repo_slug}'")
           owner, repo = repo_slug.split("/", 1)
           if not owner or not repo or "/" in repo:
               fail(f"GITHUB_REPOSITORY is invalid: '{repo_slug}'")
-          if not commit_sha:
-              fail("GITHUB_SHA is missing")
+          if not HEX40_RE.match(commit_sha):
+              fail(f"GITHUB_SHA is missing or invalid 40-hex SHA: '{commit_sha}'")
+          if mg_base_sha and not HEX40_RE.match(mg_base_sha):
+              fail(f"MG_BASE_SHA is invalid 40-hex SHA: '{mg_base_sha}'")
+          allowed_creators = parse_allowed_creators(allowed_raw)
 
           base_headers = {
               "Authorization": f"Bearer {token}",
@@ -1388,14 +1427,11 @@ jobs:
                           return m.group(1)
               return None
 
-          ref_match = re.match(r"^refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)(?:-|$)", git_ref)
-          ref_pr_num = int(ref_match.group(1)) if ref_match else None
-
-          gql_query = """
-          query($owner: String!, $name: String!, $cursor: String) {
+          MERGE_QUEUE_GQL = """
+          query($owner: String!, $name: String!, $branch: String!, $cursor: String) {
             repository(owner: $owner, name: $name) {
-              mergeQueue(branch: "main") {
-                entries(first: 20, after: $cursor) {
+              mergeQueue(branch: $branch) {
+                entries(first: 100, after: $cursor) {
                   pageInfo {
                     hasNextPage
                     endCursor
@@ -1421,43 +1457,150 @@ jobs:
           }
           """
 
-          queue_nodes = []
-          cursor = None
-          merge_queue_present = True
-          for page in range(MAX_GQL_PAGES):
-              doc, _ = http_json(
-                  graphql_url,
-                  {"query": gql_query, "variables": {"owner": owner, "name": repo, "cursor": cursor}},
-              )
-              if not isinstance(doc, dict):
-                  fail("GraphQL response is not a JSON object")
-              if doc.get("errors"):
-                  fail(f"GraphQL mergeQueue query returned errors: {doc['errors']}")
-              repo_doc = (doc.get("data") or {}).get("repository")
-              if not isinstance(repo_doc, dict):
-                  fail(f"GraphQL repository lookup returned null for {repo_slug}")
-              mq = repo_doc.get("mergeQueue")
-              if mq is None:
-                  merge_queue_present = False
-                  break
-              entries = mq.get("entries")
-              if not isinstance(entries, dict):
-                  merge_queue_present = False
-                  break
-              nodes = entries.get("nodes")
-              if not isinstance(nodes, list):
-                  fail("GraphQL mergeQueue.entries.nodes is not a list")
-              queue_nodes.extend(nodes)
-              page_info = entries.get("pageInfo") or {}
-              if page_info.get("hasNextPage"):
-                  cursor = page_info.get("endCursor")
-                  if not cursor:
-                      fail("GraphQL mergeQueue pagination missing endCursor")
-                  if page + 1 >= MAX_GQL_PAGES:
-                      fail(f"GraphQL mergeQueue exceeded {MAX_GQL_PAGES} pages without completing")
-              else:
-                  break
+          def fetch_merge_queue_nodes(branch: str):
+              nodes_all = []
+              cursor = None
+              mq_present = True
+              for page in range(MAX_GQL_PAGES):
+                  doc, _ = http_json(
+                      graphql_url,
+                      {
+                          "query": MERGE_QUEUE_GQL,
+                          "variables": {
+                              "owner": owner,
+                              "name": repo,
+                              "branch": branch,
+                              "cursor": cursor,
+                          },
+                      },
+                  )
+                  if not isinstance(doc, dict):
+                      fail("GraphQL response is not a JSON object")
+                  if doc.get("errors"):
+                      fail(f"GraphQL mergeQueue(branch='{branch}') returned errors: {doc['errors']}")
+                  repo_doc = (doc.get("data") or {}).get("repository")
+                  if not isinstance(repo_doc, dict):
+                      fail(f"GraphQL repository lookup returned null for {repo_slug}")
+                  mq = repo_doc.get("mergeQueue")
+                  if mq is None:
+                      mq_present = False
+                      break
+                  entries = mq.get("entries")
+                  if not isinstance(entries, dict):
+                      mq_present = False
+                      break
+                  nodes = entries.get("nodes")
+                  if not isinstance(nodes, list):
+                      fail(f"GraphQL mergeQueue(branch='{branch}').entries.nodes is not a list")
+                  nodes_all.extend(nodes)
+                  page_info = entries.get("pageInfo") or {}
+                  if page_info.get("hasNextPage"):
+                      cursor = page_info.get("endCursor")
+                      if not cursor:
+                          fail(f"GraphQL mergeQueue(branch='{branch}') pagination missing endCursor")
+                      if page + 1 >= MAX_GQL_PAGES:
+                          fail(
+                              f"GraphQL mergeQueue(branch='{branch}') exceeded "
+                              f"{MAX_GQL_PAGES} pages without completing"
+                          )
+                  else:
+                      break
+              return mq_present, nodes_all
 
+          def fetch_queue_matching_ref_shas():
+              url = (
+                  f"{api_base}/repos/{urllib.parse.quote(owner, safe='')}/"
+                  f"{urllib.parse.quote(repo, safe='')}/git/matching-refs/heads/gh-readonly-queue/?per_page=100"
+              )
+              ref_shas = set()
+              for page in range(MAX_REF_PAGES):
+                  doc, link_hdr = http_json(url)
+                  if not isinstance(doc, list):
+                      fail("REST matching-refs response is not a JSON list")
+                  for item in doc:
+                      if not isinstance(item, dict):
+                          fail("Malformed REST matching-refs entry")
+                      obj = item.get("object")
+                      if not isinstance(obj, dict):
+                          fail("REST matching-refs entry missing object dict")
+                      sha = obj.get("sha")
+                      if not isinstance(sha, str) or not HEX40_RE.match(sha):
+                          fail(f"REST matching-refs entry has invalid object.sha: {sha!r}")
+                      ref_shas.add(sha.lower())
+                  next_url = parse_next_link(link_hdr)
+                  if not next_url:
+                      return ref_shas
+                  parsed_next = urllib.parse.urlsplit(next_url)
+                  if (parsed_next.scheme, parsed_next.netloc) != (api_origin.scheme, api_origin.netloc):
+                      fail("REST matching-refs pagination pointed to unexpected host")
+                  if page + 1 >= MAX_REF_PAGES:
+                      fail(f"REST matching-refs exceeded {MAX_REF_PAGES} pages without completing")
+                  url = next_url
+              return ref_shas
+
+          # ------------------------------------------------------------------
+          # Non-merge_group events: block active Merge Queue SHA replay
+          # ------------------------------------------------------------------
+          if event_name != "merge_group":
+              if git_ref.startswith("refs/heads/gh-readonly-queue/"):
+                  fail(
+                      f"non-merge_group event '{event_name}' cannot emit gate/merge=success "
+                      f"on Merge Queue ref '{git_ref}'"
+                  )
+              candidate_shas = {commit_sha}
+              if event_name == "pull_request":
+                  if not HEX40_RE.match(pr_head_sha):
+                      fail(f"pull_request event missing valid 40-hex PR_HEAD_SHA: '{pr_head_sha}'")
+                  candidate_shas.add(pr_head_sha)
+
+              branches_to_check = []
+              for b in (base_ref or "main", "main"):
+                  if b and b not in branches_to_check:
+                      branches_to_check.append(b)
+
+              active_queue_shas = set()
+              for branch in branches_to_check:
+                  _, nodes = fetch_merge_queue_nodes(branch)
+                  for node in nodes:
+                      if not isinstance(node, dict):
+                          fail(f"Malformed GraphQL mergeQueue(branch='{branch}') entry node")
+                      hc = node.get("headCommit")
+                      if hc is None:
+                          continue
+                      if not isinstance(hc, dict):
+                          fail(f"Malformed headCommit on mergeQueue(branch='{branch}') entry")
+                      oid = hc.get("oid")
+                      if oid is None:
+                          continue
+                      if not isinstance(oid, str) or not HEX40_RE.match(oid):
+                          fail(f"Invalid headCommit.oid on mergeQueue(branch='{branch}') entry: {oid!r}")
+                      active_queue_shas.add(oid.lower())
+
+              active_queue_shas.update(fetch_queue_matching_ref_shas())
+
+              replayed = sorted(candidate_shas & active_queue_shas)
+              if replayed:
+                  shas_str = ", ".join(s[:12] for s in replayed)
+                  fail(
+                      f"non-merge_group event '{event_name}' targets active Merge Queue commit "
+                      f"SHA(s) [{shas_str}]; non-merge_group runs cannot emit gate/merge=success "
+                      "for active Merge Queue commits"
+                  )
+
+              print(
+                  f"[gate/merge] OK: non-merge_group event ({event_name}) targets non-queue commit(s); "
+                  f"merge_group {REQUIRED_CONTEXT} enforcement runs on merge_group"
+              )
+              sys.exit(0)
+
+          # ------------------------------------------------------------------
+          # merge_group event: exact baseCommit->headCommit chain + creator-pinned
+          # two-pass linearizable GraphQL status verification
+          # ------------------------------------------------------------------
+          ref_match = re.match(r"^refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)(?:-|$)", git_ref)
+          ref_pr_num = int(ref_match.group(1)) if ref_match else None
+
+          merge_queue_present, queue_nodes = fetch_merge_queue_nodes("main")
           if not merge_queue_present or not queue_nodes:
               fail("GraphQL mergeQueue returned null/empty for merge_group run; failing closed")
 
@@ -1470,7 +1613,7 @@ jobs:
               if not isinstance(pos, int) or isinstance(pos, bool) or pos < 1:
                   fail(f"Invalid mergeQueue entry position: {pos!r}")
               hc = node.get("headCommit")
-              if isinstance(hc, dict) and hc.get("oid") == commit_sha:
+              if isinstance(hc, dict) and isinstance(hc.get("oid"), str) and hc["oid"].lower() == commit_sha:
                   matched_nodes.append(node)
 
           if not matched_nodes:
@@ -1496,49 +1639,52 @@ jobs:
               head_oid = hc.get("oid")
               if not head_oid:
                   continue
-              if not isinstance(head_oid, str):
+              if not isinstance(head_oid, str) or not HEX40_RE.match(head_oid):
                   fail(f"Invalid headCommit.oid on mergeQueue entry at position {node['position']}")
-              if head_oid in by_head:
-                  fail(f"Duplicate headCommit.oid {head_oid[:12]} in mergeQueue entries")
-              by_head[head_oid] = node
+              head_oid_l = head_oid.lower()
+              if head_oid_l in by_head:
+                  fail(f"Duplicate headCommit.oid {head_oid_l[:12]} in mergeQueue entries")
+              by_head[head_oid_l] = node
 
           chain = []
           visited = set()
           cur = matched
           while True:
               cur_head = (cur.get("headCommit") or {}).get("oid")
-              if not isinstance(cur_head, str) or not cur_head:
-                  fail(f"mergeQueue entry at position {cur['position']} missing headCommit.oid")
-              visited.add(cur_head)
+              if not isinstance(cur_head, str) or not HEX40_RE.match(cur_head):
+                  fail(f"mergeQueue entry at position {cur['position']} missing valid headCommit.oid")
+              cur_head_l = cur_head.lower()
+              visited.add(cur_head_l)
               chain.append(cur)
 
               bc = cur.get("baseCommit")
               base_oid = bc.get("oid") if isinstance(bc, dict) else None
-              if not isinstance(base_oid, str) or len(base_oid) < 7:
+              if not isinstance(base_oid, str) or not HEX40_RE.match(base_oid):
                   fail(f"mergeQueue entry at position {cur['position']} missing valid baseCommit.oid")
+              base_oid_l = base_oid.lower()
 
-              if mg_base_sha and base_oid == mg_base_sha:
+              if mg_base_sha and base_oid_l == mg_base_sha:
                   break
-              if base_oid in by_head:
-                  if base_oid in visited:
-                      fail(f"Cycle detected in mergeQueue baseCommit chain at {base_oid[:12]}")
-                  cur = by_head[base_oid]
+              if base_oid_l in by_head:
+                  if base_oid_l in visited:
+                      fail(f"Cycle detected in mergeQueue baseCommit chain at {base_oid_l[:12]}")
+                  cur = by_head[base_oid_l]
               else:
                   break
 
           oldest = chain[-1]
-          oldest_base_oid = (oldest.get("baseCommit") or {}).get("oid")
+          oldest_base_oid = ((oldest.get("baseCommit") or {}).get("oid") or "").lower()
           if mg_base_sha and oldest_base_oid != mg_base_sha:
               fail(
                   f"mergeQueue chain for {commit_sha[:12]} did not terminate at "
-                  f"MG_BASE_SHA {mg_base_sha[:12]} (oldest baseCommit={str(oldest_base_oid)[:12]})"
+                  f"MG_BASE_SHA {mg_base_sha[:12]} (oldest baseCommit={oldest_base_oid[:12]})"
               )
 
           batch_nodes = list(reversed(chain))
           if not batch_nodes:
               fail("Selected mergeQueue batch is empty")
 
-          seen = set()
+          seen_pr_nums = set()
           for node in batch_nodes:
               pr = node.get("pullRequest")
               if not isinstance(pr, dict):
@@ -1547,70 +1693,178 @@ jobs:
               head_sha = pr.get("headRefOid")
               if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
                   fail(f"mergeQueue entry at position {node['position']} has invalid PR number: {pr_num!r}")
-              if not isinstance(head_sha, str) or len(head_sha) < 7:
+              if not isinstance(head_sha, str) or not HEX40_RE.match(head_sha):
                   fail(f"PR #{pr_num} in mergeQueue has invalid headRefOid: {head_sha!r}")
-              key = (pr_num, head_sha)
-              if key not in seen:
-                  seen.add(key)
-                  selected_prs.append(key)
+              if pr_num in seen_pr_nums:
+                  fail(f"Duplicate PR #{pr_num} in traced mergeQueue chain")
+              seen_pr_nums.add(pr_num)
+              selected_prs.append((pr_num, head_sha.lower()))
 
-          selected_nums = {num for num, _ in selected_prs}
-          if ref_pr_num is not None and ref_pr_num not in selected_nums:
+          if ref_pr_num is not None and ref_pr_num not in seen_pr_nums:
               fail(
                   f"GITHUB_REF PR #{ref_pr_num} is not in traced mergeQueue chain "
-                  f"{sorted(selected_nums)} for {commit_sha[:12]}"
+                  f"{sorted(seen_pr_nums)} for {commit_sha[:12]}"
               )
 
           if not selected_prs:
               fail("No queued PRs resolved for merge_group verification")
 
-          def get_latest_review_status(pr_num: int, head_sha: str):
-              url = (
-                  f"{api_base}/repos/{urllib.parse.quote(owner, safe='')}/"
-                  f"{urllib.parse.quote(repo, safe='')}/commits/"
-                  f"{urllib.parse.quote(head_sha, safe='')}/status?per_page=100"
-              )
-              for page in range(MAX_STATUS_PAGES):
-                  doc, link_hdr = http_json(url)
-                  if not isinstance(doc, dict):
-                      fail(f"PR #{pr_num} ({head_sha[:12]}) combined status response is not a JSON object")
-                  statuses = doc.get("statuses")
-                  if not isinstance(statuses, list):
-                      fail(f"PR #{pr_num} ({head_sha[:12]}) combined status response missing statuses list")
-                  for item in statuses:
-                      if isinstance(item, dict) and item.get("context") == REQUIRED_CONTEXT:
-                          state = item.get("state")
-                          return state if isinstance(state, str) and state else "missing"
-                  next_url = parse_next_link(link_hdr)
-                  if not next_url:
-                      return "missing"
-                  parsed_next = urllib.parse.urlsplit(next_url)
-                  if (parsed_next.scheme, parsed_next.netloc) != (api_origin.scheme, api_origin.netloc):
-                      fail(f"PR #{pr_num} ({head_sha[:12]}) status pagination pointed to unexpected host")
-                  if page + 1 >= MAX_STATUS_PAGES:
-                      fail(
-                          f"PR #{pr_num} ({head_sha[:12]}) status paginated beyond "
-                          f"{MAX_STATUS_PAGES} pages without finding {REQUIRED_CONTEXT}"
-                      )
-                  url = next_url
-              return "missing"
-
-          blocked = False
-          for pr_num, head_sha in selected_prs:
-              state = get_latest_review_status(pr_num, head_sha)
-              if state != "success":
-                  print(
-                      f"[gate/merge] BLOCKED: PR #{pr_num} ({head_sha[:12]}) "
-                      f"{REQUIRED_CONTEXT} is '{state}' (expected 'success')",
-                      file=sys.stderr,
+          def verify_batched_statuses(pass_label: str):
+              var_defs = ["$owner: String!", "$name: String!", "$context: String!"]
+              selections = []
+              variables = {
+                  "owner": owner,
+                  "name": repo,
+                  "context": REQUIRED_CONTEXT,
+              }
+              for idx, (_, head_sha) in enumerate(selected_prs):
+                  var_defs.append(f"$sha{idx}: GitObjectID!")
+                  variables[f"sha{idx}"] = head_sha
+                  selections.append(
+                      f"c{idx}: object(oid: $sha{idx}) {{\n"
+                      "      ... on Commit {\n"
+                      "        oid\n"
+                      "        status {\n"
+                      "          context(name: $context) {\n"
+                      "            id\n"
+                      "            state\n"
+                      "            description\n"
+                      "            createdAt\n"
+                      "            creator {\n"
+                      "              login\n"
+                      "              __typename\n"
+                      "            }\n"
+                      "          }\n"
+                      "        }\n"
+                      "      }\n"
+                      "    }"
                   )
-                  blocked = True
 
-          if blocked:
-              sys.exit(1)
+              query = (
+                  f"query({', '.join(var_defs)}) {{\n"
+                  "  repository(owner: $owner, name: $name) {\n"
+                  "    " + "\n    ".join(selections) + "\n"
+                  "  }\n"
+                  "}"
+              )
+              doc, _ = http_json(graphql_url, {"query": query, "variables": variables})
+              if not isinstance(doc, dict):
+                  fail(f"GraphQL status {pass_label} response is not a JSON object")
+              if doc.get("errors"):
+                  fail(f"GraphQL status {pass_label} returned errors: {doc['errors']}")
+              repo_doc = (doc.get("data") or {}).get("repository")
+              if not isinstance(repo_doc, dict):
+                  fail(f"GraphQL status {pass_label} repository lookup returned null for {repo_slug}")
 
-          summary = ", ".join(f"#{num} ({sha[:12]})" for num, sha in selected_prs)
-          print(f"[gate/merge] PASS: Verified {REQUIRED_CONTEXT}=success on queued PR(s): {summary}")
+              snapshot = {}
+              blocked = False
+              for idx, (pr_num, head_sha) in enumerate(selected_prs):
+                  commit_obj = repo_doc.get(f"c{idx}")
+                  if not isinstance(commit_obj, dict):
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          "commit object missing from GraphQL response",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  got_oid = commit_obj.get("oid")
+                  if not isinstance(got_oid, str) or got_oid.lower() != head_sha:
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"GraphQL oid mismatch (got '{got_oid}')",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  status_obj = commit_obj.get("status")
+                  ctx_obj = status_obj.get("context") if isinstance(status_obj, dict) else None
+                  if not isinstance(ctx_obj, dict):
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} is 'missing' (expected 'SUCCESS')",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  state = ctx_obj.get("state")
+                  if state != "SUCCESS":
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} is '{state or 'missing'}' (expected 'SUCCESS')",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  status_id = ctx_obj.get("id")
+                  if not isinstance(status_id, str) or not status_id.strip():
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} missing immutable status id",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  creator = ctx_obj.get("creator")
+                  if not isinstance(creator, dict):
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} has missing/null creator identity",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  c_type = creator.get("__typename")
+                  c_login = creator.get("login")
+                  if not isinstance(c_type, str) or not isinstance(c_login, str) or not c_login.strip():
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} has malformed creator identity: {creator!r}",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  creator_key = (c_type, c_login.strip().lower())
+                  if creator_key not in allowed_creators:
+                      print(
+                          f"[gate/merge] BLOCKED ({pass_label}): PR #{pr_num} ({head_sha[:12]}) "
+                          f"{REQUIRED_CONTEXT} creator '{c_type}:{c_login}' is not authorized",
+                          file=sys.stderr,
+                      )
+                      blocked = True
+                      continue
+                  snapshot[pr_num] = (head_sha, status_id.strip(), creator_key)
+
+              if blocked:
+                  sys.exit(1)
+              return snapshot
+
+          snap1 = verify_batched_statuses("pass 1")
+          if len(selected_prs) > 1:
+              snap2 = verify_batched_statuses("pass 2")
+              if snap2 != snap1:
+                  for pr_num, head_sha in selected_prs:
+                      if snap1.get(pr_num) != snap2.get(pr_num):
+                          print(
+                              f"[gate/merge] BLOCKED: PR #{pr_num} ({head_sha[:12]}) "
+                              f"{REQUIRED_CONTEXT} mutated between pass 1 ({snap1.get(pr_num)}) "
+                              f"and pass 2 ({snap2.get(pr_num)})",
+                              file=sys.stderr,
+                          )
+                  fail(
+                      "Non-linearizable multi-PR status snapshot detected across two-pass check; "
+                      "failing closed"
+                  )
+
+          summary = ", ".join(
+              f"#{num} ({sha[:12]}, {snap1[num][2][0]}:{snap1[num][2][1]})"
+              for num, sha in selected_prs
+          )
+          passes = 2 if len(selected_prs) > 1 else 1
+          print(
+              f"[gate/merge] PASS: Verified {REQUIRED_CONTEXT}=SUCCESS on queued PR(s) "
+              f"({passes}-pass snapshot): {summary}"
+          )
           PY
 
       - name: Download Linux GCC 13 hashes artifact
