@@ -10,6 +10,14 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define AE_ANIM_FORCEINLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define AE_ANIM_FORCEINLINE __forceinline
+#else
+#define AE_ANIM_FORCEINLINE inline
+#endif
+
 namespace ae::anim {
 
 inline constexpr float kPi = 3.14159265358979323846f;
@@ -18,16 +26,16 @@ inline constexpr float kHalfPi = 1.57079632679489661923f;
 inline constexpr float kDeg2Rad = kPi / 180.0f;
 inline constexpr float kRad2Deg = 180.0f / kPi;
 
-inline float clampf(float x, float lo, float hi) noexcept {
+AE_ANIM_FORCEINLINE float clampf(float x, float lo, float hi) noexcept {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
 }
-inline float clamp01(float x) noexcept { return clampf(x, 0.0f, 1.0f); }
-inline float lerpf(float a, float b, float t) noexcept { return a + (b - a) * t; }
+AE_ANIM_FORCEINLINE float clamp01(float x) noexcept { return clampf(x, 0.0f, 1.0f); }
+AE_ANIM_FORCEINLINE float lerpf(float a, float b, float t) noexcept { return a + (b - a) * t; }
 inline float smootherstep(float x) noexcept {
     float t = clamp01(x);
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 }
-inline bool isFiniteF32(float x) noexcept {
+AE_ANIM_FORCEINLINE bool isFiniteF32(float x) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(x);
     return (bits & 0x7F800000u) != 0x7F800000u;
 }
@@ -35,13 +43,25 @@ inline float detCanonicalZero(float x) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(x);
     return ((bits & 0x7FFFFFFFu) == 0u) ? 0.0f : x;
 }
-inline float detAbs(float x) noexcept {
+AE_ANIM_FORCEINLINE float detAbs(float x) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(x) & 0x7FFFFFFFu;
     return std::bit_cast<float>(bits);
 }
 
 inline float detFloor(float x) noexcept { return ae::core::det_floor(x); }
-inline float detSqrt(float x) noexcept { return ae::core::det_sqrt(x); }
+AE_ANIM_FORCEINLINE float detSqrt(float x) noexcept {
+    // 0-bit identical inline positive-normal fast path matching ae::core::det_sqrt.
+    const uint32_t raw = std::bit_cast<uint32_t>(x);
+    if ((raw - 0x00800000u) < 0x7F000000u) [[likely]] {
+        const uint32_t lut_idx = ((raw >> 15) ^ 0x100u) & 0x1FFu;
+        const uint32_t scale_bits = ((raw + 0x3F800000u) >> 1) & 0x7F800000u;
+        float y = ae::core::kSqrtSeedLut512[lut_idx] * std::bit_cast<float>(scale_bits);
+        y = 0.5f * (y + (x / y));
+        y = 0.5f * (y + (x / y));
+        return y;
+    }
+    return ae::core::det_sqrt(x);
+}
 inline float detSin(float x) noexcept { return ae::core::det_sin(x); }
 inline float detCos(float x) noexcept { return ae::core::det_cos(x); }
 inline void  detSinCos(float x, float& s, float& c) noexcept { ae::core::det_sincos(x, s, c); }
@@ -88,34 +108,34 @@ inline float detExp(float x) noexcept { return det_exp_f32(x); }
 
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
-    Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
-    Vec3 operator-(const Vec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
-    Vec3 operator-() const { return {-x, -y, -z}; }
-    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
-    Vec3 operator/(float s) const { return {x / s, y / s, z / s}; }
-    Vec3& operator+=(const Vec3& o) { x += o.x; y += o.y; z += o.z; return *this; }
-    Vec3& operator-=(const Vec3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
-    Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
+    AE_ANIM_FORCEINLINE Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    AE_ANIM_FORCEINLINE Vec3 operator-(const Vec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    AE_ANIM_FORCEINLINE Vec3 operator-() const { return {-x, -y, -z}; }
+    AE_ANIM_FORCEINLINE Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+    AE_ANIM_FORCEINLINE Vec3 operator/(float s) const { return {x / s, y / s, z / s}; }
+    AE_ANIM_FORCEINLINE Vec3& operator+=(const Vec3& o) { x += o.x; y += o.y; z += o.z; return *this; }
+    AE_ANIM_FORCEINLINE Vec3& operator-=(const Vec3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
+    AE_ANIM_FORCEINLINE Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
 };
 
-inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline Vec3 cross(const Vec3& a, const Vec3& b) {
+AE_ANIM_FORCEINLINE float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+AE_ANIM_FORCEINLINE Vec3 cross(const Vec3& a, const Vec3& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
-inline float lengthSq(const Vec3& v) { return dot(v, v); }
-inline float length(const Vec3& v) { return detSqrt(lengthSq(v)); }
-inline Vec3 normalize(const Vec3& v) {
+AE_ANIM_FORCEINLINE float lengthSq(const Vec3& v) { return dot(v, v); }
+AE_ANIM_FORCEINLINE float length(const Vec3& v) { return detSqrt(lengthSq(v)); }
+AE_ANIM_FORCEINLINE Vec3 normalize(const Vec3& v) {
     const float l = detSqrt(lengthSq(v));
     if (!(l > 1e-12f)) return Vec3{0.0f, 1.0f, 0.0f};
     const float inv = 1.0f / l;
     return {v.x * inv, v.y * inv, v.z * inv};
 }
-inline Vec3 lerp(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
+AE_ANIM_FORCEINLINE Vec3 lerp(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
 
 struct Quat {
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
-    static Quat identity() { return {0.0f, 0.0f, 0.0f, 1.0f}; }
-    static Quat normalize(const Quat& q) {
+    AE_ANIM_FORCEINLINE static Quat identity() { return {0.0f, 0.0f, 0.0f, 1.0f}; }
+    AE_ANIM_FORCEINLINE static Quat normalize(const Quat& q) {
         const float l = detSqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
         if (!(l > 1e-12f)) return identity();
         const float inv = 1.0f / l;
@@ -150,10 +170,10 @@ struct Quat {
         if (lengthSq(c) < 1e-14f && d > 0.0f) return identity();
         return normalize({c.x, c.y, c.z, 1.0f + d});
     }
-    Quat operator-() const { return {-x, -y, -z, -w}; }
-    Quat operator+(const Quat& o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
-    Quat operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
-    Quat operator*(const Quat& o) const {
+    AE_ANIM_FORCEINLINE Quat operator-() const { return {-x, -y, -z, -w}; }
+    AE_ANIM_FORCEINLINE Quat operator+(const Quat& o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
+    AE_ANIM_FORCEINLINE Quat operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
+    AE_ANIM_FORCEINLINE Quat operator*(const Quat& o) const {
         return {
             w * o.x + x * o.w + y * o.z - z * o.y,
             w * o.y - x * o.z + y * o.w + z * o.x,
@@ -161,19 +181,19 @@ struct Quat {
             w * o.w - x * o.x - y * o.y - z * o.z
         };
     }
-    Quat conjugate() const { return {-x, -y, -z, w}; }
-    Vec3 rotate(const Vec3& v) const {
+    AE_ANIM_FORCEINLINE Quat conjugate() const { return {-x, -y, -z, w}; }
+    AE_ANIM_FORCEINLINE Vec3 rotate(const Vec3& v) const {
         Vec3 u{x, y, z};
         Vec3 t = cross(u, v) * 2.0f;
         return v + t * w + cross(u, t);
     }
 };
 
-inline float dot(const Quat& a, const Quat& b) {
+AE_ANIM_FORCEINLINE float dot(const Quat& a, const Quat& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
 
-inline Quat nlerp(const Quat& a, const Quat& b, float t) {
+AE_ANIM_FORCEINLINE Quat nlerp(const Quat& a, const Quat& b, float t) {
     Quat bb = (dot(a, b) < 0.0f) ? -b : b;
     return Quat::normalize({
         a.x + (bb.x - a.x) * t,
@@ -200,7 +220,7 @@ struct alignas(16) DualQuat {
         Quat tq{t.x, t.y, t.z, 0.0f};
         return {r, (tq * r) * 0.5f};
     }
-    static DualQuat fromUnitRotTrans(const Quat& r, const Vec3& t) noexcept {
+    AE_ANIM_FORCEINLINE static DualQuat fromUnitRotTrans(const Quat& r, const Vec3& t) noexcept {
         return {r, {
             0.5f * ( t.x * r.w + t.y * r.z - t.z * r.y),
             0.5f * (-t.x * r.z + t.y * r.w + t.z * r.x),

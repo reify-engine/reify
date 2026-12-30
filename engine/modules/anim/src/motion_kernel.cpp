@@ -95,30 +95,34 @@ inline float wrapUnitPhase(float x) noexcept {
     return detFmod(x, 1.0f);
 }
 
-inline Quat quatFromAxisX(float rad) noexcept {
+AE_ANIM_FORCEINLINE Quat quatFromAxisX(float rad) noexcept {
     float s = 0.0f, c = 1.0f;
     detSinCos(0.5f * rad, s, c);
     return {s, 0.0f, 0.0f, c};
 }
 
-inline Quat quatFromAxisY(float rad) noexcept {
+AE_ANIM_FORCEINLINE Quat quatFromAxisY(float rad) noexcept {
     float s = 0.0f, c = 1.0f;
     detSinCos(0.5f * rad, s, c);
     return {0.0f, s, 0.0f, c};
 }
 
-inline Quat quatFromAxisZ(float rad) noexcept {
+AE_ANIM_FORCEINLINE Quat quatFromAxisZ(float rad) noexcept {
     float s = 0.0f, c = 1.0f;
     detSinCos(0.5f * rad, s, c);
     return {0.0f, 0.0f, s, c};
 }
 
-inline bool isNearIdentityQuat(const Quat& q) noexcept {
-    return (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && q.w == 1.0f);
+AE_ANIM_FORCEINLINE bool isNearIdentityQuat(const Quat& q) noexcept {
+    const uint32_t bx = std::bit_cast<uint32_t>(q.x) & 0x7FFFFFFFu;
+    const uint32_t by = std::bit_cast<uint32_t>(q.y) & 0x7FFFFFFFu;
+    const uint32_t bz = std::bit_cast<uint32_t>(q.z) & 0x7FFFFFFFu;
+    const uint32_t bw = std::bit_cast<uint32_t>(q.w) ^ 0x3F800000u;
+    return ((bx | by | bz | bw) == 0u);
 }
 
 // Fast shortest-arc rotation between two ALREADY-UNIT vectors (sub-microradian accuracy, zero deadzone!)
-inline Quat fromUnitToUnit(const Vec3& a, const Vec3& b) noexcept {
+AE_ANIM_FORCEINLINE Quat fromUnitToUnit(const Vec3& a, const Vec3& b) noexcept {
     const float d = clampf(dot(a, b), -1.0f, 1.0f);
     if (d < -0.999999f) {
         const Vec3 orth = (detAbs(a.x) < 0.8f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 0.0f, 1.0f};
@@ -286,6 +290,11 @@ void RigTopology64::makeBindPose(Pose64& out) const noexcept {
 }
 
 void RigTopology64::driveHelpers(Pose64& localPose) const noexcept {
+    uint32_t cachedSkirtA = ~0u;
+    uint32_t cachedSkirtB = ~0u;
+    Vec3 cachedDirA{};
+    Vec3 cachedDirB{};
+
     for (uint32_t h = 0u; h < helperCount; ++h) {
         const auto& rule = helperDrivers[h];
         if (rule.targetBone < 0 || static_cast<uint32_t>(rule.targetBone) >= count) continue;
@@ -300,39 +309,123 @@ void RigTopology64::driveHelpers(Pose64& localPose) const noexcept {
             if (isNearIdentityQuat(localPose.local[srcA].r)) continue;
             Quat twist = ae::anim::extractTwistAroundAxis(localPose.local[srcA].r, rule.axis);
             localPose.local[dst].r = nlerp(Quat::identity(), twist, rule.ratio);
-        } else if (rule.kind == ae::anim::HelperDriverKind::SkirtFlareFront &&
+        } else if ((rule.kind == ae::anim::HelperDriverKind::SkirtFlareFront ||
+                    rule.kind == ae::anim::HelperDriverKind::SkirtFlareBack) &&
                    rule.srcBoneB >= 0 && static_cast<uint32_t>(rule.srcBoneB) < count) {
-            auto fwdAngle = [](const Quat& q) noexcept {
-                const Vec3 d = q.rotate({0.0f, -1.0f, 0.0f});
-                return (d.z <= 0.0f && d.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(d.z, -d.y));
-            };
-            const float ang = std::max(fwdAngle(localPose.local[srcA].r),
-                                       fwdAngle(localPose.local[static_cast<uint32_t>(rule.srcBoneB)].r));
-            if (ang == 0.0f) {
-                localPose.local[dst].r = Quat::identity();
-            } else if (rule.axis.x == 1.0f && rule.axis.y == 0.0f && rule.axis.z == 0.0f) {
-                localPose.local[dst].r = quatFromAxisX(-ang * rule.ratio);
-            } else {
-                localPose.local[dst].r = Quat::fromAxisAngle(rule.axis, -ang * rule.ratio);
+            const uint32_t srcB = static_cast<uint32_t>(rule.srcBoneB);
+            if (srcA != cachedSkirtA || srcB != cachedSkirtB) {
+                cachedDirA = localPose.local[srcA].r.rotate({0.0f, -1.0f, 0.0f});
+                cachedDirB = localPose.local[srcB].r.rotate({0.0f, -1.0f, 0.0f});
+                cachedSkirtA = srcA;
+                cachedSkirtB = srcB;
             }
-        } else if (rule.kind == ae::anim::HelperDriverKind::SkirtFlareBack &&
-                   rule.srcBoneB >= 0 && static_cast<uint32_t>(rule.srcBoneB) < count) {
-            auto backAngle = [](const Quat& q) noexcept {
-                const Vec3 d = q.rotate({0.0f, -1.0f, 0.0f});
-                return (d.z >= 0.0f && d.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(-d.z, -d.y));
-            };
-            const float ang = std::max(backAngle(localPose.local[srcA].r),
-                                       backAngle(localPose.local[static_cast<uint32_t>(rule.srcBoneB)].r));
-            if (ang == 0.0f) {
-                localPose.local[dst].r = Quat::identity();
-            } else if (rule.axis.x == 1.0f && rule.axis.y == 0.0f && rule.axis.z == 0.0f) {
-                localPose.local[dst].r = quatFromAxisX(+ang * rule.ratio);
+            float ang = 0.0f;
+            if (rule.kind == ae::anim::HelperDriverKind::SkirtFlareFront) {
+                const float a0 = (cachedDirA.z <= 0.0f && cachedDirA.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(cachedDirA.z, -cachedDirA.y));
+                const float a1 = (cachedDirB.z <= 0.0f && cachedDirB.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(cachedDirB.z, -cachedDirB.y));
+                ang = std::max(a0, a1);
+                if (ang == 0.0f) {
+                    localPose.local[dst].r = Quat::identity();
+                } else if (rule.axis.x == 1.0f && rule.axis.y == 0.0f && rule.axis.z == 0.0f) {
+                    localPose.local[dst].r = quatFromAxisX(-ang * rule.ratio);
+                } else {
+                    localPose.local[dst].r = Quat::fromAxisAngle(rule.axis, -ang * rule.ratio);
+                }
             } else {
-                localPose.local[dst].r = Quat::fromAxisAngle(rule.axis, +ang * rule.ratio);
+                const float a0 = (cachedDirA.z >= 0.0f && cachedDirA.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(-cachedDirA.z, -cachedDirA.y));
+                const float a1 = (cachedDirB.z >= 0.0f && cachedDirB.y < 0.0f) ? 0.0f : std::max(0.0f, detAtan2(-cachedDirB.z, -cachedDirB.y));
+                ang = std::max(a0, a1);
+                if (ang == 0.0f) {
+                    localPose.local[dst].r = Quat::identity();
+                } else if (rule.axis.x == 1.0f && rule.axis.y == 0.0f && rule.axis.z == 0.0f) {
+                    localPose.local[dst].r = quatFromAxisX(+ang * rule.ratio);
+                } else {
+                    localPose.local[dst].r = Quat::fromAxisAngle(rule.axis, +ang * rule.ratio);
+                }
             }
         }
     }
 }
+
+namespace {
+
+template <bool ComputeSkinning>
+AE_ANIM_FORCEINLINE void computeFKIdentityOrderImpl(const RigTopology64& rig,
+                                                    const Pose64& src,
+                                                    WorldPose64& out) noexcept {
+    const uint32_t n = rig.count;
+    const bool stdInvBind = rig.hasStandardInvBind;
+    uint32_t i = 0u;
+    for (; i < n; ++i) {
+        if (src.local[i].s != 1.0f) break;
+        const int16_t par = rig.parent[i];
+        const Quat& lr = src.local[i].r;
+        const bool lrId = isNearIdentityQuat(lr);
+        if (par < 0) {
+            out.pos[i] = src.local[i].t;
+            out.rot[i] = lrId ? Quat::identity() : Quat::normalize(lr);
+        } else {
+            const uint32_t p = static_cast<uint32_t>(par);
+            const Quat& pr = out.rot[p];
+            if (isNearIdentityQuat(pr)) {
+                out.rot[i] = lrId ? Quat::identity() : Quat::normalize(lr);
+                out.pos[i] = out.pos[p] + src.local[i].t;
+            } else {
+                out.rot[i] = lrId ? pr : Quat::normalize(pr * lr);
+                out.pos[i] = out.pos[p] + pr.rotate(src.local[i].t);
+            }
+        }
+        if constexpr (ComputeSkinning) {
+            if (par >= 0 && stdInvBind && lrId &&
+                src.local[i].t.x == rig.bindLocalPos[i].x &&
+                src.local[i].t.y == rig.bindLocalPos[i].y &&
+                src.local[i].t.z == rig.bindLocalPos[i].z) {
+                // Exact rigid-child invariant: T_i * T_{bind,i}^{-1} == T_p * T_{bind,p}^{-1}
+                out.skinDQ[i] = out.skinDQ[static_cast<uint32_t>(par)];
+            } else {
+                const Quat& wr = out.rot[i];
+                if (isNearIdentityQuat(wr)) {
+                    const Vec3 skinT = out.pos[i] + rig.invBindPos[i];
+                    out.skinDQ[i] = {Quat::identity(), {0.5f * skinT.x, 0.5f * skinT.y, 0.5f * skinT.z, 0.0f}};
+                } else {
+                    const Vec3 skinT = out.pos[i] + wr.rotate(rig.invBindPos[i]);
+                    out.skinDQ[i] = DualQuat::fromUnitRotTrans(wr, skinT);
+                }
+            }
+        }
+    }
+    if (i == n) {
+        if (out.hasNonUnitScale) {
+            for (uint32_t j = 0u; j < n; ++j) out.scale[j] = 1.0f;
+            out.hasNonUnitScale = false;
+        }
+        return;
+    }
+    out.hasNonUnitScale = true;
+    for (uint32_t j = 0u; j < i; ++j) out.scale[j] = 1.0f;
+    for (; i < n; ++i) {
+        const int16_t par = rig.parent[i];
+        const Quat& lr = src.local[i].r;
+        const bool lrId = isNearIdentityQuat(lr);
+        const float ls = (isFiniteF32(src.local[i].s) && src.local[i].s > 0.0f) ? src.local[i].s : 1.0f;
+        if (par < 0 || static_cast<uint32_t>(par) >= n) {
+            out.pos[i]   = src.local[i].t;
+            out.rot[i]   = lrId ? Quat::identity() : Quat::normalize(lr);
+            out.scale[i] = ls;
+        } else {
+            const uint32_t p = static_cast<uint32_t>(par);
+            out.scale[i] = out.scale[p] * ls;
+            out.rot[i]   = lrId ? out.rot[p] : Quat::normalize(out.rot[p] * lr);
+            out.pos[i]   = out.pos[p] + out.rot[p].rotate(src.local[i].t * out.scale[p]);
+        }
+        if constexpr (ComputeSkinning) {
+            const Vec3 skinT = out.pos[i] + out.rot[i].rotate(rig.invBindPos[i] * out.scale[i]);
+            out.skinDQ[i] = DualQuat::fromUnitRotTrans(out.rot[i], skinT);
+        }
+    }
+}
+
+} // namespace
 
 void RigTopology64::computeFK(const Pose64& localPose, WorldPose64& out,
                               bool autoDriveHelpers, bool computeSkinning) const noexcept {
@@ -348,69 +441,10 @@ void RigTopology64::computeFK(const Pose64& localPose, WorldPose64& out,
     const Pose64* src = &localPose;
 
     if (!hasEvalOrder || isIdentityEvalOrder) {
-        uint32_t i = 0u;
-        for (; i < count; ++i) {
-            if (src->local[i].s != 1.0f) break;
-            const int16_t par = parent[i];
-            const Quat& lr = src->local[i].r;
-            if (par < 0) {
-                out.pos[i] = src->local[i].t;
-                out.rot[i] = isNearIdentityQuat(lr) ? Quat::identity() : Quat::normalize(lr);
-            } else {
-                const uint32_t p = static_cast<uint32_t>(par);
-                const Quat& pr = out.rot[p];
-                if (isNearIdentityQuat(pr)) {
-                    out.rot[i] = isNearIdentityQuat(lr) ? Quat::identity() : Quat::normalize(lr);
-                    out.pos[i] = out.pos[p] + src->local[i].t;
-                } else {
-                    out.rot[i] = isNearIdentityQuat(lr) ? pr : Quat::normalize(pr * lr);
-                    out.pos[i] = out.pos[p] + pr.rotate(src->local[i].t);
-                }
-            }
-            if (computeSkinning) {
-                const Quat& wr = out.rot[i];
-                if (par >= 0 && hasStandardInvBind && isNearIdentityQuat(lr) &&
-                    src->local[i].t.x == bindLocalPos[i].x &&
-                    src->local[i].t.y == bindLocalPos[i].y &&
-                    src->local[i].t.z == bindLocalPos[i].z) {
-                    // Exact rigid-child invariant: T_i * T_{bind,i}^{-1} == T_p * T_{bind,p}^{-1}
-                    out.skinDQ[i] = out.skinDQ[static_cast<uint32_t>(par)];
-                } else if (isNearIdentityQuat(wr)) {
-                    const Vec3 skinT = out.pos[i] + invBindPos[i];
-                    out.skinDQ[i] = {Quat::identity(), {0.5f * skinT.x, 0.5f * skinT.y, 0.5f * skinT.z, 0.0f}};
-                } else {
-                    const Vec3 skinT = out.pos[i] + wr.rotate(invBindPos[i]);
-                    out.skinDQ[i] = DualQuat::fromUnitRotTrans(wr, skinT);
-                }
-            }
-        }
-        if (i == count) {
-            if (out.hasNonUnitScale) {
-                for (uint32_t j = 0u; j < count; ++j) out.scale[j] = 1.0f;
-                out.hasNonUnitScale = false;
-            }
-            return;
-        }
-        out.hasNonUnitScale = true;
-        for (uint32_t j = 0u; j < i; ++j) out.scale[j] = 1.0f;
-        for (; i < count; ++i) {
-            const int16_t par = parent[i];
-            const Quat& lr = src->local[i].r;
-            const float ls = (isFiniteF32(src->local[i].s) && src->local[i].s > 0.0f) ? src->local[i].s : 1.0f;
-            if (par < 0 || static_cast<uint32_t>(par) >= count) {
-                out.pos[i]   = src->local[i].t;
-                out.rot[i]   = isNearIdentityQuat(lr) ? Quat::identity() : Quat::normalize(lr);
-                out.scale[i] = ls;
-            } else {
-                const uint32_t p = static_cast<uint32_t>(par);
-                out.scale[i] = out.scale[p] * ls;
-                out.rot[i]   = isNearIdentityQuat(lr) ? out.rot[p] : Quat::normalize(out.rot[p] * lr);
-                out.pos[i]   = out.pos[p] + out.rot[p].rotate(src->local[i].t * out.scale[p]);
-            }
-            if (computeSkinning) {
-                const Vec3 skinT = out.pos[i] + out.rot[i].rotate(invBindPos[i] * out.scale[i]);
-                out.skinDQ[i] = DualQuat::fromUnitRotTrans(out.rot[i], skinT);
-            }
+        if (computeSkinning) {
+            computeFKIdentityOrderImpl<true>(*this, *src, out);
+        } else {
+            computeFKIdentityOrderImpl<false>(*this, *src, out);
         }
         return;
     }
@@ -982,17 +1016,30 @@ BalanceCoMOutput BalanceCoMController::update(const Vec3& worldVel, const Quat& 
 // =============================================================================
 // 5. MultiLinkIK (2-Bone Analytical + 4-Iteration Constrained FABRIK)
 // =============================================================================
-float solveTwoBoneIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64& wp,
-                       int16_t bUpper, int16_t bLower, int16_t bEnd,
-                       const Vec3& targetEndWorld, const Vec3& poleHintWorld,
-                       const Vec3& groundNormal, float ankleRollRad) noexcept {
+namespace {
+
+AE_ANIM_FORCEINLINE float solveTwoBoneIK64Core(const RigTopology64& rig, Pose64& localPose, WorldPose64& wp,
+                                               int16_t bUpper, int16_t bLower, int16_t bEnd,
+                                               const Vec3& targetEndWorld, const Vec3& poleHintWorld,
+                                               const Vec3& groundNormal, float ankleRollRad,
+                                               const LimbGaitState* cached) noexcept {
     const uint32_t u = static_cast<uint32_t>(bUpper);
     const uint32_t l = static_cast<uint32_t>(bLower);
     const uint32_t e = static_cast<uint32_t>(bEnd);
 
     const Vec3 hipPos = wp.pos[u];
-    const float L1 = length(localPose.local[l].t);
-    const float L2 = length(localPose.local[e].t);
+    const Vec3& lt = localPose.local[l].t;
+    const Vec3& et = localPose.local[e].t;
+    const bool useCachedU = (cached != nullptr &&
+                             lt.x == rig.bindLocalPos[l].x &&
+                             lt.y == rig.bindLocalPos[l].y &&
+                             lt.z == rig.bindLocalPos[l].z);
+    const bool useCachedL = (cached != nullptr &&
+                             et.x == rig.bindLocalPos[e].x &&
+                             et.y == rig.bindLocalPos[e].y &&
+                             et.z == rig.bindLocalPos[e].z);
+    const float L1 = useCachedU ? cached->segLen[0] : length(lt);
+    const float L2 = useCachedL ? cached->segLen[1] : length(et);
     const Vec3 toTarget = targetEndWorld - hipPos;
     const float dist = length(toTarget);
 
@@ -1015,7 +1062,8 @@ float solveTwoBoneIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64&
     const Quat parRot = (parUpper >= 0) ? wp.rot[static_cast<uint32_t>(parUpper)] : Quat::identity();
 
     // Align upper bone from bind child direction to desired knee direction (zero twist drift)
-    const Vec3 bindDirU = (L1 > 1e-12f) ? (localPose.local[l].t / L1) : Vec3{0.0f, 1.0f, 0.0f};
+    const Vec3 bindDirU = useCachedU ? cached->segBindDir[0]
+                                     : ((L1 > 1e-12f) ? (lt / L1) : Vec3{0.0f, 1.0f, 0.0f});
     const bool parIsId  = isNearIdentityQuat(parRot);
     const Vec3 curUpperDir = parIsId ? bindDirU : parRot.rotate(bindDirU);
     const Vec3 desUpperDir = normalize(kneeTarget - hipPos);
@@ -1024,17 +1072,18 @@ float solveTwoBoneIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64&
     localPose.local[u].r = parIsId ? newUpperWorld : Quat::normalize(parRot.conjugate() * newUpperWorld);
 
     wp.rot[u] = newUpperWorld;
-    wp.pos[l] = wp.pos[u] + wp.rot[u].rotate(localPose.local[l].t);
+    wp.pos[l] = wp.pos[u] + wp.rot[u].rotate(lt);
 
     // Align lower bone to targetEndWorld
-    const Vec3 bindDirL = (L2 > 1e-12f) ? (localPose.local[e].t / L2) : Vec3{0.0f, 1.0f, 0.0f};
+    const Vec3 bindDirL = useCachedL ? cached->segBindDir[1]
+                                     : ((L2 > 1e-12f) ? (et / L2) : Vec3{0.0f, 1.0f, 0.0f});
     const Vec3 curLowerDir = wp.rot[u].rotate(bindDirL);
     const Vec3 desLowerDir = normalize(targetEndWorld - wp.pos[l]);
     const Quat newLowerWorld = Quat::normalize(fromUnitToUnit(curLowerDir, desLowerDir) * wp.rot[u]);
     localPose.local[l].r = Quat::normalize(wp.rot[u].conjugate() * newLowerWorld);
 
     wp.rot[l] = newLowerWorld;
-    wp.pos[e] = wp.pos[l] + wp.rot[l].rotate(localPose.local[e].t);
+    wp.pos[e] = wp.pos[l] + wp.rot[l].rotate(et);
 
     // Conform end-effector orientation to groundNormal + optional heel/toe pitch roll
     const Quat rootRot = wp.rot[static_cast<uint32_t>(rig.rootBone)];
@@ -1049,6 +1098,16 @@ float solveTwoBoneIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64&
     wp.rot[e] = desEndWorld;
 
     return length(wp.pos[e] - targetEndWorld) * 1000.0f;
+}
+
+} // namespace
+
+float solveTwoBoneIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64& wp,
+                       int16_t bUpper, int16_t bLower, int16_t bEnd,
+                       const Vec3& targetEndWorld, const Vec3& poleHintWorld,
+                       const Vec3& groundNormal, float ankleRollRad) noexcept {
+    return solveTwoBoneIK64Core(rig, localPose, wp, bUpper, bLower, bEnd,
+                                targetEndWorld, poleHintWorld, groundNormal, ankleRollRad, nullptr);
 }
 
 float solveConstrainedFABRIK64(const RigTopology64& rig, Pose64& localPose, WorldPose64& wp,
@@ -1604,6 +1663,9 @@ bool MotionKernel::addLimb(const LimbChainConfig& cfg) noexcept {
     for (uint32_t k = 0u; k + 1u < cfg.boneCount; ++k) {
         const uint32_t childB = static_cast<uint32_t>(cfg.bones[k + 1u]);
         st.segLen[k] = length(rig.bindLocalPos[childB]);
+        st.segBindDir[k] = (st.segLen[k] > 1e-12f)
+                               ? (rig.bindLocalPos[childB] / st.segLen[k])
+                               : Vec3{0.0f, 1.0f, 0.0f};
         st.totalReach += st.segLen[k];
     }
     limbStates[idx] = st;
@@ -2134,9 +2196,9 @@ MotionStepTelemetry MotionKernel::stepLocomotion(const LocomotionInput& in, floa
             }
         }
         st.ikErrorMm = (cfg.boneCount == 3u)
-                           ? solveTwoBoneIK64(rig, currLocalPose, lastWorldPose,
-                                              cfg.bones[0], cfg.bones[1], cfg.bones[2],
-                                              st.currentTarget, poleWorld, nrm, ankleRoll)
+                           ? solveTwoBoneIK64Core(rig, currLocalPose, lastWorldPose,
+                                                  cfg.bones[0], cfg.bones[1], cfg.bones[2],
+                                                  st.currentTarget, poleWorld, nrm, ankleRoll, &st)
                            : solveConstrainedFABRIK64(rig, currLocalPose, lastWorldPose, cfg,
                                                       st.currentTarget, poleWorld, nrm, st.locked, ankleRoll);
         const uint32_t endB = static_cast<uint32_t>(cfg.bones[cfg.boneCount - 1u]);

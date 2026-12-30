@@ -960,6 +960,8 @@ void testKinematicsHardeningRegressions() {
             0x7FC00001u, // NaN payload
             0x00000001u, // min positive subnormal
             0x00400000u, // mid subnormal
+            0x007FFFFFu, // max positive subnormal
+            0x00800000u, // min positive normal
             0x3F000000u, // 0.5f
             0x3F800000u, // 1.0f
             0x40000000u, // 2.0f
@@ -968,7 +970,7 @@ void testKinematicsHardeningRegressions() {
             0x7F7FFFFFu, // FLT_MAX
         };
         bool parityOk = true;
-        for (uint32_t bits : probeBits) {
+        auto verifyBits = [&](uint32_t bits) {
             float x = 0.0f;
             std::memcpy(&x, &bits, sizeof(x));
             const float a = ae::anim::detSqrt(x);
@@ -977,8 +979,13 @@ void testKinematicsHardeningRegressions() {
             std::memcpy(&ab, &a, sizeof(ab));
             std::memcpy(&cb, &c, sizeof(cb));
             if (ab != cb) parityOk = false;
+        };
+        for (uint32_t bits : probeBits) verifyBits(bits);
+        SplitMix64 rng{0xD3759071ULL};
+        for (uint32_t i = 0u; i < 100000u; ++i) {
+            verifyBits(static_cast<uint32_t>(rng.nextU64()));
         }
-        check(parityOk, "ae::anim::detSqrt must be 0-bit identical to ae::core::det_sqrt across all edge cases");
+        check(parityOk, "ae::anim::detSqrt must be 0-bit identical to ae::core::det_sqrt across 100k+ edge/random bit patterns");
     }
 }
 
