@@ -10,12 +10,16 @@
 #include "ae/gfx/gpu_suballocator.hpp"
 #include "ae/gfx/rhi.hpp"
 #include "ae/gfx/t1_types.hpp"
+
+#if defined(AE_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+
 #include <vulkan/vulkan.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -201,7 +205,10 @@ public:
     [[nodiscard]] bool validation_enabled() const noexcept { return validation_active_; }
     [[nodiscard]] uint32_t validation_error_count() const noexcept { return val_errors_.load(); }
     [[nodiscard]] uint32_t validation_warning_count() const noexcept { return val_warnings_.load(); }
-    [[nodiscard]] const std::vector<std::string>& validation_messages() const noexcept { return val_messages_; }
+    [[nodiscard]] std::vector<std::string> validation_messages() const {
+        std::lock_guard<std::mutex> lk(val_messages_mutex_);
+        return val_messages_;
+    }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
     void clear_last_error() noexcept { last_error_.clear(); }
 
@@ -474,8 +481,11 @@ private:
     PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_get_as_address_               = nullptr;
     std::atomic<uint32_t>    val_errors_{0u};
     std::atomic<uint32_t>    val_warnings_{0u};
+    mutable std::mutex       val_messages_mutex_;
     std::vector<std::string> val_messages_;
     mutable std::string      last_error_;
 };
 
 } // namespace ae::gfx
+
+#endif // defined(AE_ENABLE_VULKAN) || __has_include(<vulkan/vulkan.h>)

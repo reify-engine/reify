@@ -123,9 +123,9 @@ SandboxResult runPluginWorker(const std::vector<std::string>& worker_args,
     for (auto& a : full_args) c_argv.push_back(a.data());
     c_argv.push_back(nullptr);
 
-    // AddressSanitizer reserves ~20 TB of virtual shadow memory via mmap on child startup;
-    // skipping memory limits only in ASan-instrumented builds preserves strict enforcement
-    // in all production builds while allowing ASan+UBSan end-to-end verification of sandboxed workers.
+    // AddressSanitizer and ThreadSanitizer reserve multi-terabyte virtual shadow memory via mmap on child startup;
+    // skipping virtual memory limits only in ASan/TSan-instrumented builds preserves strict enforcement
+    // in all production builds while allowing sanitizer end-to-end verification of sandboxed workers.
 #if defined(__SANITIZE_ADDRESS__)
     constexpr bool kAsanInstrumented = true;
 #elif defined(__has_feature)
@@ -137,6 +137,20 @@ SandboxResult runPluginWorker(const std::vector<std::string>& worker_args,
 #else
     constexpr bool kAsanInstrumented = false;
 #endif
+
+#if defined(__SANITIZE_THREAD__)
+    constexpr bool kTsanInstrumented = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    constexpr bool kTsanInstrumented = true;
+#else
+    constexpr bool kTsanInstrumented = false;
+#endif
+#else
+    constexpr bool kTsanInstrumented = false;
+#endif
+
+    constexpr bool kSanitizerMemoryOverhead = kAsanInstrumented || kTsanInstrumented;
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -185,7 +199,7 @@ SandboxResult runPluginWorker(const std::vector<std::string>& worker_args,
         // limit below that pre-mapped VA size; on __APPLE__ the parent enforces limits.memory_limit_bytes
         // against the child's actual physical footprint via proc_pid_rusage(RUSAGE_INFO_V4).
 #if !defined(__APPLE__)
-        if (!kAsanInstrumented && limits.memory_limit_bytes > 0) {
+        if (!kSanitizerMemoryOverhead && limits.memory_limit_bytes > 0) {
             rl.rlim_cur = static_cast<rlim_t>(limits.memory_limit_bytes);
             rl.rlim_max = static_cast<rlim_t>(limits.memory_limit_bytes);
             if (::setrlimit(RLIMIT_AS, &rl) != 0) {
@@ -236,7 +250,7 @@ SandboxResult runPluginWorker(const std::vector<std::string>& worker_args,
         auto now = Clock::now();
         int wait_ms = 50;
 #if defined(__APPLE__)
-        if (!kAsanInstrumented && limits.memory_limit_bytes > 0 && !killed_timeout && !killed_oom) {
+        if (!kSanitizerMemoryOverhead && limits.memory_limit_bytes > 0 && !killed_timeout && !killed_oom) {
             rusage_info_v4 ri{};
             if (::proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ri)) == 0) {
                 if (ri.ri_phys_footprint > limits.memory_limit_bytes) {

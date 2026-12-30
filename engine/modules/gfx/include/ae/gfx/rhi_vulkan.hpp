@@ -4,6 +4,9 @@
 // VK_EXT_mesh_shader indirect execution, and readback helpers for deterministic SHA-256 verification.
 
 #include "rhi.hpp"
+
+#if defined(AE_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+
 #include <vulkan/vulkan.h>
 #include <vector>
 #include <string>
@@ -138,3 +141,5 @@ static_assert(kZeroVirtualOverhead<VulkanBackend>, "ae::gfx::Device must have ze
 std::string compute_sha256_hex(const void* data, size_t bytes);
 
 } // namespace ae::gfx
+
+#endif // defined(AE_ENABLE_VULKAN) || __has_include(<vulkan/vulkan.h>)

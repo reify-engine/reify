@@ -221,8 +221,13 @@ void main() {
             vec3 amb = mix(ubo.ambient_ground.rgb, ubo.ambient_sky.rgb, hemi) * ubo.sun_color.w;
             rad += hit_albedo * amb * 0.55;
 
-            // Firefly clamp for clean, spike-free SVGF temporal convergence
-            accum_irr += min(rad, vec3(6.5));
+            // Luminance-proportional firefly clamp preserving hue/chromaticity for spike-free SVGF convergence
+            vec3 nonneg_rad = max(rad, vec3(0.0));
+            float rad_luma  = dot(nonneg_rad, vec3(0.2126, 0.7152, 0.0722));
+            if (rad_luma > 6.5) {
+                nonneg_rad *= (6.5 / rad_luma);
+            }
+            accum_irr += nonneg_rad;
         }
     }
 

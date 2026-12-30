@@ -6,6 +6,8 @@
 // - Dedicated VkDeviceMemory fallback for oversized (> 64 MiB) single allocations, freed immediately on free().
 // - O(1) Two-Level Segregated Fit (TLSF) alloc/free with O(1) physical neighbor coalescing.
 
+#if defined(AE_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+
 #include <vulkan/vulkan.h>
 
 #include <array>
@@ -159,3 +161,5 @@ private:
 };
 
 } // namespace ae::gfx
+
+#endif // defined(AE_ENABLE_VULKAN) || __has_include(<vulkan/vulkan.h>)

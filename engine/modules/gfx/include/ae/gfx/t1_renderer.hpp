@@ -12,6 +12,8 @@
 #include "ae/gfx/t1_rhi.hpp"
 #include "ae/gfx/t1_types.hpp"
 
+#if defined(AE_ENABLE_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -1169,3 +1171,5 @@ bool write_t1_png_rgba8(const std::string& path, uint32_t w, uint32_t h, const u
 bool write_t1_png_rgb8(const std::string& path, uint32_t w, uint32_t h, const uint8_t* rgb8);
 
 } // namespace ae::gfx
+
+#endif // defined(AE_ENABLE_VULKAN) || __has_include(<vulkan/vulkan.h>)

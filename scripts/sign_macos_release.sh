@@ -7,10 +7,11 @@
 #   Mode 1 (production): --mode notarize (or REIFY_MACOS_SIGN_MODE=notarize)
 #     Signs Mach-O executables with Hardened Runtime + RFC3161 timestamp +
 #     `scripts/macos_entitlements.plist` (`com.apple.security.cs.disable-library-validation`
-#     so notarized `reify` can `dlopen()` user-compiled ad-hoc `.dylib` game plugins),
-#     signs Mach-O `.dylib` libraries with Hardened Runtime + timestamp, zips ONLY the
-#     signed Mach-O files preserving relative paths, submits via `xcrun notarytool submit --wait`,
-#     and verifies `status == Accepted` + `codesign --verify --deep --strict`.
+#     and `com.apple.security.cs.allow-jit`), signs Mach-O `.dylib` libraries with
+#     Hardened Runtime + timestamp, verifies Hardened Runtime via bitmask
+#     `((flags & 0x10000) != 0)`, zips ONLY the signed Mach-O files preserving relative
+#     paths, submits via `xcrun notarytool submit --wait`, and verifies `status == Accepted`
+#     + `codesign --verify --deep --strict`.
 #     Note: Standalone Mach-O binaries distributed inside `.tar.gz` cannot be `stapler staple`d
 #     (Apple supports stapling only `.app`, `.dmg`, and `.pkg`); `notarytool` registers each
 #     Mach-O's CDHash with Apple's online Gatekeeper servers.
@@ -22,14 +23,22 @@
 #   Mode 2 (sign only): --mode sign (or REIFY_MACOS_SIGN_MODE=sign)
 #     Signs Mach-O executables & `.dylib`s with Developer ID + Hardened Runtime +
 #     `macos_entitlements.plist` + RFC3161 timestamp and runs strict `codesign --verify`
-#     without submitting to Apple Notary Service.
+#     + Hardened Runtime bitmask verification without submitting to Apple Notary Service.
 #
 #   Mode 3 (CI/fork fallback): --mode adhoc (default when no identity is provided)
-#     Signs Mach-O executables & `.dylib`s with `codesign --force --sign -` and verifies
-#     with `codesign --verify --verbose=2`.
+#     Signs Mach-O executables & `.dylib`s with `codesign --force --options runtime --sign -`,
+#     verifies `codesign --verify --verbose=2`, Hardened Runtime bitmask `((flags & 0x10000) != 0)`
+#     (handles `flags=0x10002(adhoc,runtime)`), and entitlements on executables.
+#
+#   Negative Hardened Runtime probe: --verify-negative-probe
+#     Compiles a temporary MAP_JIT probe, signs it with `--options runtime` WITHOUT
+#     `com.apple.security.cs.allow-jit` and verifies MAP_JIT fails (non-zero exit / signal),
+#     then re-signs it WITH `--options runtime --entitlements <plist>` and verifies MAP_JIT
+#     allocation + execution succeeds (exit 0).
 #
 # Usage:
-#   scripts/sign_macos_release.sh --target <binary_or_sdk_dir> [--mode notarize|sign|adhoc] [--entitlements <plist>]
+#   scripts/sign_macos_release.sh --target <binary_or_sdk_dir> [--mode notarize|sign|adhoc] [--entitlements <plist>] [--verify-negative-probe]
+#   scripts/sign_macos_release.sh --verify-negative-probe [--entitlements <plist>]
 
 set -euo pipefail
 
@@ -37,16 +46,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 TARGET_PATH=""
 SIGN_MODE="${REIFY_MACOS_SIGN_MODE:-adhoc}"
 ENTITLEMENTS_PLIST="${REIFY_MACOS_ENTITLEMENTS:-${SCRIPT_DIR}/macos_entitlements.plist}"
+RUN_NEGATIVE_PROBE=0
 
 usage() {
   cat <<'USAGE'
-Usage: sign_macos_release.sh --target <binary_or_sdk_dir> [--mode notarize|sign|adhoc] [--entitlements <plist>]
+Usage: sign_macos_release.sh [--target <binary_or_sdk_dir>] [--mode notarize|sign|adhoc] [--entitlements <plist>] [--verify-negative-probe]
 
 Options:
   --target <path>                 Mach-O executable or installed SDK directory to sign
   --mode <notarize|sign|adhoc>    Signing mode (default: $REIFY_MACOS_SIGN_MODE or adhoc)
   --entitlements <plist>          Entitlements plist for Hardened Runtime executables
                                   (default: scripts/macos_entitlements.plist)
+  --verify-negative-probe         Verify that --options runtime WITHOUT allow-jit rejects MAP_JIT
+                                  and WITH entitlements plist allows MAP_JIT execution
   -h, --help                      Show this help message
 USAGE
 }
@@ -62,6 +74,8 @@ while [[ $# -gt 0 ]]; do
     --entitlements)
       [[ $# -ge 2 ]] || { echo "[sign_macos_release] ERROR: --entitlements requires a plist path" >&2; exit 2; }
       ENTITLEMENTS_PLIST="$2"; shift 2 ;;
+    --verify-negative-probe)
+      RUN_NEGATIVE_PROBE=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -71,19 +85,150 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$TARGET_PATH" || ! -e "$TARGET_PATH" ]]; then
-  echo "[sign_macos_release] ERROR: Target path does not exist: $TARGET_PATH" >&2
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "[sign_macos_release] ERROR: This script runs only on macOS (Darwin)." >&2
   exit 2
 fi
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "[sign_macos_release] ERROR: This script runs only on macOS (Darwin)." >&2
+if [[ -z "$TARGET_PATH" && "$RUN_NEGATIVE_PROBE" -eq 0 ]]; then
+  echo "[sign_macos_release] ERROR: Provide --target <path> and/or --verify-negative-probe." >&2
+  exit 2
+fi
+
+if [[ -n "$TARGET_PATH" && ! -e "$TARGET_PATH" ]]; then
+  echo "[sign_macos_release] ERROR: Target path does not exist: $TARGET_PATH" >&2
   exit 2
 fi
 
 if [[ "$SIGN_MODE" != "notarize" && "$SIGN_MODE" != "sign" && "$SIGN_MODE" != "adhoc" ]]; then
   echo "[sign_macos_release] ERROR: Invalid mode '$SIGN_MODE' (expected 'notarize', 'sign', or 'adhoc')." >&2
   exit 2
+fi
+
+# Verify CS_RUNTIME (0x10000) via bitmask rather than brittle literal string matching
+# (e.g. ad-hoc hardened runtime reports `flags=0x10002(adhoc,runtime)`).
+verify_hardened_runtime_bitmask() {
+  local bin="$1"
+  local cs_out
+  cs_out="$(codesign -dv --verbose=4 "$bin" 2>&1)"
+  if ! printf '%s\n' "$cs_out" | python3 -c '
+import re, sys
+txt = sys.stdin.read()
+m = re.search(r"flags=0x([0-9a-fA-F]+)", txt)
+if not m:
+    print("missing flags=0x... in codesign output", file=sys.stderr)
+    sys.exit(1)
+flags = int(m.group(1), 16)
+if (flags & 0x10000) == 0:
+    print(f"hardened runtime bit 0x10000 not set (flags=0x{flags:x})", file=sys.stderr)
+    sys.exit(1)
+print(f"flags=0x{flags:x}")
+'; then
+    echo "[sign_macos_release] ERROR: Hardened Runtime bitmask verification failed for $bin" >&2
+    exit 1
+  fi
+}
+
+verify_exec_entitlements() {
+  local bin="$1"
+  if ! codesign -d --entitlements - --xml "$bin" 2>/dev/null | python3 -c 'import plistlib, sys; d=plistlib.loads(sys.stdin.buffer.read()); sys.exit(not (d.get("com.apple.security.cs.disable-library-validation") is True and d.get("com.apple.security.cs.allow-jit") is True))'; then
+    echo "[sign_macos_release] ERROR: Missing disable-library-validation or allow-jit entitlement on $bin" >&2
+    exit 1
+  fi
+}
+
+run_negative_map_jit_probe() {
+  echo "[sign_macos_release] Running Hardened Runtime MAP_JIT negative probe..."
+  local probe_dir
+  probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/reify-hr-probe.XXXXXX")"
+  local probe_c="${probe_dir}/map_jit_probe.c"
+  local probe_bin="${probe_dir}/map_jit_probe"
+
+  cat > "$probe_c" <<'EOF'
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+
+int main(void) {
+    void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "MAP_JIT_DENIED errno=%d\n", errno);
+        abort();
+    }
+#if defined(__aarch64__)
+    pthread_jit_write_protect_np(0);
+    uint32_t* code = (uint32_t*)p;
+    code[0] = 0x52800540u; /* mov w0, #42 */
+    code[1] = 0xd65f03c0u; /* ret */
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(p, 8);
+#elif defined(__x86_64__)
+    uint8_t* code = (uint8_t*)p;
+    code[0] = 0xb8u; code[1] = 42u; code[2] = 0u; code[3] = 0u; code[4] = 0u; /* mov eax, 42 */
+    code[5] = 0xc3u; /* ret */
+#endif
+    typedef int (*jit_fn_t)(void);
+    jit_fn_t fn = (jit_fn_t)p;
+    int rc = fn();
+    munmap(p, 4096);
+    if (rc != 42) {
+        fprintf(stderr, "MAP_JIT_BAD_RESULT rc=%d\n", rc);
+        return 3;
+    }
+    fprintf(stderr, "MAP_JIT_OK result=%d\n", rc);
+    return 0;
+}
+EOF
+
+  clang -O2 -Wall -Wextra -Werror "$probe_c" -o "$probe_bin"
+
+  # Negative case: signed with --options runtime WITHOUT allow-jit entitlement -> MUST FAIL!
+  codesign --force --options runtime --sign - "$probe_bin" >/dev/null 2>&1
+  codesign --verify --verbose=2 "$probe_bin" >/dev/null 2>&1
+  local neg_flags
+  neg_flags="$(verify_hardened_runtime_bitmask "$probe_bin")"
+  set +e
+  local neg_out
+  neg_out="$("$probe_bin" 2>&1)"
+  local neg_rc=$?
+  set -e
+  if [[ "$neg_rc" -eq 0 ]]; then
+    echo "[sign_macos_release] ERROR: Negative MAP_JIT probe unexpectedly SUCCEEDED without allow-jit entitlement! (${neg_flags}, out=${neg_out})" >&2
+    rm -rf "$probe_dir"
+    exit 1
+  fi
+  echo "[sign_macos_release] PASS (negative probe): --options runtime without allow-jit blocked MAP_JIT (${neg_flags}, rc=${neg_rc})"
+
+  # Positive companion check: same binary re-signed WITH entitlements plist -> MUST SUCCEED!
+  if [[ -f "$ENTITLEMENTS_PLIST" ]]; then
+    plutil -lint "$ENTITLEMENTS_PLIST" >/dev/null
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS_PLIST" --sign - "$probe_bin" >/dev/null 2>&1
+    codesign --verify --verbose=2 "$probe_bin" >/dev/null 2>&1
+    local pos_flags
+    pos_flags="$(verify_hardened_runtime_bitmask "$probe_bin")"
+    verify_exec_entitlements "$probe_bin"
+    local pos_out
+    if ! pos_out="$("$probe_bin" 2>&1)"; then
+      echo "[sign_macos_release] ERROR: Positive MAP_JIT probe FAILED even with allow-jit entitlement! (${pos_flags}, out=${pos_out})" >&2
+      rm -rf "$probe_dir"
+      exit 1
+    fi
+    echo "[sign_macos_release] PASS (positive probe): --options runtime with allow-jit executed MAP_JIT (${pos_flags}, ${pos_out})"
+  fi
+
+  rm -rf "$probe_dir"
+}
+
+if [[ -z "$TARGET_PATH" ]]; then
+  run_negative_map_jit_probe
+  exit 0
 fi
 
 # Collect ONLY Mach-O executables and dynamically linked shared libraries (skip .a static archives and .o objects).
@@ -119,7 +264,7 @@ if [[ ${#MACH_O_FILES[@]} -eq 0 ]]; then
 fi
 
 if [[ "$SIGN_MODE" == "adhoc" ]]; then
-  echo "[sign_macos_release] Mode=adhoc: signing ${#MACH_O_FILES[@]} Mach-O binary(ies)"
+  echo "[sign_macos_release] Mode=adhoc: signing ${#MACH_O_FILES[@]} Mach-O binary(ies) with Hardened Runtime (--options runtime)"
   if [[ -f "$ENTITLEMENTS_PLIST" ]]; then
     plutil -lint "$ENTITLEMENTS_PLIST" >/dev/null
   fi
@@ -127,13 +272,21 @@ if [[ "$SIGN_MODE" == "adhoc" ]]; then
     bin="${MACH_O_FILES[$i]}"
     kind="${MACH_O_TYPES[$i]}"
     if [[ "$kind" == "exec" && -f "$ENTITLEMENTS_PLIST" ]]; then
-      codesign --force --entitlements "$ENTITLEMENTS_PLIST" --sign - "$bin"
+      codesign --force --options runtime --entitlements "$ENTITLEMENTS_PLIST" --sign - "$bin"
     else
-      codesign --force --sign - "$bin"
+      codesign --force --options runtime --sign - "$bin"
     fi
     codesign --verify --verbose=2 "$bin"
+    hr_flags="$(verify_hardened_runtime_bitmask "$bin")"
+    echo "[sign_macos_release] Verified Hardened Runtime (${hr_flags}) on $bin"
+    if [[ "$kind" == "exec" && -f "$ENTITLEMENTS_PLIST" ]]; then
+      verify_exec_entitlements "$bin"
+    fi
   done
-  echo "[sign_macos_release] PASS: Ad-hoc signing and verification complete."
+  if [[ "$RUN_NEGATIVE_PROBE" -eq 1 ]]; then
+    run_negative_map_jit_probe
+  fi
+  echo "[sign_macos_release] PASS: Ad-hoc Hardened Runtime signing and verification complete."
   exit 0
 fi
 
@@ -156,17 +309,21 @@ for i in "${!MACH_O_FILES[@]}"; do
   if [[ "$kind" == "exec" ]]; then
     codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS_PLIST" --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$bin"
     codesign --verify --deep --strict --verbose=2 "$bin"
-    if ! codesign -d --entitlements - --xml "$bin" 2>/dev/null | python3 -c 'import plistlib, sys; d=plistlib.loads(sys.stdin.buffer.read()); sys.exit(not (d.get("com.apple.security.cs.disable-library-validation") is True and d.get("com.apple.security.cs.allow-jit") is True))'; then
-      echo "[sign_macos_release] ERROR: Missing disable-library-validation or allow-jit entitlement on $bin" >&2
-      exit 1
-    fi
+    hr_flags="$(verify_hardened_runtime_bitmask "$bin")"
+    echo "[sign_macos_release] Verified Hardened Runtime (${hr_flags}) on $bin"
+    verify_exec_entitlements "$bin"
   else
     codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID_IDENTITY" "$bin"
     codesign --verify --deep --strict --verbose=2 "$bin"
+    hr_flags="$(verify_hardened_runtime_bitmask "$bin")"
+    echo "[sign_macos_release] Verified Hardened Runtime (${hr_flags}) on $bin"
   fi
 done
 
 if [[ "$SIGN_MODE" == "sign" ]]; then
+  if [[ "$RUN_NEGATIVE_PROBE" -eq 1 ]]; then
+    run_negative_map_jit_probe
+  fi
   echo "[sign_macos_release] PASS: Developer ID signing, entitlements, and strict codesign verification complete (timestamped sign-only mode)."
   exit 0
 fi
@@ -223,10 +380,16 @@ if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
   exit 1
 fi
 
-echo "[sign_macos_release] Re-verifying strict codesign on all signed Mach-O binaries..."
+echo "[sign_macos_release] Re-verifying strict codesign and Hardened Runtime bitmask on all signed Mach-O binaries..."
 for bin in "${MACH_O_FILES[@]}"; do
   codesign --verify --deep --strict --verbose=2 "$bin"
+  hr_flags="$(verify_hardened_runtime_bitmask "$bin")"
+  echo "[sign_macos_release] Verified Hardened Runtime (${hr_flags}) on $bin"
 done
+
+if [[ "$RUN_NEGATIVE_PROBE" -eq 1 ]]; then
+  run_negative_map_jit_probe
+fi
 
 echo "[sign_macos_release] NOTE: Standalone Mach-O binaries inside .tar.gz cannot be stapled via stapler (Apple supports stapling only .app/.dmg/.pkg); CDHashes are registered online with Apple Gatekeeper."
 echo "[sign_macos_release] PASS: Developer ID signing, entitlements, and Apple Notarization complete."

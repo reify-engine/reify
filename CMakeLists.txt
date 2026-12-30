@@ -876,7 +876,9 @@ if(AE_BUILD_TESTS)
           ae_verify ae_session ae_audio_device ae_physics ae_anim ae_sim ae_platform ae_ui ae_continuum ae_consensus)
         if(TARGET ae_gfx)
           target_link_libraries(ae_v03_soundness_remediation_test PRIVATE ae_gfx)
-          if(NOT APPLE)
+          if(APPLE)
+            target_compile_definitions(ae_v03_soundness_remediation_test PRIVATE AE_CLI_HAS_METAL_GFX=1)
+          else()
             target_compile_definitions(ae_v03_soundness_remediation_test PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
           endif()
         endif()
@@ -1052,7 +1054,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
           PATTERN "sdk_build_fingerprint.hpp" EXCLUDE
           PATTERN "scaffolder.hpp" EXCLUDE
           PATTERN "fd_io.hpp" EXCLUDE
+          PATTERN "scene_manifest_gfx.hpp" EXCLUDE
+          PATTERN "fork_patch.hpp" EXCLUDE
+          PATTERN "sweep_cli.hpp" EXCLUDE
+          PATTERN "vision_sheet.hpp" EXCLUDE
+          PATTERN "why_causal_cli.hpp" EXCLUDE
         )
+        if(_mod STREQUAL "verify")
+          list(APPEND _reify_hdr_excludes PATTERN "why_invisible.hpp" EXCLUDE)
+        endif()
         if(_mod STREQUAL "anim")
           list(APPEND _reify_hdr_excludes PATTERN "runtime.hpp" EXCLUDE)
         endif()
@@ -1395,4 +1405,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/REIFY_SDK_VERSION.json"
     DESTINATION "."
   )
+endif()
+
+# Gate 1: Watchman Killed-Mutant Suite (`ae_watchman_mutant_suite_test`)
+if(AE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/register_watchman_mutant_test.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/register_watchman_mutant_test.cmake")
 endif()
