@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -910,7 +911,21 @@ bool AeRulesToV2Adapter::load_shared_library(const std::string& so_path, std::st
     auto close_lib = [](void* lib) noexcept {
         if (lib) ::dlclose(lib);
     };
-    void* h = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    std::string resolved_so = so_path;
+    {
+        std::error_code ec;
+        const std::filesystem::path p(so_path);
+        const bool has_sep = (so_path.find('/') != std::string::npos || so_path.find('\\') != std::string::npos);
+        if (has_sep || std::filesystem::exists(p, ec)) {
+            const std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
+            if (!ec) {
+                std::error_code ec2;
+                const std::filesystem::path can_p = std::filesystem::weakly_canonical(abs_p, ec2);
+                resolved_so = (!ec2 && !can_p.empty()) ? can_p.string() : abs_p.string();
+            }
+        }
+    }
+    void* h = dlopen(resolved_so.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         const char* e = dlerror();
         out_error = e ? std::string(e) : "dlopen failed";

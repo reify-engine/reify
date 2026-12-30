@@ -471,6 +471,10 @@ int main(int argc, char** argv) {
         EXPECT(!uiActions.is_action_active(1u));
         EXPECT(!uiActions.is_action_active(2u));
 
+        EXPECT(win.injectFocusGained());
+        drainAll();
+        EXPECT(win.focused());
+
         // 4b. Resize event propagation
         EXPECT(win.injectResize(1600, 900));
         drainAll();
@@ -625,7 +629,7 @@ int main(int argc, char** argv) {
         });
         EXPECT(injARun.exitCode == 0);
         EXPECT(injARun.stdoutText.find("\"platform_window_injected\"") != std::string::npos);
-        EXPECT(injARun.stdoutText.find("\"command_accepted\": 1") != std::string::npos);
+        EXPECT(injARun.stdoutText.find("\"command_accepted\": 2") != std::string::npos);
 
         const auto injAReplay = runBinary({
             reifyPath, "play",
@@ -655,7 +659,7 @@ int main(int argc, char** argv) {
             "--record", tapeInjD.string()
         });
         EXPECT(injDRun.exitCode == 0);
-        EXPECT(injDRun.stdoutText.find("\"command_accepted\": 1") != std::string::npos);
+        EXPECT(injDRun.stdoutText.find("\"command_accepted\": 2") != std::string::npos);
         EXPECT(extractJsonString(injARun.stdoutText, "state_chain_sha256") !=
                extractJsonString(injDRun.stdoutText, "state_chain_sha256"));
         EXPECT(extractJsonString(injARun.stdoutText, "reference_pcm_sha256") !=

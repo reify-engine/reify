@@ -33,6 +33,8 @@
 #include "ae/jit/emit_x86_64.hpp"
 
 #include <cstring>
+#include <limits>
+#include <vector>
 
 namespace ae::jit {
 
@@ -64,6 +66,7 @@ public:
 
     [[nodiscard]] usize size() const noexcept { return pos_; }
     [[nodiscard]] bool  overflow() const noexcept { return overflow_; }
+    void setOverflow() noexcept { overflow_ = true; }
 
     void b1(u8 v) noexcept {
         if (pos_ < cap_) buf_[pos_++] = v;
@@ -301,8 +304,11 @@ usize emitX86_64(const AeIrProgram& prog, u8* out_buf, usize out_cap, bool wavef
     };
     LoopState loop_stack[kMaxLoopNesting]{};
     u32 loop_depth = 0u;
+    std::vector<usize> ret_patch_offsets;
 
-    for (const AeIrInst& ins : prog.code) {
+    const usize num_insts = prog.code.size();
+    for (usize pc = 0u; pc < num_insts; ++pc) {
+        const AeIrInst& ins = prog.code[pc];
         switch (ins.op) {
             case AeIrOp::NOP:
                 break;
@@ -513,8 +519,11 @@ usize emitX86_64(const AeIrProgram& prog, u8* out_buf, usize out_cap, bool wavef
                 e.b1(0x0Fu); e.b1(0x85u);
                 const usize disp_pos = e.size();
                 e.u32le(0u);
-                const i32 rel = static_cast<i32>(ls.head_pos) - static_cast<i32>(e.size());
-                e.patchI32(disp_pos, rel);
+                const int64_t rel64 = static_cast<int64_t>(ls.head_pos) - static_cast<int64_t>(e.size());
+                if (rel64 < std::numeric_limits<i32>::min() || rel64 > std::numeric_limits<i32>::max()) {
+                    return 0u;
+                }
+                e.patchI32(disp_pos, static_cast<i32>(rel64));
                 if (loop_depth == 0u) {
                     // mov rdi, r9 (4C 89 CF)
                     e.b1(0x4Cu); e.b1(0x89u); e.b1(0xCFu);
@@ -526,8 +535,25 @@ usize emitX86_64(const AeIrProgram& prog, u8* out_buf, usize out_cap, bool wavef
             }
 
             case AeIrOp::RET:
+                if (loop_depth != 0u) return 0u;
+                if (pc + 1u < num_insts) {
+                    // jmp rel32 to epilogue label (E9 rel32)
+                    e.b1(0xE9u);
+                    ret_patch_offsets.push_back(e.size());
+                    e.u32le(0u);
+                }
                 break;
         }
+    }
+
+    // Patch all non-terminal RET jumps to the function epilogue label
+    const usize epilogue_pos = e.size();
+    for (usize disp_pos : ret_patch_offsets) {
+        const int64_t rel64 = static_cast<int64_t>(epilogue_pos) - static_cast<int64_t>(disp_pos + 4u);
+        if (rel64 < std::numeric_limits<i32>::min() || rel64 > std::numeric_limits<i32>::max()) {
+            return 0u;
+        }
+        e.patchI32(disp_pos, static_cast<i32>(rel64));
     }
 
     // Epilogue: restore caller MXCSR, restore stack frame, vzeroupper (if AVX2), ret

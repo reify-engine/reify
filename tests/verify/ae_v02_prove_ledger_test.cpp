@@ -740,20 +740,20 @@ u64 testCliSubcommands(const std::string& reify_bin, const fs::path& tmp_dir, co
         appendLeU64(hbuf, recordJson("prove_safe", r.stdout_str));
     }
 
-    // 4c. `reify prove --model jump_landing_corner_defect`
+    // 4c. `reify prove --model jump_landing_corner_defect` -> VIOLATED (exit code 1)
     {
         const ProcResult r = runProcess({reify_bin, "prove", "--model", "jump_landing_corner_defect"});
-        require(r.exit_code == 0, "reify prove jump_landing_corner_defect failed: " + r.stderr_str);
+        require(r.exit_code == 1, "reify prove jump_landing_corner_defect expected exit code 1, got " + std::to_string(r.exit_code) + ": " + r.stderr_str);
         const ae::Json j = ae::Json::parse(r.stdout_str);
         require(j.at("verdict").asString() == "VIOLATED", "Expected VIOLATED verdict");
         require(j.has("witness"), "VIOLATED JSON must include witness");
         appendLeU64(hbuf, recordJson("prove_violated", r.stdout_str));
     }
 
-    // 4d. `reify prove --model jump_landing_corner_defect --max-boxes 4` -> UNDETERMINED
+    // 4d. `reify prove --model jump_landing_corner_defect --max-boxes 4` -> UNDETERMINED (exit code 2)
     {
         const ProcResult r = runProcess({reify_bin, "prove", "--model", "jump_landing_corner_defect", "--max-boxes", "4"});
-        require(r.exit_code == 0, "reify prove undetermined failed: " + r.stderr_str);
+        require(r.exit_code == 2, "reify prove undetermined expected exit code 2, got " + std::to_string(r.exit_code) + ": " + r.stderr_str);
         const ae::Json j = ae::Json::parse(r.stdout_str);
         require(j.at("verdict").asString() == "UNDETERMINED", "Expected UNDETERMINED verdict");
         require(j.has("worst_candidate"), "UNDETERMINED JSON must include worst_candidate");
@@ -814,6 +814,19 @@ u64 testCliSubcommands(const std::string& reify_bin, const fs::path& tmp_dir, co
         const ae::Json j1 = ae::Json::parse(r1.stdout_str);
         require(j1.at("protocol").asString() == "reify.query_causal/1", "Unexpected query-causal protocol");
         require(j1.at("causal_query").at("hit_count").asInt() > 0, "Expected >0 hits in demo multiverse");
+        // [U12] Deconfounded counterfactual ranking must place true causal trigger `stamina` above confounded `pos_y`!
+        {
+            const auto& rk = j1.at("sensitivity_ranking").at("ranking").asArray();
+            int rank_stamina = -1, rank_pos_y = -1;
+            for (usize idx = 0; idx < rk.size(); ++idx) {
+                const std::string cname = rk[idx].at("column_name").asString();
+                if (cname == "stamina") rank_stamina = static_cast<int>(idx);
+                if (cname == "pos_y")   rank_pos_y   = static_cast<int>(idx);
+            }
+            require(rank_stamina >= 0 && rank_pos_y >= 0 && rank_stamina < rank_pos_y,
+                    "U12: expected stamina to rank above confounded pos_y (stamina=" +
+                    std::to_string(rank_stamina) + ", pos_y=" + std::to_string(rank_pos_y) + ")");
+        }
 
         const ProcResult r2 = runProcess({
             reify_bin, "query-causal", "--ledger", lg_path.string(),
@@ -859,6 +872,108 @@ u64 testCliSubcommands(const std::string& reify_bin, const fs::path& tmp_dir, co
 
     const u64 digest = ae::core::xxh3_64(hbuf.data(), hbuf.size(), 0xC11F14A100000004ULL);
     std::cout << "[PASS] 4. CLI `reify prove` & `reify query-causal` JSON audit: digest=" << ae::hexU64(digest) << "\n";
+
+    // 5. Anti-Spoofing & Soundness Regressions for `prove` and `query-causal`
+    {
+        // 5a. affine_square on straddling [-1, 1] must never have range().lo < 0.0
+        const Affine16 x_straddle = Affine16::from_interval(-1.0, 1.0, 0u);
+        const Affine16 sq = affine_square(x_straddle);
+        require(sq.range().lo >= 0.0, "affine_square([-1, 1]) must clamp range().lo >= 0.0");
+
+        // 5b. Constraint threshold/sense must change proof_hash_64; NaN bounds must return UNDETERMINED
+        {
+            const auto mk_req = [](f64 hi_bound) {
+                ContinuousProofRequest req{};
+                req.root_box.lo = {0.0};
+                req.root_box.hi = {1.0};
+                req.constraints.push_back(OutputConstraint{"c0", true, 0.0, true, hi_bound, 1.0});
+                req.max_boxes   = 16u;
+                req.affine_eval = [](const Affine16* vars, usize, Affine16* out, usize) { out[0] = vars[0]; };
+                req.point_eval  = [](const f64* pt, usize, f64* out, usize) { out[0] = pt[0]; };
+                return req;
+            };
+            const ContinuousProofResult c1 = proveContinuousBox(mk_req(2.0));
+            const ContinuousProofResult c2 = proveContinuousBox(mk_req(3.0));
+            require(c1.verdict == ProofVerdict::PROVED && c2.verdict == ProofVerdict::PROVED,
+                    "Both threshold checks should prove");
+            require(c1.proof_hash_64 != c2.proof_hash_64,
+                    "Changing constraint threshold must change proof_hash_64");
+
+            const ContinuousProofResult c_nan = proveContinuousBox(mk_req(std::numeric_limits<f64>::quiet_NaN()));
+            require(c_nan.verdict == ProofVerdict::UNDETERMINED,
+                    "NaN constraint threshold must be rejected (UNDETERMINED)");
+        }
+
+        // 5c. `reify prove --spec` combining `model` + custom `constraints` must be rejected (rc != 0)
+        {
+            const fs::path bad_spec = tmp_dir / "model_plus_constraints.json";
+            std::ofstream sf(bad_spec, std::ios::binary | std::ios::trunc);
+            sf << R"({
+  "model": "jump_landing_safe",
+  "constraints": [{"name": "extra", "lo": 0.0, "hi": 1.0, "expr": 0.5}]
+})";
+            sf.close();
+            const ProcResult r = runProcess({reify_bin, "prove", "--spec", bad_spec.string()});
+            require(r.exit_code != 0, "Combining --spec model + custom constraints must be rejected (rc != 0)");
+        }
+
+        // 5d. `reify query-causal` unknown predicate must be rejected (rc != 0)
+        {
+            const fs::path json_in = tmp_dir / "cli_input_ledger.json";
+            const ProcResult r = runProcess({
+                reify_bin, "query-causal", "--input", json_in.string(),
+                "--onset", "typo_nonexistent_pred", "--within-ticks", "3", "--target", "hit"
+            });
+            require(r.exit_code != 0, "Unknown predicate name in query-causal must fail closed (rc != 0)");
+        }
+
+        // 5e. `reify query-causal --min-lag 0` detects same-tick co-occurrence & reports honest RAM stats
+        {
+            const fs::path same_tick_json = tmp_dir / "same_tick_and_const.json";
+            std::ofstream jf(same_tick_json, std::ios::binary | std::ios::trunc);
+            jf << R"({
+  "universes": 2,
+  "ticks": 6,
+  "quant_scale": 10,
+  "columns": ["trigger", "effect", "const_big"],
+  "predicates": [
+    { "name": "trig", "column": "trigger", "op": ">=", "threshold": 1.0 },
+    { "name": "eff",  "column": "effect",  "op": ">=", "threshold": 1.0 }
+  ],
+  "values": [
+    0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  1.0, 1.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,
+    0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0,  0.0, 0.0, 1000000.0
+  ]
+})";
+            jf.close();
+            const ProcResult r0 = runProcess({
+                reify_bin, "query-causal", "--input", same_tick_json.string(),
+                "--onset", "trig", "--min-lag", "0", "--within-ticks", "0", "--target", "eff",
+                "--window", "2", "--target-col", "effect"
+            });
+            require(r0.exit_code == 0, "query-causal --min-lag 0 failed: " + r0.stderr_str);
+            const ae::Json j0 = ae::Json::parse(r0.stdout_str);
+            require(j0.at("causal_query").at("hit_count").asInt() == 1,
+                    "--min-lag 0 --within-ticks 0 must detect same-tick co-occurrence");
+            const auto& st = j0.at("storage_stats");
+            require(st.has("compressed_stream_bytes") && st.has("total_resident_ram_bytes") &&
+                    st.at("total_resident_ram_bytes").asU64() >= st.at("compressed_stream_bytes").asU64(),
+                    "query-causal must report honest compressed_stream_bytes & total_resident_ram_bytes");
+
+            // Constant high-offset column (1e6) must have 0.0 Pearson corr & null/0 counterfactual z (no variance cancellation!)
+            for (const auto& entry : j0.at("sensitivity_ranking").at("ranking").asArray()) {
+                if (entry.at("column_name").asString() == "const_big") {
+                    const bool z_clean = entry.at("counterfactual_z").isNull() ||
+                                         entry.at("counterfactual_z").asDouble() == 0.0;
+                    const bool d_clean = entry.at("counterfactual_mean_delta").isNull() ||
+                                         entry.at("counterfactual_mean_delta").asDouble() == 0.0;
+                    require(z_clean && d_clean && entry.at("pearson_corr").asDouble() == 0.0,
+                            "Constant 1e6 column must not suffer variance cancellation rank hijacking");
+                }
+            }
+        }
+    }
+
     return digest;
 }
 

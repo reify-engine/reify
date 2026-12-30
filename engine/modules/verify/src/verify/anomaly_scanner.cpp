@@ -2,6 +2,7 @@
 
 #include "ae/verify/anomaly_scanner.hpp"
 
+#include "ae/core/det_math.hpp"
 #include "ae/core/hash.hpp"
 #include "ae/sha256.hpp"
 
@@ -414,7 +415,9 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                             static_cast<double>(tr.q1[1]) * r.rot_xyzw[1] +
                             static_cast<double>(tr.q1[2]) * r.rot_xyzw[2] +
                             static_cast<double>(tr.q1[3]) * r.rot_xyzw[3]);
-                        const double d_deg = 2.0 * std::acos(std::clamp(dot, 0.0, 1.0)) * kRadToDeg;
+                        const float dotf = static_cast<float>(std::clamp(dot, 0.0, 1.0));
+                        const double d_deg = 2.0 * static_cast<double>(ae::core::det_atan2(
+                            ae::core::det_sqrt(std::max(0.0f, 1.0f - dotf * dotf)), dotf)) * kRadToDeg;
                         bool snapped = false;
 
                         if (tr.seen_samples >= 2u) {
@@ -510,7 +513,9 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                         const double d_eye = std::sqrt(dx * dx + dy * dy + dz * dz);
                         const double dot = std::clamp(
                             prev_fwd[0] * fwd[0] + prev_fwd[1] * fwd[1] + prev_fwd[2] * fwd[2], -1.0, 1.0);
-                        const double d_ang = std::acos(dot) * kRadToDeg;
+                        const float dotf = static_cast<float>(dot);
+                        const double d_ang = static_cast<double>(ae::core::det_atan2(
+                            ae::core::det_sqrt(std::max(0.0f, 1.0f - dotf * dotf)), dotf)) * kRadToDeg;
                         const double d_fov = std::fabs(static_cast<double>(c.fov_y_deg) - prev_cam.fov_y_deg);
 
                         bool cam_snapped = false;

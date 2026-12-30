@@ -255,7 +255,7 @@ Xxh3ProofResult runXxh3Proof() {
 
     (void)sink;
 #if !AE_C06_IS_SANITIZER
-    if (!std::getenv("REIFY_RELAX_TIMING_GATES")) require(res.gb_per_sec >= 18.0,
+    require(res.gb_per_sec >= 18.0,
             "xxh3_64 32 MiB bandwidth below 18.0 GB/s floor: got " + std::to_string(res.gb_per_sec) + " GB/s");
 #endif
     return res;
@@ -832,10 +832,10 @@ StepperBenchResult runStepper32MiBProof() {
 
     res.speedup_vs_3x_memcpy   = res.c06_session_ticks_per_sec / res.legacy_3x_ticks_per_sec;
     res.speedup_vs_legacy_full = res.c06_session_ticks_per_sec / res.legacy_full_ticks_per_sec;
-    if (!std::getenv("REIFY_RELAX_TIMING_GATES")) require(res.speedup_vs_3x_memcpy >= 15.0,
+    require(res.speedup_vs_3x_memcpy >= 15.0,
             "C06 SessionV3 32 MiB speedup vs 3x-memcpy baseline below 15.0x: got " +
                 std::to_string(res.speedup_vs_3x_memcpy) + "x");
-    if (!std::getenv("REIFY_RELAX_TIMING_GATES")) require(res.speedup_vs_legacy_full >= 15.0,
+    require(res.speedup_vs_legacy_full >= 15.0,
             "C06 SessionV3 32 MiB speedup vs full legacy baseline below 15.0x: got " +
                 std::to_string(res.speedup_vs_legacy_full) + "x");
 

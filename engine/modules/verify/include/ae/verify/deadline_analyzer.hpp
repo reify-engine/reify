@@ -1,6 +1,6 @@
 #pragma once
 // ae/verify/deadline_analyzer.hpp — Latest-Feasible-Decision Deadline Back-Calculator (`reify deadline`).
-// Track 4 Astra §2.1-2.3 & §3 Axis A:
+// Structural invariants:
 //   Given two legal executions p, q over canonical observation channels (authoritative state bytes/fields,
 //   build_frame draw packets, 48 kHz audio PCM blocks, kinematic sockets, net projections, effect intents):
 //     Delta(p, q) = { (j, i) | projected_output(p, j, i) != projected_output(q, j, i) }
@@ -157,20 +157,28 @@ struct PluginDeadlineRunOptions {
     bool                   capture_frame             = true;
     bool                   capture_audio_pcm         = true;
     bool                   wcet_proved               = false;
+    bool                   state_wcet_proved         = false;
+    bool                   frame_wcet_proved         = false;
+    bool                   audio_wcet_proved         = false;
     std::optional<int64_t> target_decision_ns;
 
-    // Optional timing overrides by channel kind (when port descriptor is absent or overridden)
-    int64_t state_submit_lead_ns = 0;
-    int64_t state_c_min_ns       = 0;
-    int64_t state_c_max_ns       = 0;
+    // Optional timing overrides by channel kind (when port descriptor is absent or overridden).
+    // Any unverified CLI/override bound clears `wcet_proved` on that port so `feasible_guaranteed`
+    // cannot be spoofed by external unverified overrides.
+    bool    state_timing_overridden = false;
+    int64_t state_submit_lead_ns    = 0;
+    int64_t state_c_min_ns          = 0;
+    int64_t state_c_max_ns          = 0;
 
-    int64_t frame_submit_lead_ns = 0;
-    int64_t frame_c_min_ns       = 0;
-    int64_t frame_c_max_ns       = 0;
+    bool    frame_timing_overridden = false;
+    int64_t frame_submit_lead_ns    = 0;
+    int64_t frame_c_min_ns          = 0;
+    int64_t frame_c_max_ns          = 0;
 
-    int64_t audio_submit_lead_ns = 0;
-    int64_t audio_c_min_ns       = 0;
-    int64_t audio_c_max_ns       = 0;
+    bool    audio_timing_overridden = false;
+    int64_t audio_submit_lead_ns    = 0;
+    int64_t audio_c_min_ns          = 0;
+    int64_t audio_c_max_ns          = 0;
 };
 
 class DeadlineAnalyzer {

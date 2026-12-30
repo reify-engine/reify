@@ -80,6 +80,7 @@ public:
     const AeGameSpecV3&   spec() const noexcept { return spec_; }
     AeGameV3OnHotReloadFn onHotReloadFn() const noexcept { return onHotReloadFn_; }
     const std::string&    stagedPath() const noexcept { return stagedPath_; }
+    void*                 lookupSymbol(const char* name) const noexcept;
     uint32_t              tickHz() const noexcept;
     int64_t               tickNs() const noexcept;
     double                tickMs() const noexcept;
@@ -437,6 +438,7 @@ public:
     uint64_t               stateCopyCount() const noexcept { return stateCopyCount_; }
     uint64_t               stateCopyBytesTotal() const noexcept { return stateCopyBytesTotal_; }
     size_t                 pendingPausedCount() const noexcept { return pausedQueue_.size(); }
+    size_t                 pendingInputCount() const noexcept { return pausedQueue_.size(); }
     void                   adoptPendingPausedFrom(const StepperV3& src);
 
 private:
@@ -447,6 +449,11 @@ private:
     };
 
     std::shared_ptr<StateSlot> acquireWritableSlot();
+    void buildStepBatch(const std::vector<QueuedPaused>& drainedPaused,
+                        const std::vector<AeInputEventV3>& events,
+                        const std::vector<uint8_t>& payload,
+                        std::vector<AeInputEventV3>& outBatch,
+                        std::vector<uint8_t>& outBatchPayload) const;
     void prepareStepBatch(const std::vector<QueuedPaused>& drainedPaused,
                           const std::vector<AeInputEventV3>& events,
                           const std::vector<uint8_t>& payload);
@@ -642,6 +649,7 @@ public:
 
     // Push player/device input (handled immediately if 0x PAUSED, else queued for begin/amend).
     uint64_t pushInput(AeInputEventV3 ev, std::vector<uint8_t> payload = {});
+    size_t   pendingInputCount() const;
 
     // Opt-in Why-Ignored causal input fate tracer (0 heap allocs & 1 branch when disabled).
     void setInputFateTraceEnabled(bool enabled);
@@ -717,6 +725,7 @@ private:
     bool                                    stopping_ = false;
     bool                                    stepInProgress_ = false;
     bool                                    pauseTransitioning_ = false;
+    bool                                    hotReloading_ = false;
     bool                                    resumedFromSave_ = false;
     uint64_t                                initialTick_ = 0u;
     uint64_t                                nextTicket_ = 0;

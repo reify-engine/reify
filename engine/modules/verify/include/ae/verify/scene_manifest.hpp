@@ -13,7 +13,8 @@ namespace ae::verify {
 
 inline constexpr const char* kSceneManifestSchemaId   = "reify.scene_manifest/1";
 inline constexpr uint32_t    kSceneManifestInvalidId  = 0xFFFFFFFFu;
-inline constexpr uint32_t    kSceneManifestMaxTex     = 64u;
+inline constexpr uint32_t    kSceneManifestMaxTex     = 4096u;
+inline constexpr uint32_t    kMaxExplicitTextures     = kSceneManifestMaxTex;
 inline constexpr uint32_t    kSceneManifestMaxMat     = 512u;
 inline constexpr uint32_t    kSceneManifestMaxUiSlots = 16u;
 

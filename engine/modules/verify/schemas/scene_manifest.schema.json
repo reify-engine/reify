@@ -155,7 +155,7 @@
         "additionalProperties": false,
         "properties": {
           "albedo_texture": {
-            "maximum": 63,
+            "maximum": 16383,
             "minimum": 0,
             "type": [
               "integer",
@@ -197,7 +197,7 @@
             "type": "array"
           },
           "emissive_texture": {
-            "maximum": 63,
+            "maximum": 16383,
             "minimum": 0,
             "type": [
               "integer",
@@ -224,7 +224,7 @@
             "type": "number"
           },
           "normal_texture": {
-            "maximum": 63,
+            "maximum": 16383,
             "minimum": 0,
             "type": [
               "integer",
@@ -235,7 +235,7 @@
             "type": "number"
           },
           "orm_texture": {
-            "maximum": 63,
+            "maximum": 16383,
             "minimum": 0,
             "type": [
               "integer",
@@ -373,7 +373,7 @@
         "additionalProperties": false,
         "properties": {
           "id": {
-            "maximum": 63,
+            "maximum": 16383,
             "minimum": 0,
             "type": "integer"
           },
@@ -394,7 +394,7 @@
         ],
         "type": "object"
       },
-      "maxItems": 64,
+      "maxItems": 16384,
       "type": "array"
     },
     "ui_causal": {

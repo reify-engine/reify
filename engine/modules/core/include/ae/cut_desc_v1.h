@@ -1,7 +1,7 @@
 /*
  * include/ae/cut_desc_v1.h — Independent Zero-Padding Boundary & Relational State Descriptor (v1)
  *
- * Design invariants (Track 4 Astra §2.1-2.3 & Track 1 §2.1):
+ * Design invariants:
  *   1. ZERO modifications to frozen `abi_v3.h` — exposed via optional symbol `ae_cut_v1_entry`
  *      or explicit descriptor argument. Legacy ABI v3 plugins without this symbol continue to
  *      execute cleanly in `AE_CUT_CONF_OPAQUE` mode.
@@ -359,6 +359,24 @@ static inline int ae_cut_v1_validate(const AeCutDescV1* desc, const AeGameV3* ga
         if (end < (uint64_t)f->byte_offset || end > (uint64_t)desc->state_bytes) {
             return AE_CUT_ERR_FIELD_BOUNDS;
         }
+        const bool f_contig = (f->stride_bytes == elem_sz);
+        const uint32_t f_secret = (f->flags & AE_FIELD_FLAG_SECRET_STATE);
+        for (uint32_t j = 0u; j < i; ++j) {
+            const AeStateFieldDescV1* g = &desc->fields[j];
+            if (g->field_id == f->field_id) {
+                return AE_CUT_ERR_FIELD_BOUNDS;
+            }
+            const uint32_t g_elem_sz = ae_cut_v1_scalar_byte_size(g->scalar_type);
+            const bool g_contig = (g->stride_bytes == g_elem_sz);
+            const uint32_t g_secret = (g->flags & AE_FIELD_FLAG_SECRET_STATE);
+            if (f_contig && g_contig && f_secret == g_secret) {
+                const uint64_t g_span = (uint64_t)(g->element_count - 1u) * (uint64_t)g->stride_bytes + (uint64_t)g_elem_sz;
+                const uint64_t g_end  = (uint64_t)g->byte_offset + g_span;
+                if ((uint64_t)f->byte_offset < g_end && (uint64_t)g->byte_offset < end) {
+                    return AE_CUT_ERR_FIELD_BOUNDS;
+                }
+            }
+        }
     }
 
     for (uint32_t i = 0u; i < desc->port_count; ++i) {
@@ -368,6 +386,11 @@ static inline int ae_cut_v1_validate(const AeCutDescV1* desc, const AeGameV3* ga
         }
         if (p->wcet_min_ns > p->wcet_max_ns) {
             return AE_CUT_ERR_PORT_BOUNDS;
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (desc->ports[j].port_id == p->port_id) {
+                return AE_CUT_ERR_PORT_BOUNDS;
+            }
         }
     }
 

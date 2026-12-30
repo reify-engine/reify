@@ -236,6 +236,44 @@ void testCutDescV1(const fs::path& repo_root, const std::string& c_compiler, con
     bad.ports = &bad_port;
     require(ae_cut_v1_validate(&bad, &mock_game) == AE_CUT_ERR_PORT_BOUNDS, "wcet_min > wcet_max must fail");
 
+    // Duplicate field_id must fail
+    {
+        AeStateFieldDescV1 dup_fields[2] = {fields[0], fields[1]};
+        dup_fields[1].field_id = dup_fields[0].field_id;
+        AeCutDescV1 bad_dup = desc;
+        bad_dup.fields = dup_fields;
+        require(ae_cut_v1_validate(&bad_dup, &mock_game) == AE_CUT_ERR_FIELD_BOUNDS,
+                "duplicate field_id must fail ae_cut_v1_validate");
+    }
+    // Overlapping contiguous fields of the same visibility class must fail
+    {
+        AeStateFieldDescV1 ov_fields[2] = {fields[0], fields[0]};
+        ov_fields[1].field_id    = 99u;
+        ov_fields[1].byte_offset = 4u; // Overlaps fields[0] [0..16) with same PUBLIC visibility
+        AeCutDescV1 bad_ov = desc;
+        bad_ov.fields = ov_fields;
+        require(ae_cut_v1_validate(&bad_ov, &mock_game) == AE_CUT_ERR_FIELD_BOUNDS,
+                "overlapping same-visibility contiguous fields must fail ae_cut_v1_validate");
+    }
+    // Duplicate port_id must fail
+    {
+        AeCutPortDescV1 dup_ports[2] = {ports[0], ports[1]};
+        dup_ports[1].port_id = dup_ports[0].port_id;
+        AeCutDescV1 bad_dp = desc;
+        bad_dp.ports = dup_ports;
+        require(ae_cut_v1_validate(&bad_dp, &mock_game) == AE_CUT_ERR_PORT_BOUNDS,
+                "duplicate port_id must fail ae_cut_v1_validate");
+    }
+    // Intentional SECRET_STATE carve-out inside a PUBLIC_VIEW span must still validate OK
+    {
+        AeStateFieldDescV1 carve[2] = {fields[0], fields[1]};
+        carve[1].byte_offset = 8u; // Inside carve[0] [0..16), but SECRET_STATE vs PUBLIC_VIEW
+        AeCutDescV1 ok_carve = desc;
+        ok_carve.fields = carve;
+        require(ae_cut_v1_validate(&ok_carve, &mock_game) == AE_CUT_OK,
+                "SECRET_STATE carve-out inside PUBLIC_VIEW span must remain valid");
+    }
+
     // Pure C23 compilation with -Wall -Wextra -Werror -Wpadded & exact hash parity check
     if (!c_compiler.empty()) {
         const fs::path c_src = tmp_dir / "cut_desc_c23_check.c";
@@ -1016,6 +1054,101 @@ void testCliEndToEnd(const std::string& reify_bin, const std::string& game_so, c
     std::cout << "  PASS: CLI JSON sha256 deadline_spec=" << dl_sha
               << " deadline_plugin=" << dl_plug_sha
               << " obligations_spec=" << ob_sha << "\n";
+
+    // 4e. Anti-spoofing regressions for `reify deadline` & `reify obligations`
+    {
+        // (i) CLI --state-cmax-ns override must NEVER emit feasible_guaranteed (guaranteed=false, feasible_unverified_wcet)
+        const CmdResult dl_ov = runCmd({
+            reify_bin, "deadline", "--game", game_so,
+            "--tape-a", tape_a_path.string(),
+            "--branch-tick", "4", "--alt-action", "1", "--alt-v0", "42",
+            "--ticks", "10", "--target-decision-ns", "10000000", "--state-cmax-ns", "500000"
+        });
+        require(dl_ov.rc == 0, "reify deadline with --state-cmax-ns should exit 0:\n" + dl_ov.out);
+        const Json dl_ov_doc = Json::parse(dl_ov.out);
+        require(dl_ov_doc.at("target_verdict").asString() != "feasible_guaranteed",
+                "Unverified CLI --state-cmax-ns override must NEVER output feasible_guaranteed");
+        require(!dl_ov_doc.at("guaranteed").asBool() &&
+                dl_ov_doc.at("l_safe_status").asString() != "guaranteed",
+                "Unverified CLI --state-cmax-ns override must emit guaranteed=false");
+
+        // (ii) Unsigned external --wcet-cert JSON must NEVER emit feasible_guaranteed
+        const fs::path wcet_cert_path = tmp_dir / "unsigned_wcet_cert.json";
+        {
+            std::ofstream ofs(wcet_cert_path, std::ios::binary | std::ios::trunc);
+            ofs << R"({"state_wcet_ns": 500000, "frame_wcet_ns": 1000000, "audio_wcet_ns": 500000})";
+        }
+        const CmdResult dl_cert = runCmd({
+            reify_bin, "deadline", "--game", game_so,
+            "--tape-a", tape_a_path.string(),
+            "--branch-tick", "4", "--alt-action", "1", "--alt-v0", "42",
+            "--ticks", "10", "--target-decision-ns", "10000000", "--wcet-cert", wcet_cert_path.string()
+        });
+        require(dl_cert.rc == 0, "reify deadline with --wcet-cert should exit 0:\n" + dl_cert.out);
+        const Json dl_cert_doc = Json::parse(dl_cert.out);
+        require(dl_cert_doc.at("target_verdict").asString() != "feasible_guaranteed" &&
+                !dl_cert_doc.at("guaranteed").asBool() &&
+                dl_cert_doc.at("l_safe_status").asString() != "guaranteed",
+                "Unsigned --wcet-cert JSON must NEVER spoof feasible_guaranteed");
+
+        // (iii) Negative c_min_ns / c_max_ns in deadline --spec must be rejected (rc != 0)
+        const fs::path neg_dl_spec = tmp_dir / "neg_deadline_spec.json";
+        {
+            std::ofstream ofs(neg_dl_spec, std::ios::binary | std::ios::trunc);
+            ofs << R"({
+  "target_decision_ns": 10000000,
+  "channels": [{
+    "port_id": 1, "channel_name": "neg_ch", "channel_kind": "state_field", "zone": "zone_a",
+    "explicit_deadlines_ns": [20000000],
+    "c_min_ns": -100, "c_max_ns": 500, "wcet_proved": true,
+    "samples_a_hex": ["0x01"], "samples_b_hex": ["0x02"]
+  }]
+})";
+        }
+        const CmdResult dl_neg = runCmd({reify_bin, "deadline", "--spec", neg_dl_spec.string()});
+        require(dl_neg.rc != 0, "Negative c_min_ns in deadline --spec must fail closed (rc != 0)");
+
+        // (iv) Invalid/corrupt .aei3 tape header in deadline --game must be rejected (rc != 0)
+        const fs::path bad_tape = tmp_dir / "bad_header.aei3";
+        {
+            std::ofstream ofs(bad_tape, std::ios::binary | std::ios::trunc);
+            ofs << "BAD_MAGIC_TAPE_BYTES";
+        }
+        const CmdResult dl_bad_tape = runCmd({
+            reify_bin, "deadline", "--game", game_so,
+            "--tape-a", bad_tape.string(),
+            "--branch-tick", "4", "--alt-action", "1", "--ticks", "10"
+        });
+        require(dl_bad_tape.rc != 0, "Invalid .aei3 tape header must fail closed in deadline");
+
+        // (v) Empty pairs in obligations --spec must fail closed (rc != 0)
+        const fs::path empty_ob_spec = tmp_dir / "empty_obligations.json";
+        {
+            std::ofstream ofs(empty_ob_spec, std::ios::binary | std::ios::trunc);
+            ofs << R"({"policies": [{"policy_id": "p0", "cost": 1}], "pairs": []})";
+        }
+        const CmdResult ob_empty = runCmd({reify_bin, "obligations", "--spec", empty_ob_spec.string()});
+        require(ob_empty.rc != 0, "Empty pairs in obligations --spec must fail closed (rc != 0)");
+
+        // (vi) Missing trace_b in obligations --spec must fail closed (rc != 0)
+        const fs::path missing_tb_spec = tmp_dir / "missing_trace_b.json";
+        {
+            std::ofstream ofs(missing_tb_spec, std::ios::binary | std::ios::trunc);
+            ofs << R"({
+  "policies": [{"policy_id": "p0", "cost": 1}],
+  "pairs": [{
+    "pair_id": "missing_b",
+    "keep_a": {"public_view": ["same"]},
+    "keep_b": {"public_view": ["same"]},
+    "new_policy_traces": {
+      "p0": {"applicable": true, "trace_a": {"public_view": ["only_a"]}}
+    }
+  }]
+})";
+        }
+        const CmdResult ob_mtb = runCmd({reify_bin, "obligations", "--spec", missing_tb_spec.string()});
+        require(ob_mtb.rc != 0, "Missing trace_b in obligations --spec must fail closed (rc != 0)");
+    }
 }
 
 } // namespace

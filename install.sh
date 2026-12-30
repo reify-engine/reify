@@ -3,10 +3,10 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/reify-engine/reify/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/reify-engine/reify/main/install.sh | sh -s -- --version v0.2.0 --prefix "$HOME/.reify"
+#   curl -fsSL https://raw.githubusercontent.com/reify-engine/reify/main/install.sh | sh -s -- --version v0.3.0 --prefix "$HOME/.reify"
 #
 # Environment Overrides:
-#   REIFY_VERSION           Release tag to install (e.g. v0.2.0)
+#   REIFY_VERSION           Release tag to install (e.g. v0.3.0)
 #   REIFY_PREFIX            SDK install prefix (default: $HOME/.reify)
 #   REIFY_BIN_DIR           Symlink directory for reify CLI (default: $HOME/.local/bin)
 #   REIFY_RELEASE_BASE_URL  Optional base URL (https://, http://, file://, or local dir) for offline/mirror installs
@@ -15,7 +15,7 @@ set -eu
 unset CDPATH
 
 REPO="reify-engine/reify"
-DEFAULT_VERSION="v0.2.0"
+DEFAULT_VERSION="v0.3.0"
 VERSION="${REIFY_VERSION:-}"
 PREFIX="${REIFY_PREFIX:-$HOME/.reify}"
 BIN_DIR="${REIFY_BIN_DIR:-$HOME/.local/bin}"
@@ -31,7 +31,7 @@ Usage:
   install.sh [--version <tag>] [--prefix <dir>] [--bin-dir <dir>] [-h|--help]
 
 Options:
-  --version <tag>   Release tag to install (e.g. v0.2.0; default: latest GitHub release)
+  --version <tag>   Release tag to install (e.g. v0.3.0; default: latest GitHub release)
   --prefix <dir>    SDK install prefix (default: $HOME/.reify)
   --bin-dir <dir>   Directory for the reify CLI symlink (default: $HOME/.local/bin)
   -h, --help        Show this help message
@@ -146,7 +146,7 @@ detect_target() {
 Build from source instead:
   git clone https://github.com/${REPO}.git && cd reify
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \\
-    -DAE_ENABLED_MODULES='core;sim;physics;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit' \\
+    -DAE_ENABLED_MODULES='core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus' \\
     -DAE_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="\$HOME/.reify"
   cmake --build build --target install
 EOF

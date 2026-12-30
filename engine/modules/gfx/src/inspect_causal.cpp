@@ -3,8 +3,12 @@
 // Engine-neutral, zero game vocabulary, deterministic SHA-256 & visualization exporters.
 
 #include "ae/gfx/inspect_causal.hpp"
+#if defined(__APPLE__)
+#include "ae/gfx/t1_metal.hpp"
+#else
 #include "ae/gfx/rhi_vulkan.hpp"
 #include "ae/gfx/t1_renderer.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -53,9 +57,26 @@ inline uint8_t to_u8(float v) noexcept {
     return static_cast<uint8_t>(std::lround(c * 255.0f));
 }
 
-void reconstruct_world_pos_f64(const float inv_vp[16], float u, float v, float revz_d, float out_wp[3]) noexcept {
+inline std::string inspect_sha256_hex(const void* data, size_t size) {
+#if defined(__APPLE__)
+    return metal_sha256_hex(data, size);
+#else
+    return compute_sha256_hex(data, size);
+#endif
+}
+
+inline bool inspect_write_png_rgba8(const std::string& path, uint32_t w, uint32_t h, const uint8_t* rgba8) {
+#if defined(__APPLE__)
+    return write_metal_png_rgba8(path, w, h, rgba8);
+#else
+    return write_t1_png_rgba8(path, w, h, rgba8);
+#endif
+}
+
+void reconstruct_world_pos_f64(const float inv_vp[16], float u, float v, float revz_d,
+                               bool ndc_y_up, float out_wp[3]) noexcept {
     const double ndc_x = static_cast<double>(u) * 2.0 - 1.0;
-    const double ndc_y = static_cast<double>(v) * 2.0 - 1.0;
+    const double ndc_y = ndc_y_up ? (1.0 - static_cast<double>(v) * 2.0) : (static_cast<double>(v) * 2.0 - 1.0);
     const double ndc_z = static_cast<double>(revz_d);
     const double x = inv_vp[0]*ndc_x + inv_vp[4]*ndc_y + inv_vp[8]*ndc_z  + inv_vp[12];
     const double y = inv_vp[1]*ndc_x + inv_vp[5]*ndc_y + inv_vp[9]*ndc_z  + inv_vp[13];
@@ -242,7 +263,7 @@ void InspectCapture::finalize_from_gpu_buffers() {
             } else {
                 const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width);
                 float wp[3];
-                reconstruct_world_pos_f64(inv_view_proj, u, v, d, wp);
+                reconstruct_world_pos_f64(inv_view_proj, u, v, d, ndc_y_up, wp);
                 const float dx = wp[0] - cam_pos[0];
                 const float dy = wp[1] - cam_pos[1];
                 const float dz = wp[2] - cam_pos[2];
@@ -320,13 +341,13 @@ void InspectCapture::finalize_from_gpu_buffers() {
     avg_overdraw = (ren_px > 0u) ? (static_cast<double>(sum_od) / static_cast<double>(ren_px)) : 0.0;
 
     // 7. Compute bit-exact SHA-256 hashes for RGB and ALL 6 physical channels!
-    hashes.rgb_sha256       = compute_sha256_hex(rgb_rgba8.data(), rgb_rgba8.size());
-    hashes.depth_sha256     = compute_sha256_hex(depth_revz.data(), depth_revz.size() * sizeof(float));
-    hashes.normal_sha256    = compute_sha256_hex(normal_rough_rgba16f.data(), normal_rough_rgba16f.size() * sizeof(uint16_t));
-    hashes.packed_id_sha256 = compute_sha256_hex(packed_id.data(), packed_id.size() * sizeof(uint32_t));
-    hashes.shadow_sha256    = compute_sha256_hex(shadow_term.data(), shadow_term.size() * sizeof(float));
-    hashes.contact_sha256   = compute_sha256_hex(contact_term.data(), contact_term.size() * sizeof(float));
-    hashes.overdraw_sha256  = compute_sha256_hex(overdraw_count.data(), overdraw_count.size() * sizeof(uint32_t));
+    hashes.rgb_sha256       = inspect_sha256_hex(rgb_rgba8.data(), rgb_rgba8.size());
+    hashes.depth_sha256     = inspect_sha256_hex(depth_revz.data(), depth_revz.size() * sizeof(float));
+    hashes.normal_sha256    = inspect_sha256_hex(normal_rough_rgba16f.data(), normal_rough_rgba16f.size() * sizeof(uint16_t));
+    hashes.packed_id_sha256 = inspect_sha256_hex(packed_id.data(), packed_id.size() * sizeof(uint32_t));
+    hashes.shadow_sha256    = inspect_sha256_hex(shadow_term.data(), shadow_term.size() * sizeof(float));
+    hashes.contact_sha256   = inspect_sha256_hex(contact_term.data(), contact_term.size() * sizeof(float));
+    hashes.overdraw_sha256  = inspect_sha256_hex(overdraw_count.data(), overdraw_count.size() * sizeof(uint32_t));
 }
 
 std::vector<uint8_t> InspectCapture::visualize_depth_rgba8() const {
@@ -473,13 +494,13 @@ bool InspectCapture::export_channel_pngs(const std::string& out_dir) const {
     fs::create_directories(out_dir, ec);
     const fs::path d(out_dir);
     bool ok = true;
-    ok &= write_t1_png_rgba8((d / "ch0_rgb.png").string(),            output_width, output_height, rgb_rgba8.data());
-    ok &= write_t1_png_rgba8((d / "ch1_depth.png").string(),          width,        height,        visualize_depth_rgba8().data());
-    ok &= write_t1_png_rgba8((d / "ch2_normal.png").string(),         width,        height,        visualize_normal_rgba8().data());
-    ok &= write_t1_png_rgba8((d / "ch3_object_draw_id.png").string(), output_width, output_height, visualize_packed_id_rgba8().data());
-    ok &= write_t1_png_rgba8((d / "ch4_shadow.png").string(),         width,        height,        visualize_shadow_rgba8().data());
-    ok &= write_t1_png_rgba8((d / "ch5_contact.png").string(),        width,        height,        visualize_contact_rgba8().data());
-    ok &= write_t1_png_rgba8((d / "ch6_overdraw.png").string(),       width,        height,        visualize_overdraw_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch0_rgb.png").string(),            output_width, output_height, rgb_rgba8.data());
+    ok &= inspect_write_png_rgba8((d / "ch1_depth.png").string(),          width,        height,        visualize_depth_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch2_normal.png").string(),         width,        height,        visualize_normal_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch3_object_draw_id.png").string(), output_width, output_height, visualize_packed_id_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch4_shadow.png").string(),         width,        height,        visualize_shadow_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch5_contact.png").string(),        width,        height,        visualize_contact_rgba8().data());
+    ok &= inspect_write_png_rgba8((d / "ch6_overdraw.png").string(),       width,        height,        visualize_overdraw_rgba8().data());
     return ok;
 }
 
@@ -578,7 +599,7 @@ bool InspectCapture::export_6ch_sheet_png(
         }
     }
 
-    return write_t1_png_rgba8(out_path, sheet_w, sheet_h, canvas.data());
+    return inspect_write_png_rgba8(out_path, sheet_w, sheet_h, canvas.data());
 }
 
 // =========================================================================
@@ -612,7 +633,7 @@ CausalPixelQueryResult CausalReverseQuery::inspect_pixel(uint32_t x, uint32_t y)
     if (revz > 1e-7f) {
         const float u = (static_cast<float>(rx) + 0.5f) / static_cast<float>(capture_.width);
         const float v = (static_cast<float>(ry) + 0.5f) / static_cast<float>(capture_.height);
-        reconstruct_world_pos_f64(capture_.inv_view_proj, u, v, revz, res.pixel.world_pos);
+        reconstruct_world_pos_f64(capture_.inv_view_proj, u, v, revz, capture_.ndc_y_up, res.pixel.world_pos);
     } else {
         res.pixel.world_pos[0] = capture_.cam_pos[0];
         res.pixel.world_pos[1] = capture_.cam_pos[1];
@@ -852,6 +873,7 @@ bool CausalReverseQuery::find_entity_pixel(
     return true;
 }
 
+#if !defined(__APPLE__)
 // =========================================================================
 // T1Renderer Track R3-B Inspect Resource Initialization & Shutdown
 // (Allocated ONLY when cfg_.enable_inspect == true; 0 VRAM / 0 GPU cost when false!)
@@ -1542,5 +1564,6 @@ void T1Renderer::shutdown_inspect_resources() {
     last_audit_log_.clear();
     soa_draw_table_3d_.clear();
 }
+#endif // !defined(__APPLE__)
 
 } // namespace ae::gfx

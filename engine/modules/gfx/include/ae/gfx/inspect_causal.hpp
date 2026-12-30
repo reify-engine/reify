@@ -117,6 +117,7 @@ struct InspectCapture {
     float cam_pos[3] = {0.0f, 0.0f, 0.0f};
     float z_near     = 0.1f;
     float z_far      = 200.0f;
+    bool  ndc_y_up   = false; // false = Vulkan NDC Y-down, true = Metal NDC Y-up
 
     // Final composited RGB (output_width * output_height * 4)
     std::vector<uint8_t>  rgb_rgba8;

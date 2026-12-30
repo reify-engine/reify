@@ -949,81 +949,66 @@ bool FontAtlas::build_from_ttf_memory(
     std::sort(sorted_cps.begin(), sorted_cps.end());
     sorted_cps.erase(std::unique(sorted_cps.begin(), sorted_cps.end()), sorted_cps.end());
 
-    ShelfPacker packer{width_, height_, cfg.gutter_px, cfg.gutter_px, cfg.gutter_px, 0u, 0u};
     const float pad = det_ceil(sdf_px_range_) + 1.0f;
-    const float inv_w = 1.0f / static_cast<float>(width_);
-    const float inv_h = 1.0f / static_cast<float>(height_);
 
-    auto pack_outline = [&](
+    struct PreparedGlyph {
+        uint32_t             cp           = 0u;
+        uint32_t             gid          = 0u;
+        float                adv_units    = 700.0f;
+        uint32_t             flags        = AE_GLYPH_FLAG_NONE;
+        bool                 missing_ttf  = false;
+        std::vector<Segment> segs;
+        float                cell_x0      = 0.0f;
+        float                cell_y_top   = 0.0f;
+        uint32_t             cw           = 0u;
+        uint32_t             ch_px        = 0u;
+    };
+
+    auto prepare_outline = [&](
         uint32_t cp,
         uint32_t gid,
         const std::vector<TtfFont::RawContour>& raw_contours,
         float adv_units,
         uint32_t flags,
-        GlyphMetric& out_m
-    ) -> bool {
-        out_m = {};
-        out_m.codepoint   = cp;
-        out_m.glyph_index = gid;
-        out_m.advance_x   = adv_units * scale;
-        out_m.flags       = flags;
-
-        std::vector<Segment> segs;
-        contours_to_segments(raw_contours, scale, cfg.curve_subdiv, segs);
-        if (segs.empty()) {
-            out_m.flags |= AE_GLYPH_FLAG_EMPTY;
-            return true;
+        PreparedGlyph& out_pg
+    ) {
+        out_pg = {};
+        out_pg.cp        = cp;
+        out_pg.gid       = gid;
+        out_pg.adv_units = adv_units;
+        out_pg.flags     = flags;
+        contours_to_segments(raw_contours, scale, cfg.curve_subdiv, out_pg.segs);
+        if (out_pg.segs.empty()) {
+            out_pg.flags |= AE_GLYPH_FLAG_EMPTY;
+            return;
         }
-
         float min_x =  1.0e20f, max_x = -1.0e20f;
         float min_y =  1.0e20f, max_y = -1.0e20f;
-        for (const auto& s : segs) {
+        for (const auto& s : out_pg.segs) {
             if (s.min_x < min_x) min_x = s.min_x;
             if (s.max_x > max_x) max_x = s.max_x;
             if (s.min_y < min_y) min_y = s.min_y;
             if (s.max_y > max_y) max_y = s.max_y;
         }
-
-        const float cell_x0    = det_floor(min_x) - pad;
-        const float cell_x1    = det_ceil(max_x)  + pad;
-        const float cell_y_top = det_ceil(max_y)  + pad;
-        const float cell_y_bot = det_floor(min_y) - pad;
-        const uint32_t cw = static_cast<uint32_t>(det_max(1.0f, cell_x1 - cell_x0));
-        const uint32_t ch_px = static_cast<uint32_t>(det_max(1.0f, cell_y_top - cell_y_bot));
-
-        uint32_t ax = 0u, ay = 0u;
-        if (!packer.alloc(cw, ch_px, ax, ay)) {
-            ++stats_.atlas_overflow_count;
-            return false;
-        }
-
-        render_glyph_sdf_msdf(
-            segs, cell_x0, cell_y_top, cw, ch_px, ax, ay, width_, format_, sdf_px_range_, pixels_
-        );
-
-        out_m.atlas_x   = ax;
-        out_m.atlas_y   = ay;
-        out_m.atlas_w   = cw;
-        out_m.atlas_h   = ch_px;
-        out_m.u0        = static_cast<float>(ax) * inv_w;
-        out_m.v0        = static_cast<float>(ay) * inv_h;
-        out_m.u1        = static_cast<float>(ax + cw) * inv_w;
-        out_m.v1        = static_cast<float>(ay + ch_px) * inv_h;
-        out_m.bearing_x = cell_x0;
-        out_m.bearing_y = cell_y_top;
-        out_m.width     = static_cast<float>(cw);
-        out_m.height    = static_cast<float>(ch_px);
-        return true;
+        const float cx0  = det_floor(min_x) - pad;
+        const float cx1  = det_ceil(max_x)  + pad;
+        const float cy_t = det_ceil(max_y)  + pad;
+        const float cy_b = det_floor(min_y) - pad;
+        out_pg.cell_x0    = cx0;
+        out_pg.cell_y_top = cy_t;
+        out_pg.cw         = static_cast<uint32_t>(det_max(1.0f, cx1 - cx0));
+        out_pg.ch_px      = static_cast<uint32_t>(det_max(1.0f, cy_t - cy_b));
     };
 
-    // Always pack the canonical tofu fallback glyph first
+    PreparedGlyph tofu_pg{};
     {
         std::vector<TtfFont::RawContour> tofu_c;
         build_tofu_contours(tofu_c);
-        (void)pack_outline(0xFFFDu, 0u, tofu_c, 700.0f, AE_GLYPH_FLAG_MISSING | AE_GLYPH_FLAG_FALLBACK, tofu_glyph_);
+        prepare_outline(0xFFFDu, 0u, tofu_c, 700.0f, AE_GLYPH_FLAG_MISSING | AE_GLYPH_FLAG_FALLBACK, tofu_pg);
     }
 
-    glyphs_.reserve(sorted_cps.size());
+    std::vector<PreparedGlyph> prepared;
+    prepared.reserve(sorted_cps.size());
     std::vector<TtfFont::RawContour> raw_contours;
     for (uint32_t cp : sorted_cps) {
         raw_contours.clear();
@@ -1034,14 +1019,11 @@ bool FontAtlas::build_from_ttf_memory(
         if (has_ttf) {
             gid = ttf.lookup_glyph_index(cp);
             if (gid == 0u) {
-                // Missing glyph in TTF -> map to tofu box and count as missing
-                ++stats_.missing_glyphs;
-                ++stats_.fallback_glyphs;
-                GlyphMetric m = tofu_glyph_;
-                m.codepoint = cp;
-                m.glyph_index = 0u;
-                m.flags = AE_GLYPH_FLAG_MISSING | AE_GLYPH_FLAG_FALLBACK;
-                glyphs_.push_back(m);
+                PreparedGlyph pg{};
+                pg.cp          = cp;
+                pg.gid         = 0u;
+                pg.missing_ttf = true;
+                prepared.push_back(std::move(pg));
                 continue;
             }
             float lsb = 0.0f;
@@ -1058,14 +1040,103 @@ bool FontAtlas::build_from_ttf_memory(
             ++stats_.fallback_glyphs;
         }
 
+        PreparedGlyph pg{};
+        prepare_outline(cp, gid, raw_contours, adv_units, gflags, pg);
+        prepared.push_back(std::move(pg));
+    }
+
+    if (cfg.auto_expand) {
+        const uint32_t max_w = (cfg.max_atlas_width  >= width_)  ? cfg.max_atlas_width  : width_;
+        const uint32_t max_h = (cfg.max_atlas_height >= height_) ? cfg.max_atlas_height : height_;
+        auto fits_in = [&](uint32_t tw, uint32_t th) -> bool {
+            ShelfPacker dry{tw, th, cfg.gutter_px, cfg.gutter_px, cfg.gutter_px, 0u, 0u};
+            uint32_t dx = 0u, dy = 0u;
+            if (!dry.alloc(tofu_pg.cw, tofu_pg.ch_px, dx, dy)) return false;
+            for (const auto& pg : prepared) {
+                if (pg.missing_ttf || pg.cw == 0u || pg.ch_px == 0u) continue;
+                if (!dry.alloc(pg.cw, pg.ch_px, dx, dy)) return false;
+            }
+            return true;
+        };
+        while (!fits_in(width_, height_) && (width_ < max_w || height_ < max_h)) {
+            if (width_ <= height_ && width_ < max_w) {
+                const uint32_t next_w = (width_ <= max_w / 2u) ? (width_ * 2u) : max_w;
+                if (next_w == width_) break;
+                width_ = next_w;
+            } else if (height_ < max_h) {
+                const uint32_t next_h = (height_ <= max_h / 2u) ? (height_ * 2u) : max_h;
+                if (next_h == height_) break;
+                height_ = next_h;
+            } else {
+                const uint32_t next_w = (width_ <= max_w / 2u) ? (width_ * 2u) : max_w;
+                if (next_w == width_) break;
+                width_ = next_w;
+            }
+        }
+        pixels_.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_) * static_cast<size_t>(ch), 0u);
+    }
+
+    ShelfPacker packer{width_, height_, cfg.gutter_px, cfg.gutter_px, cfg.gutter_px, 0u, 0u};
+    const float inv_w = 1.0f / static_cast<float>(width_);
+    const float inv_h = 1.0f / static_cast<float>(height_);
+
+    auto pack_prepared = [&](const PreparedGlyph& pg, GlyphMetric& out_m) -> bool {
+        out_m = {};
+        out_m.codepoint   = pg.cp;
+        out_m.glyph_index = pg.gid;
+        out_m.advance_x   = pg.adv_units * scale;
+        out_m.flags       = pg.flags;
+        if (pg.segs.empty()) {
+            out_m.flags |= AE_GLYPH_FLAG_EMPTY;
+            return true;
+        }
+        uint32_t ax = 0u, ay = 0u;
+        if (!packer.alloc(pg.cw, pg.ch_px, ax, ay)) {
+            ++stats_.atlas_overflow_count;
+            return false;
+        }
+        render_glyph_sdf_msdf(
+            pg.segs, pg.cell_x0, pg.cell_y_top, pg.cw, pg.ch_px, ax, ay, width_, format_, sdf_px_range_, pixels_
+        );
+        out_m.atlas_x   = ax;
+        out_m.atlas_y   = ay;
+        out_m.atlas_w   = pg.cw;
+        out_m.atlas_h   = pg.ch_px;
+        out_m.u0        = static_cast<float>(ax) * inv_w;
+        out_m.v0        = static_cast<float>(ay) * inv_h;
+        out_m.u1        = static_cast<float>(ax + pg.cw) * inv_w;
+        out_m.v1        = static_cast<float>(ay + pg.ch_px) * inv_h;
+        out_m.bearing_x = pg.cell_x0;
+        out_m.bearing_y = pg.cell_y_top;
+        out_m.width     = static_cast<float>(pg.cw);
+        out_m.height    = static_cast<float>(pg.ch_px);
+        return true;
+    };
+
+    // Always pack the canonical tofu fallback glyph first
+    (void)pack_prepared(tofu_pg, tofu_glyph_);
+
+    glyphs_.reserve(prepared.size());
+    for (const auto& pg : prepared) {
+        if (pg.missing_ttf) {
+            ++stats_.missing_glyphs;
+            ++stats_.fallback_glyphs;
+            GlyphMetric m = tofu_glyph_;
+            m.codepoint = pg.cp;
+            m.glyph_index = 0u;
+            m.flags = AE_GLYPH_FLAG_MISSING | AE_GLYPH_FLAG_FALLBACK;
+            glyphs_.push_back(m);
+            continue;
+        }
+
         GlyphMetric m{};
-        if (pack_outline(cp, gid, raw_contours, adv_units, gflags, m)) {
+        if (pack_prepared(pg, m)) {
             glyphs_.push_back(m);
             ++stats_.packed_glyphs;
         } else {
-            // Atlas full -> safe fallback to tofu
+            // Atlas full -> record tofu metric for safe lookup, but fail explicitly below
             GlyphMetric fm = tofu_glyph_;
-            fm.codepoint = cp;
+            fm.codepoint = pg.cp;
             fm.flags = AE_GLYPH_FLAG_MISSING | AE_GLYPH_FLAG_FALLBACK;
             glyphs_.push_back(fm);
             ++stats_.missing_glyphs;
@@ -1076,6 +1147,12 @@ bool FontAtlas::build_from_ttf_memory(
     stats_.occupancy_ratio = (height_ > 0u)
         ? (static_cast<float>(packer.used_h) / static_cast<float>(height_))
         : 0.0f;
+    if (stats_.atlas_overflow_count > 0u) {
+        stats_.source_error = "Font atlas capacity overflow: " +
+            std::to_string(stats_.atlas_overflow_count) + " glyph(s) exceeded " +
+            std::to_string(width_) + "x" + std::to_string(height_) + " atlas";
+        return false;
+    }
     return has_ttf;
 }
 

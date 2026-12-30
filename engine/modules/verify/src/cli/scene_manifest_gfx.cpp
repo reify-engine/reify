@@ -2,7 +2,7 @@
 
 #include "ae/verify/scene_manifest_gfx.hpp"
 
-#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_HAS_GFX)
+#if defined(AE_VERIFY_HAS_VULKAN_T1) || defined(AE_VERIFY_HAS_METAL_T1)
 
 #if defined(AE_CLI_HAS_GEO) || defined(AE_HAS_GEO)
 #include "ae/geo/gltf_anim_player.hpp"
@@ -297,9 +297,10 @@ struct SceneManifestSkinnedActor::Impl {
 #endif
 };
 
-SceneManifestBindResult bindSceneManifestToT1Renderer(
+template <typename RendererT>
+SceneManifestBindResult bindSceneManifestImpl(
     const SceneManifest& manifest,
-    ae::gfx::T1Renderer& renderer,
+    RendererT& renderer,
     const std::string& font_override_path,
     const std::vector<std::string>& ui_texts,
     ae::ui::FontAtlas* out_font_atlas) {
@@ -325,7 +326,8 @@ SceneManifestBindResult bindSceneManifestToT1Renderer(
             out_slot = renderer.upload_material_texture_rgba8(rgba.data(), w, h, cname);
             if (out_slot == ae::gfx::T1_INVALID_INDEX) {
                 out_err_code = "SCENE_MANIFEST_CAPACITY_EXCEEDED";
-                out_err_msg  = "Material texture capacity exceeded (max 64) while uploading: " + resolved_path;
+                out_err_msg  = "Material texture capacity exceeded (device max " +
+                               std::to_string(renderer.max_bindless_textures()) + ") while uploading: " + resolved_path;
                 return false;
             }
             return true;
@@ -348,7 +350,8 @@ SceneManifestBindResult bindSceneManifestToT1Renderer(
             }
             if (out_slot == ae::gfx::T1_INVALID_INDEX) {
                 out_err_code = "SCENE_MANIFEST_CAPACITY_EXCEEDED";
-                out_err_msg  = "Material texture capacity exceeded (max 64) while uploading KTX2: " + resolved_path;
+                out_err_msg  = "Material texture capacity exceeded (device max " +
+                               std::to_string(renderer.max_bindless_textures()) + ") while uploading KTX2: " + resolved_path;
                 return false;
             }
             return true;
@@ -467,7 +470,9 @@ SceneManifestBindResult bindSceneManifestToT1Renderer(
                                 im.mipChainRgba8.data() + m0.byteOffset, m0.width, m0.height, label.c_str());
                             if (slot == ae::gfx::T1_INVALID_INDEX) {
                                 return bindFail("SCENE_MANIFEST_CAPACITY_EXCEEDED",
-                                                "Bindless material texture limit (64) exceeded while importing GLB: " +
+                                                "Bindless material texture limit (" +
+                                                std::to_string(renderer.max_bindless_textures()) +
+                                                ") exceeded while importing GLB: " +
                                                 mesh.resolved_path);
                             }
                             img_to_slot[i] = slot;
@@ -486,7 +491,9 @@ SceneManifestBindResult bindSceneManifestToT1Renderer(
                             : renderer.upload_material_texture_rgba8(m0.bytes.data(), m0.width, m0.height, label.c_str());
                         if (slot == ae::gfx::T1_INVALID_INDEX) {
                             return bindFail("SCENE_MANIFEST_CAPACITY_EXCEEDED",
-                                            "Bindless material texture limit (64) exceeded for embedded KTX2 in: " +
+                                            "Bindless material texture limit (" +
+                                            std::to_string(renderer.max_bindless_textures()) +
+                                            ") exceeded for embedded KTX2 in: " +
                                             mesh.resolved_path);
                         }
                         img_to_slot[i] = slot;
@@ -1000,18 +1007,22 @@ SceneManifestBindResult bindSceneManifestToT1Renderer(
             cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
 
             ae::ui::FontAtlasConfig fcfg{};
-            fcfg.atlas_width  = manifest.has_font ? manifest.font.atlas_width  : 512u;
-            fcfg.atlas_height = manifest.has_font ? manifest.font.atlas_height : 512u;
+            fcfg.atlas_width  = manifest.has_font ? manifest.font.atlas_width  : 1024u;
+            fcfg.atlas_height = manifest.has_font ? manifest.font.atlas_height : 1024u;
             fcfg.em_size_px   = manifest.has_font ? manifest.font.em_size_px   : 28.0f;
             fcfg.sdf_px_range = manifest.has_font ? manifest.font.sdf_px_range : 3.0f;
             fcfg.gutter_px    = manifest.has_font ? manifest.font.gutter_px    : 1u;
             fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+            fcfg.auto_expand  = true;
 
             ae::ui::FontAtlas local_atlas;
             ae::ui::FontAtlas* target_atlas = out_font_atlas ? out_font_atlas : &local_atlas;
             if (!target_atlas->build_from_ttf_file(fpath, cps, fcfg)) {
+                const std::string detail = target_atlas->stats().source_error.empty()
+                    ? fpath
+                    : (fpath + " (" + target_atlas->stats().source_error + ")");
                 return bindFail("SCENE_MANIFEST_FONT_LOAD_FAILED",
-                                "Failed loading TTF font file (fail-closed, no fallback): " + fpath);
+                                "Failed loading TTF font file (fail-closed, no fallback): " + detail);
             }
             if (!renderer.upload_ui_font_atlas_rgb8(
                     0u, target_atlas->pixels().data(),
@@ -1176,6 +1187,374 @@ SceneManifestSkinnedPoseSample sampleManifestSkinnedActorPose(
 #endif
 }
 
+ProbedRigPoseV1 probeRigPoseV1FromSymbol(void* raw_sym) noexcept {
+    ProbedRigPoseV1 out{};
+    if (!raw_sym) return out;
+    out.present = true;
+    auto entry_fn = reinterpret_cast<AeRigPoseV1EntryFn>(raw_sym);
+    const AeRigPoseV1* api = entry_fn ? entry_fn() : nullptr;
+    out.validation_rc = ae_rig_pose_v1_validate(api);
+    if (out.validation_rc == AE_RIG_POSE_OK && api) {
+        out.valid = true;
+        out.api   = api;
+    }
+    return out;
+}
+
+namespace {
+
+inline uint64_t rigHashMix(uint64_t h, uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+inline uint64_t rigF32Bits(float v) noexcept {
+    if (v == 0.0f) v = 0.0f;
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    return static_cast<uint64_t>(u);
+}
+
+template <typename RendererT, typename RecorderT>
+RigPoseApplyReport applyUnifiedRigPosesImpl(
+    const SceneManifestBindResult& bind_res,
+    RendererT& renderer,
+    SkinnedMeshSlotPool& slot_pool,
+    RecorderT& rec,
+    const ProbedRigPoseV1* rig_pose,
+    const void* state_buf,
+    const void* prev_state_buf,
+    double alpha,
+    uint64_t tick,
+    uint32_t tick_hz,
+    const std::string& clip_override,
+    bool has_phase_override,
+    float phase_override,
+    std::vector<SceneManifestSkinnedPoseSample>* out_instance_samples,
+    bool force_override_pose) {
+
+    RigPoseApplyReport rep{};
+    if (out_instance_samples) out_instance_samples->clear();
+
+    auto& insts = rec.mutable_instances();
+    if (out_instance_samples) out_instance_samples->resize(insts.size());
+
+    AeRigFrameDescV1 rigDesc{};
+    bool hasRigDesc = false;
+    std::vector<uint8_t> scratch;
+    if (rig_pose && rig_pose->present) {
+        if (!rig_pose->valid || !rig_pose->api || !rig_pose->api->query_frame_rig) {
+            rep.ok = false;
+            rep.error_message = "Plugin exported ae_rig_pose_v1_entry but validation failed (rc=" +
+                                std::to_string(rig_pose->validation_rc) + ")";
+            return rep;
+        }
+        if (state_buf) {
+            const uint32_t wantScratch = std::max<uint32_t>(rig_pose->api->scratch_bytes, 65536u);
+            scratch.assign(wantScratch, 0u);
+            int qrc = rig_pose->api->query_frame_rig(
+                state_buf, prev_state_buf ? prev_state_buf : state_buf, alpha,
+                &rigDesc, scratch.data(), static_cast<uint32_t>(scratch.size()));
+            if (qrc == AE_RIG_POSE_ERR_BUFFER_TOO_SMALL) {
+                scratch.assign(std::max<uint32_t>(wantScratch * 4u, 262144u), 0u);
+                rigDesc = AeRigFrameDescV1{};
+                qrc = rig_pose->api->query_frame_rig(
+                    state_buf, prev_state_buf ? prev_state_buf : state_buf, alpha,
+                    &rigDesc, scratch.data(), static_cast<uint32_t>(scratch.size()));
+            }
+            if (qrc != AE_RIG_POSE_OK) {
+                rep.ok = false;
+                rep.error_message = "ae_rig_pose_v1 query_frame_rig failed (rc=" + std::to_string(qrc) + ")";
+                return rep;
+            }
+            const int vrc = ae_rig_frame_desc_v1_validate(&rigDesc);
+            if (vrc != AE_RIG_POSE_OK) {
+                rep.ok = false;
+                rep.error_message = "ae_rig_pose_v1 frame descriptor validation failed (rc=" + std::to_string(vrc) + ")";
+                return rep;
+            }
+            hasRigDesc = true;
+        }
+    }
+
+    auto findOverride = [&](size_t instIdx, const AeFrameInstance3DV3& inst) -> const AeRigInstanceOverrideV1* {
+        if (!hasRigDesc || rigDesc.override_count == 0u || !rigDesc.overrides) return nullptr;
+        // 1. Exact instance_index match
+        for (uint32_t oi = 0u; oi < rigDesc.override_count; ++oi) {
+            const auto& ov = rigDesc.overrides[oi];
+            if (ov.instance_index == static_cast<uint32_t>(instIdx)) {
+                if (ov.mesh_id == AE_RIG_POSE_INVALID_INDEX || ov.mesh_id == inst.mesh_id) {
+                    return &ov;
+                }
+            }
+        }
+        // 2. instance_id match (when instance_id != 0 and instance_index is wildcard)
+        if (inst.instance_id != 0u) {
+            for (uint32_t oi = 0u; oi < rigDesc.override_count; ++oi) {
+                const auto& ov = rigDesc.overrides[oi];
+                if (ov.instance_index == AE_RIG_POSE_INVALID_INDEX && ov.object_id == inst.instance_id) {
+                    if (ov.mesh_id == AE_RIG_POSE_INVALID_INDEX || ov.mesh_id == inst.mesh_id) {
+                        return &ov;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    auto acquireSkinnedSlot = [&](uint32_t base_mesh_id, uint32_t use_idx, std::string& out_err) -> uint32_t {
+        auto& slots = slot_pool.slots_by_base_mesh[base_mesh_id];
+        if (slots.empty()) slots.push_back(base_mesh_id);
+        while (slots.size() <= use_idx) {
+            std::string cerr;
+            const uint32_t cloned = renderer.clone_skinned_mesh_slot(base_mesh_id, &cerr);
+            if (cloned == ae::gfx::T1_INVALID_INDEX) {
+                out_err = cerr.empty()
+                    ? ("clone_skinned_mesh_slot failed for base mesh_id=" + std::to_string(base_mesh_id))
+                    : cerr;
+                return ae::gfx::T1_INVALID_INDEX;
+            }
+            slots.push_back(cloned);
+        }
+        return slots[use_idx];
+    };
+
+    std::unordered_map<uint32_t, uint32_t> baseMeshUseCount;
+    uint64_t rhash = 14695981039346656037ULL;
+
+    for (size_t i = 0u; i < insts.size(); ++i) {
+        auto& inst = insts[i];
+        const uint32_t baseMeshId = inst.mesh_id;
+        const SceneManifestSkinnedActor* sa = bind_res.find_skinned_actor(baseMeshId);
+        const AeRigInstanceOverrideV1* ov = findOverride(i, inst);
+
+        std::vector<ae::gfx::T1DualQuat> currBones;
+        std::vector<ae::gfx::T1DualQuat> prevBones;
+        SceneManifestSkinnedPoseSample sampleOut{};
+        bool havePose = false;
+        bool haveMorph = false;
+        const float* morphCurrPtr = nullptr;
+        const float* morphPrevPtr = nullptr;
+        uint32_t morphCount = 0u;
+
+        if (ov) {
+            ++rep.overrides_matched;
+            if ((ov->flags & AE_RIG_OVERRIDE_HAS_EXPLICIT_PALETTE) != 0u && !force_override_pose) {
+                currBones.resize(ov->bone_count);
+                prevBones.resize(ov->bone_count);
+                for (uint32_t b = 0u; b < ov->bone_count; ++b) {
+                    const auto& csrc = rigDesc.curr_bones[ov->bone_palette_offset + b];
+                    for (int k = 0; k < 4; ++k) {
+                        currBones[b].real[k] = canonZero(csrc.real[k]);
+                        currBones[b].dual[k] = canonZero(csrc.dual[k]);
+                    }
+                    if ((ov->flags & AE_RIG_OVERRIDE_HAS_PREV_PALETTE) != 0u) {
+                        const auto& psrc = rigDesc.prev_bones[ov->prev_bone_palette_offset + b];
+                        for (int k = 0; k < 4; ++k) {
+                            prevBones[b].real[k] = canonZero(psrc.real[k]);
+                            prevBones[b].dual[k] = canonZero(psrc.dual[k]);
+                        }
+                    } else {
+                        prevBones[b] = currBones[b];
+                    }
+                }
+                havePose = true;
+            } else if ((ov->flags & AE_RIG_OVERRIDE_HAS_CLIP_PHASE) != 0u && sa && !force_override_pose) {
+                const float phi = static_cast<float>(static_cast<double>(ov->phase_q32) / 4294967295.0);
+                const std::string clipIdxStr = std::to_string(ov->clip_index);
+                sampleOut = sampleManifestSkinnedActorPose(*sa, tick, tick_hz, clipIdxStr, true, phi);
+                if (!sampleOut.ok || sampleOut.bones.size() != sa->bone_count) {
+                    rep.ok = false;
+                    rep.error_message = !sampleOut.error_message.empty()
+                        ? sampleOut.error_message
+                        : ("Failed sampling rig_pose_v1 clip override for mesh_id=" + std::to_string(baseMeshId));
+                    return rep;
+                }
+                currBones = sampleOut.bones;
+                if ((ov->flags & AE_RIG_OVERRIDE_HAS_PREV_PHASE) != 0u) {
+                    const float pphi = static_cast<float>(static_cast<double>(ov->prev_phase_q32) / 4294967295.0);
+                    auto ps = sampleManifestSkinnedActorPose(*sa, tick, tick_hz, clipIdxStr, true, pphi);
+                    prevBones = (ps.ok && ps.bones.size() == sa->bone_count) ? std::move(ps.bones) : currBones;
+                } else {
+                    prevBones = currBones;
+                }
+                havePose = true;
+            }
+
+            if ((ov->flags & AE_RIG_OVERRIDE_HAS_MORPH_WEIGHTS) != 0u && ov->morph_count > 0u) {
+                haveMorph    = true;
+                morphCurrPtr = &rigDesc.morph_weights[ov->morph_offset];
+                morphPrevPtr = ((ov->flags & AE_RIG_OVERRIDE_HAS_PREV_MORPH) != 0u)
+                    ? &rigDesc.prev_morph_weights[ov->prev_morph_offset]
+                    : morphCurrPtr;
+                morphCount   = ov->morph_count;
+            }
+        } else if (hasRigDesc && rigDesc.curr_bone_count > 0u && sa && !force_override_pose &&
+                   inst.skin_pose_offset != ae::gfx::T1_INVALID_INDEX &&
+                   static_cast<uint64_t>(inst.skin_pose_offset) + static_cast<uint64_t>(sa->bone_count) <=
+                       static_cast<uint64_t>(rigDesc.curr_bone_count)) {
+            // Direct `skin_pose_offset` palette indexing into `rigDesc.curr_bones`
+            currBones.resize(sa->bone_count);
+            prevBones.resize(sa->bone_count);
+            const bool hasPrev = (rigDesc.prev_bone_count >= inst.skin_pose_offset + sa->bone_count);
+            for (uint32_t b = 0u; b < sa->bone_count; ++b) {
+                const auto& csrc = rigDesc.curr_bones[inst.skin_pose_offset + b];
+                for (int k = 0; k < 4; ++k) {
+                    currBones[b].real[k] = canonZero(csrc.real[k]);
+                    currBones[b].dual[k] = canonZero(csrc.dual[k]);
+                }
+                if (hasPrev) {
+                    const auto& psrc = rigDesc.prev_bones[inst.skin_pose_offset + b];
+                    for (int k = 0; k < 4; ++k) {
+                        prevBones[b].real[k] = canonZero(psrc.real[k]);
+                        prevBones[b].dual[k] = canonZero(psrc.dual[k]);
+                    }
+                } else {
+                    prevBones[b] = currBones[b];
+                }
+            }
+            havePose = true;
+        }
+
+        // Manifest clip fallback when no explicit rig override provided a pose for a skinned actor
+        if (!havePose && sa) {
+            const bool needs_pose = force_override_pose ||
+                (inst.skin_pose_offset == ae::gfx::T1_INVALID_INDEX) ||
+                (inst.skin_pose_offset + sa->bone_count > rec.curr_bones().size());
+            if (needs_pose) {
+                sampleOut = sampleManifestSkinnedActorPose(
+                    *sa, tick, tick_hz, clip_override, has_phase_override, phase_override);
+                if (!sampleOut.ok || sampleOut.bones.size() != sa->bone_count) {
+                    rep.ok = false;
+                    rep.error_message = !sampleOut.error_message.empty()
+                        ? sampleOut.error_message
+                        : ("Failed sampling skinned pose for mesh id " + std::to_string(sa->mesh_id));
+                    return rep;
+                }
+                SceneManifestSkinnedPoseSample prevSample = (tick > 0u && !has_phase_override && !sa->has_fixed_phase)
+                    ? sampleManifestSkinnedActorPose(*sa, tick - 1u, tick_hz, clip_override, false, 0.0f)
+                    : sampleOut;
+                if (!prevSample.ok || prevSample.bones.size() != sa->bone_count) {
+                    rep.ok = false;
+                    rep.error_message = !prevSample.error_message.empty()
+                        ? prevSample.error_message
+                        : ("Failed sampling previous skinned pose for mesh id " + std::to_string(sa->mesh_id));
+                    return rep;
+                }
+                currBones = sampleOut.bones;
+                prevBones = std::move(prevSample.bones);
+                havePose  = true;
+            }
+        }
+
+        if (!havePose && !haveMorph) continue;
+
+        // Allocate an independent skinned mesh slot whenever >1 instance shares `baseMeshId`
+        uint32_t slotMeshId = baseMeshId;
+        const bool isSkinnedMesh = (sa != nullptr) || havePose;
+        if (isSkinnedMesh) {
+            const uint32_t useIdx = baseMeshUseCount[baseMeshId]++;
+            if (useIdx > 0u) {
+                std::string cerr;
+                const uint32_t cloned = acquireSkinnedSlot(baseMeshId, useIdx, cerr);
+                if (cloned == ae::gfx::T1_INVALID_INDEX) {
+                    rep.ok = false;
+                    rep.error_message = cerr;
+                    return rep;
+                }
+                slotMeshId   = cloned;
+                inst.mesh_id = slotMeshId;
+                ++rep.cloned_slots_used;
+            }
+        }
+
+        rhash = rigHashMix(rhash, inst.instance_id);
+        rhash = rigHashMix(rhash, baseMeshId);
+        rhash = rigHashMix(rhash, slotMeshId);
+
+        if (havePose) {
+            const uint32_t off = rec.push_skin_pose(
+                currBones.data(), prevBones.data(), static_cast<uint32_t>(currBones.size()));
+            inst.skin_pose_offset = off;
+            inst.flags |= (ae::gfx::T1_INST_FLAG_IS_ACTOR | ae::gfx::T1_INST_FLAG_EXACT_SKIN_BOUNDS);
+            ++rep.instances_posed;
+
+            rhash = rigHashMix(rhash, static_cast<uint64_t>(currBones.size()));
+            for (const auto& dq : currBones) {
+                for (int k = 0; k < 4; ++k) {
+                    rhash = rigHashMix(rhash, rigF32Bits(dq.real[k]));
+                    rhash = rigHashMix(rhash, rigF32Bits(dq.dual[k]));
+                }
+            }
+            rhash = rigHashMix(rhash, static_cast<uint64_t>(prevBones.size()));
+            for (const auto& dq : prevBones) {
+                for (int k = 0; k < 4; ++k) {
+                    rhash = rigHashMix(rhash, rigF32Bits(dq.real[k]));
+                    rhash = rigHashMix(rhash, rigF32Bits(dq.dual[k]));
+                }
+            }
+            if (out_instance_samples && sampleOut.ok) {
+                (*out_instance_samples)[i] = std::move(sampleOut);
+            }
+        }
+
+        if (haveMorph && morphCurrPtr && morphCount > 0u) {
+            rec.set_skinned_morph_weights(slotMeshId, morphCurrPtr, morphCount, morphPrevPtr);
+            ++rep.instances_morphed;
+            rhash = rigHashMix(rhash, morphCount);
+            for (uint32_t m = 0u; m < morphCount; ++m) {
+                rhash = rigHashMix(rhash, rigF32Bits(morphCurrPtr[m]));
+            }
+            rhash = rigHashMix(rhash, morphPrevPtr ? 1ULL : 0ULL);
+            if (morphPrevPtr) {
+                for (uint32_t m = 0u; m < morphCount; ++m) {
+                    rhash = rigHashMix(rhash, rigF32Bits(morphPrevPtr[m]));
+                }
+            }
+        }
+    }
+
+    if (rep.instances_posed > 0u || rep.instances_morphed > 0u) {
+        rep.resolved_rig_hash_64 = rhash;
+    }
+    return rep;
+}
+
+} // namespace
+
+#if defined(AE_VERIFY_HAS_VULKAN_T1)
+SceneManifestBindResult bindSceneManifestToT1Renderer(
+    const SceneManifest& manifest,
+    ae::gfx::T1Renderer& renderer,
+    const std::string& font_override_path,
+    const std::vector<std::string>& ui_texts,
+    ae::ui::FontAtlas* out_font_atlas) {
+    return bindSceneManifestImpl(manifest, renderer, font_override_path, ui_texts, out_font_atlas);
+}
+
+RigPoseApplyReport applyUnifiedRigPosesToVulkanRecorder(
+    const SceneManifestBindResult& bind_res,
+    ae::gfx::T1Renderer& renderer,
+    SkinnedMeshSlotPool& slot_pool,
+    ae::gfx::T1FrameRecorder& rec,
+    const ProbedRigPoseV1* rig_pose,
+    const void* state_buf,
+    const void* prev_state_buf,
+    double alpha,
+    uint64_t tick,
+    uint32_t tick_hz,
+    const std::string& clip_override,
+    bool has_phase_override,
+    float phase_override,
+    std::vector<SceneManifestSkinnedPoseSample>* out_instance_samples,
+    bool force_override_pose) {
+    return applyUnifiedRigPosesImpl(
+        bind_res, renderer, slot_pool, rec, rig_pose, state_buf, prev_state_buf, alpha,
+        tick, tick_hz, clip_override, has_phase_override, phase_override,
+        out_instance_samples, force_override_pose);
+}
+
 uint32_t applyManifestSkinPosesToRecorder(
     const SceneManifestBindResult& bind_res,
     ae::gfx::T1FrameRecorder& rec,
@@ -1259,6 +1638,99 @@ uint32_t applyManifestUiCausalToRecorder(
     }
     return n;
 }
+#endif
+
+#if defined(AE_VERIFY_HAS_METAL_T1)
+bool validateMetalRequestedTier(
+    const std::string& tier_str,
+    ae::gfx::QualityTier& out_tier,
+    std::string& out_error) {
+    if (tier_str == "T1") {
+        out_tier = ae::gfx::QualityTier::T1;
+        out_error.clear();
+        return true;
+    }
+    if (tier_str == "T2" || tier_str == "T3") {
+        out_tier = (tier_str == "T2") ? ae::gfx::QualityTier::T2 : ae::gfx::QualityTier::T3;
+        out_error = "UNSUPPORTED_TIER_ON_BACKEND: Metal backend supports T1 only (requested " + tier_str + ")";
+        return false;
+    }
+    out_tier = ae::gfx::QualityTier::T1;
+    out_error = "INVALID_TIER: expected T1|T2|T3, got '" + tier_str + "'";
+    return false;
+}
+
+uint32_t applyManifestUiCausalToMetalRecorder(
+    const SceneManifest& manifest,
+    ae::gfx::T1MetalFrameRecorder& rec) {
+    uint32_t n = 0u;
+    for (const auto& uc : manifest.ui_causal) {
+        if (uc.ui_cmd_index != kSceneManifestInvalidId) {
+            rec.bind_ui_cmd_causal_slot(uc.ui_cmd_index, uc.entity_id, uc.cause_event_id, uc.cause_tick);
+            ++n;
+        } else if (uc.elem_id != kSceneManifestInvalidId) {
+            rec.bind_ui_elem_causal(uc.elem_id, uc.entity_id, uc.cause_event_id, uc.cause_tick);
+            ++n;
+        }
+    }
+    return n;
+}
+
+Json buildMetalInspectPixelJson(
+    const ae::gfx::InspectCapture& capture,
+    int64_t rx,
+    int64_t ry,
+    bool* out_oob) {
+    const int64_t outW = static_cast<int64_t>(capture.output_width);
+    const int64_t outH = static_cast<int64_t>(capture.output_height);
+    if (rx < 0 || ry < 0 || rx >= outW || ry >= outH) {
+        if (out_oob) *out_oob = true;
+        Json pj = Json::object();
+        pj["protocol"]        = "reify.inspect_pixel/1";
+        pj["valid"]           = false;
+        pj["error_code"]      = "INSPECT_PIXEL_OUT_OF_BOUNDS";
+        pj["requested_pixel"] = Json(Json::Array{rx, ry});
+        pj["frame_dims"]      = Json(Json::Array{outW, outH});
+        pj["clamped"]         = false;
+        return pj;
+    }
+    if (out_oob) *out_oob = false;
+    ae::gfx::CausalReverseQuery rq(capture);
+    const auto qres = rq.inspect_pixel(static_cast<uint32_t>(rx), static_cast<uint32_t>(ry));
+    return Json::parse(qres.to_json(false));
+}
+
+SceneManifestBindResult bindSceneManifestToT1MetalRenderer(
+    const SceneManifest& manifest,
+    ae::gfx::T1MetalRenderer& renderer,
+    const std::string& font_override_path,
+    const std::vector<std::string>& ui_texts,
+    ae::ui::FontAtlas* out_font_atlas) {
+    return bindSceneManifestImpl(manifest, renderer, font_override_path, ui_texts, out_font_atlas);
+}
+
+RigPoseApplyReport applyUnifiedRigPosesToMetalRecorder(
+    const SceneManifestBindResult& bind_res,
+    ae::gfx::T1MetalRenderer& renderer,
+    SkinnedMeshSlotPool& slot_pool,
+    ae::gfx::T1MetalFrameRecorder& rec,
+    const ProbedRigPoseV1* rig_pose,
+    const void* state_buf,
+    const void* prev_state_buf,
+    double alpha,
+    uint64_t tick,
+    uint32_t tick_hz,
+    const std::string& clip_override,
+    bool has_phase_override,
+    float phase_override,
+    std::vector<SceneManifestSkinnedPoseSample>* out_instance_samples,
+    bool force_override_pose) {
+    return applyUnifiedRigPosesImpl(
+        bind_res, renderer, slot_pool, rec, rig_pose, state_buf, prev_state_buf, alpha,
+        tick, tick_hz, clip_override, has_phase_override, phase_override,
+        out_instance_samples, force_override_pose);
+}
+#endif
 
 Json submissionLedgerToJson(const ae::gfx::SubmissionLedger& l) {
     Json j = Json::object();

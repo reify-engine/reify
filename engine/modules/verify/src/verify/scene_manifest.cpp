@@ -196,7 +196,7 @@ SceneManifestLoadResult parseSceneManifestJson(const Json& root,
     m.base_dir        = base_dir;
     m.manifest_sha256 = manifest_sha256;
 
-    // 1. textures (optional, contiguous unique IDs 0..T-1, max 64)
+    // 1. textures (optional, contiguous unique IDs 0..T-1, max 4096)
     if (root.has("textures")) {
         const Json& arr = root.at("textures");
         if (!arr.isArray()) {
@@ -204,7 +204,7 @@ SceneManifestLoadResult parseSceneManifestJson(const Json& root,
         }
         if (arr.asArray().size() > kSceneManifestMaxTex) {
             return fail("SCENE_MANIFEST_INVALID", "textures",
-                        "textures count exceeds max bindless limit (64)");
+                        "textures count exceeds max bindless limit (" + std::to_string(kSceneManifestMaxTex) + ")");
         }
         static const std::set<std::string> kTexAllowed = {"id", "name", "path", "srgb"};
         std::set<uint32_t> seen_ids;
@@ -220,7 +220,8 @@ SceneManifestLoadResult parseSceneManifestJson(const Json& root,
             }
             const int64_t tid = it.at("id").asInt();
             if (tid < 0 || tid >= static_cast<int64_t>(kSceneManifestMaxTex)) {
-                return fail("SCENE_MANIFEST_INVALID", ctx + ".id", "Texture id out of range [0, 63]");
+                return fail("SCENE_MANIFEST_INVALID", ctx + ".id",
+                            "Texture id out of range [0, " + std::to_string(kSceneManifestMaxTex - 1u) + "]");
             }
             if (!seen_ids.insert(static_cast<uint32_t>(tid)).second) {
                 return fail("SCENE_MANIFEST_INVALID", ctx + ".id", "Duplicate texture id: " + std::to_string(tid));

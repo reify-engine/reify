@@ -1957,9 +1957,17 @@ int runAeGateV1(const GateRunOptions& opts, Json& out_stdout_summary, AeGateVerd
                     const bool has_ticks = readBoundedNonNegInt(e1, "fuzz_ticks", kMaxSafeEvidenceCount, ticks, obs_ticks);
                     const bool has_viols = readBoundedNonNegInt(e1, "violations_total", kMaxSafeEvidenceCount, viols, obs_viols);
                     const bool has_snap  = readBoundedNonNegInt(e1, "snapshot_mismatches", kMaxSafeEvidenceCount, snap_mm, obs_snap);
-                    const bool has_live  = e1.has("live_equals_replay") && e1.at("live_equals_replay").isBool();
-                    const Json obs_live  = e1.has("live_equals_replay") ? e1.at("live_equals_replay") : Json(nullptr);
-                    const bool live_eq_rep = has_live && e1.at("live_equals_replay").asBool();
+                    const bool has_bot_eq = e1.has("bot_equals_replay") && e1.at("bot_equals_replay").isBool();
+                    const bool has_live   = has_bot_eq ||
+                        (e1.has("live_equals_replay") && e1.at("live_equals_replay").isBool());
+                    const Json obs_live   = e1.has("bot_equals_replay")
+                        ? e1.at("bot_equals_replay")
+                        : (e1.has("live_equals_replay") ? e1.at("live_equals_replay") : Json(nullptr));
+                    const bool live_eq_rep = has_bot_eq
+                        ? e1.at("bot_equals_replay").asBool()
+                        : (has_live && e1.at("live_equals_replay").asBool());
+                    const std::string parity_check_name = e1.has("bot_equals_replay")
+                        ? "bot_equals_replay" : "live_equals_replay";
 
                     bool l3_cov_valid = e1.has("l3_coverage") && e1.at("l3_coverage").isObject();
                     if (l3_cov_valid) {
@@ -1980,7 +1988,7 @@ int runAeGateV1(const GateRunOptions& opts, Json& out_stdout_summary, AeGateVerd
                               obs_ticks, min_ticks_req, g1_w, has_ticks ? "" : "MISSING_CANDIDATE_EVIDENCE");
                     acc.check("G1", "snapshot_mismatches", has_snap && snap_mm == 0,
                               obs_snap, 0, g1_w, has_snap ? "" : "MISSING_CANDIDATE_EVIDENCE");
-                    acc.check("G1", "live_equals_replay", has_live && live_eq_rep,
+                    acc.check("G1", parity_check_name, has_live && live_eq_rep,
                               obs_live, true, g1_w, has_live ? "" : "MISSING_CANDIDATE_EVIDENCE");
                     acc.check("G1", "g1.candidate_l3_coverage_valid", l3_cov_valid,
                               obs_l3_cov, "object mapping cell names to non-negative integers",
@@ -2474,10 +2482,16 @@ int runAeGateV1(const GateRunOptions& opts, Json& out_stdout_summary, AeGateVerd
                     const bool has_ev_oob = readBoundedNonNegInt(e5, "hud_out_of_safe_area", kMaxSafeEvidenceCount, ev_hud_oob, obs_oob);
                     const bool has_ev_cr  = readFiniteNonNegDouble(e5, "hud_min_wcag_contrast", ev_hud_cr, obs_cr);
 
-                    const int64_t indep_hud_ov  = w_replay.at("hud_overlap_pairs").asInt();
-                    const int64_t indep_hud_oob = w_replay.at("hud_out_of_safe_area").asInt();
-                    const double indep_hud_cr   = w_replay.at("hud_min_wcag_contrast").asDouble();
-                    const double min_wcag       = p5.at("min_wcag_contrast").asDouble();
+                    const int64_t indep_hud_ov     = w_replay.at("hud_overlap_pairs").asInt();
+                    const int64_t indep_hud_oob    = w_replay.at("hud_out_of_safe_area").asInt();
+                    const int64_t indep_hud_active = w_replay.has("hud_active_sample_count")
+                        ? w_replay.at("hud_active_sample_count").asInt() : 0;
+                    const double indep_hud_cr      = (indep_hud_active > 0)
+                        ? w_replay.at("hud_min_wcag_contrast").asDouble() : 0.0;
+                    const double min_wcag          = p5.at("min_wcag_contrast").asDouble();
+                    const bool require_active_hud  = !(p5.has("require_active_hud") &&
+                                                       p5.at("require_active_hud").isBool() &&
+                                                       !p5.at("require_active_hud").asBool());
 
                     Json w5h = Json::object();
                     w5h["claimed_hud_overlap_pairs"] = obs_ov;
@@ -2485,6 +2499,7 @@ int runAeGateV1(const GateRunOptions& opts, Json& out_stdout_summary, AeGateVerd
                     w5h["claimed_hud_min_wcag_contrast"] = obs_cr;
                     w5h["independent_hud_overlap_pairs"] = indep_hud_ov;
                     w5h["independent_hud_out_of_safe_area"] = indep_hud_oob;
+                    w5h["independent_hud_active_sample_count"] = indep_hud_active;
                     w5h["independent_hud_min_wcag_contrast"] = indep_hud_cr;
 
                     acc.check("G5", "hud.overlap_pairs",
@@ -2495,11 +2510,18 @@ int runAeGateV1(const GateRunOptions& opts, Json& out_stdout_summary, AeGateVerd
                               indep_hud_oob == 0 && has_ev_oob && ev_hud_oob == 0,
                               has_ev_oob ? Json(std::max(ev_hud_oob, indep_hud_oob)) : obs_oob, 0, w5h,
                               has_ev_oob ? "" : "MISSING_CANDIDATE_EVIDENCE");
+                    const bool hud_samples_ok = (!require_active_hud) || (min_wcag <= 0.0) || (indep_hud_active > 0);
+                    const bool hud_cr_ok = hud_samples_ok && indep_hud_cr >= min_wcag &&
+                                           has_ev_cr && ev_hud_cr >= min_wcag;
+                    const std::string hud_cr_err = !has_ev_cr
+                        ? "MISSING_CANDIDATE_EVIDENCE"
+                        : (!hud_samples_ok ? "HUD_NO_ACTIVE_SAMPLES" : "");
                     acc.check("G5", "hud.min_wcag_contrast",
-                              indep_hud_cr >= min_wcag && has_ev_cr && ev_hud_cr >= min_wcag,
-                              has_ev_cr ? Json(std::min(ev_hud_cr, indep_hud_cr)) : obs_cr,
+                              hud_cr_ok,
+                              !hud_samples_ok ? Json(0.0)
+                                              : (has_ev_cr ? Json(std::min(ev_hud_cr, indep_hud_cr)) : obs_cr),
                               p5.at("min_wcag_contrast"), w5h,
-                              has_ev_cr ? "" : "MISSING_CANDIDATE_EVIDENCE");
+                              hud_cr_err);
                 }
             } else if (!cap_g5) {
                 acc.skipGate("G5");

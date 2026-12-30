@@ -42,13 +42,16 @@ struct GlyphMetric {
 };
 
 struct FontAtlasConfig {
-    uint32_t    atlas_width    = 2048u;
-    uint32_t    atlas_height   = 2048u;
-    float       em_size_px     = 28.0f;  // Nominal em height in atlas pixels
-    float       sdf_px_range   = 3.0f;   // Signed distance spread in atlas pixels (half-range)
-    uint32_t    gutter_px      = 1u;     // Empty gutter between packed glyph cells
-    AtlasFormat format         = AtlasFormat::MSDF_RGB8;
-    uint32_t    curve_subdiv   = 4u;     // Deterministic quadratic Bezier subdivision steps per segment
+    uint32_t    atlas_width      = 2048u;
+    uint32_t    atlas_height     = 2048u;
+    float       em_size_px       = 28.0f;  // Nominal em height in atlas pixels
+    float       sdf_px_range     = 3.0f;   // Signed distance spread in atlas pixels (half-range)
+    uint32_t    gutter_px        = 1u;     // Empty gutter between packed glyph cells
+    AtlasFormat format           = AtlasFormat::MSDF_RGB8;
+    uint32_t    curve_subdiv     = 4u;     // Deterministic quadratic Bezier subdivision steps per segment
+    bool        auto_expand      = false;  // Grow atlas dimensions up to max_atlas_width/height when shelf overflows
+    uint32_t    max_atlas_width  = 4096u;
+    uint32_t    max_atlas_height = 4096u;
 };
 
 struct FontAtlasStats {

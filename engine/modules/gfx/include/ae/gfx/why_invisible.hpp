@@ -103,6 +103,7 @@ struct SubmissionAuditEntry3D {
     float       world_pos[3]            = {0.0f, 0.0f, 0.0f};
     float       world_bound_center[3]   = {0.0f, 0.0f, 0.0f};
     float       world_bound_radius      = 0.0f;
+    float       model_mat[16]           = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     float       effective_alpha         = 1.0f;
     float       alpha_cutoff            = 0.5f;
     bool        material_alpha_zero     = false;

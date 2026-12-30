@@ -7,7 +7,7 @@
 //   - 0-bit parity across Scalar == x86_64 AVX2 == ARM64 NEON, Clang == GCC, and 1T == 8T.
 //   - Zero heap allocations during build(), query_radius(), query_cone(), raycast_grid_los(),
 //     compute_fog_of_war() (with pre-sized scratch), and step_crowd_avoidance().
-//   - Strict game-neutral engine vocabulary.
+//   - Strict game-neutral engine vocabulary (AGENTS.md).
 
 #include "ae/core/det_math.hpp"
 #include "ae/core/thread_pool.hpp"

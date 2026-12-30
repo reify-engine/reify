@@ -6,6 +6,7 @@
 //   - HUD layout overlap & WCAG 2.1 contrast
 
 #include "ae/verify.hpp"
+#include "ae/core/det_math.hpp"
 #include "ae/fd_io.hpp"
 #include "ae/sha256.hpp"
 
@@ -138,6 +139,55 @@ struct KWeightFilter {
     double process(double x) { return highpass.process(shelf.process(x)); }
 };
 
+// Pure IEEE-754 deterministic ln, log10, exp (zero libm calls, < 1e-13 relative error).
+static double detLnF64(double x) noexcept {
+    if (!(x > 0.0) || !std::isfinite(x)) return -1e300;
+    uint64_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    int exp2 = static_cast<int>((bits >> 52u) & 0x7FFu) - 1023;
+    bits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52u);
+    double m = 1.0;
+    std::memcpy(&m, &bits, sizeof(m));
+    if (m > 1.4142135623730950488) {
+        m *= 0.5;
+        ++exp2;
+    }
+    const double u  = (m - 1.0) / (m + 1.0);
+    const double u2 = u * u;
+    double term = u;
+    double sum  = u;
+    for (int k = 3; k <= 15; k += 2) {
+        term *= u2;
+        sum  += term / static_cast<double>(k);
+    }
+    constexpr double kLn2 = 0.693147180559945309417232121458176568;
+    return 2.0 * sum + static_cast<double>(exp2) * kLn2;
+}
+
+static double detLog10F64(double x) noexcept {
+    constexpr double kInvLn10 = 0.434294481903251827651128918916605082;
+    return detLnF64(x) * kInvLn10;
+}
+
+static double detExpF64(double x) noexcept {
+    constexpr double kLn2    = 0.693147180559945309417232121458176568;
+    constexpr double kInvLn2 = 1.442695040888963407359924681001892137;
+    if (x < -700.0) return 0.0;
+    if (x > 700.0)  return 1e300;
+    const int k = static_cast<int>(std::floor(x * kInvLn2 + 0.5));
+    const double r = x - static_cast<double>(k) * kLn2;
+    double sum = 1.0;
+    double term = 1.0;
+    for (int n = 1; n <= 16; ++n) {
+        term *= r / static_cast<double>(n);
+        sum += term;
+    }
+    const uint64_t pow2_bits = static_cast<uint64_t>(k + 1023) << 52u;
+    double pow2 = 1.0;
+    std::memcpy(&pow2, &pow2_bits, sizeof(pow2));
+    return sum * pow2;
+}
+
 double computeTruePeakLinear(const std::vector<float>& interleaved, uint32_t channels) {
     if (interleaved.empty() || channels == 0) return 0.0;
     const size_t frames = interleaved.size() / channels;
@@ -145,13 +195,16 @@ double computeTruePeakLinear(const std::vector<float>& interleaved, uint32_t cha
     constexpr double kPi = 3.14159265358979323846;
 
     double kernels[3][2 * kHalf];
+
     for (int p = 0; p < 3; ++p) {
         double frac = 0.25 * (p + 1);
         double sum = 0.0;
         for (int k = -kHalf + 1; k <= kHalf; ++k) {
             double x = static_cast<double>(k) - frac;
-            double sinc = (std::abs(x) < 1e-12) ? 1.0 : std::sin(kPi * x) / (kPi * x);
-            double w = 0.5 * (1.0 + std::cos(kPi * x / static_cast<double>(kHalf)));
+            double sinc = (std::abs(x) < 1e-12) ? 1.0
+                : static_cast<double>(ae::core::det_sin(static_cast<float>(kPi * x))) / (kPi * x);
+            double w = 0.5 * (1.0 + static_cast<double>(ae::core::det_cos(
+                static_cast<float>(kPi * x / static_cast<double>(kHalf)))));
             kernels[p][k + kHalf - 1] = sinc * w;
             sum += sinc * w;
         }
@@ -206,7 +259,7 @@ double computeLufsIntegrated(const std::vector<float>& interleaved, uint32_t sam
         }
         double mean_e = sum_sq / static_cast<double>(frames);
         if (mean_e <= 1e-12) return -120.0;
-        return -0.691 + 10.0 * std::log10(mean_e);
+        return -0.691 + 10.0 * detLog10F64(mean_e);
     }
 
     for (size_t start = 0; start + win <= frames; start += hop) {
@@ -218,7 +271,7 @@ double computeLufsIntegrated(const std::vector<float>& interleaved, uint32_t sam
             }
         }
         double z = sum_sq / static_cast<double>(win);
-        double l_j = (z > 1e-12) ? (-0.691 + 10.0 * std::log10(z)) : -120.0;
+        double l_j = (z > 1e-12) ? (-0.691 + 10.0 * detLog10F64(z)) : -120.0;
         if (l_j > -70.0) block_energies.push_back(z);
     }
     if (block_energies.empty()) return -120.0;
@@ -226,12 +279,12 @@ double computeLufsIntegrated(const std::vector<float>& interleaved, uint32_t sam
     double avg_abs = 0.0;
     for (double z : block_energies) avg_abs += z;
     avg_abs /= static_cast<double>(block_energies.size());
-    double rel_thresh = -0.691 + 10.0 * std::log10(avg_abs) - 10.0;
+    double rel_thresh = -0.691 + 10.0 * detLog10F64(avg_abs) - 10.0;
 
     double avg_rel = 0.0;
     size_t count = 0;
     for (double z : block_energies) {
-        double l_j = -0.691 + 10.0 * std::log10(z);
+        double l_j = -0.691 + 10.0 * detLog10F64(z);
         if (l_j > rel_thresh) {
             avg_rel += z;
             ++count;
@@ -239,7 +292,7 @@ double computeLufsIntegrated(const std::vector<float>& interleaved, uint32_t sam
     }
     if (count == 0) return -120.0;
     avg_rel /= static_cast<double>(count);
-    return -0.691 + 10.0 * std::log10(avg_rel);
+    return -0.691 + 10.0 * detLog10F64(avg_rel);
 }
 
 struct PngMemReader {
@@ -1228,7 +1281,7 @@ AudioInspectResult inspectAudioFromBytes(const std::vector<uint8_t>* wav_bytes, 
         }
         r.lufs_i = computeLufsIntegrated(wav_samples, sr, ch);
         double tp = computeTruePeakLinear(wav_samples, ch);
-        r.dbtp = (tp > 1e-12) ? (20.0 * std::log10(tp)) : -120.0;
+        r.dbtp = (tp > 1e-12) ? (20.0 * detLog10F64(tp)) : -120.0;
     }
 
     if (prewrite_bytes) {
@@ -1278,7 +1331,7 @@ AudioInspectResult inspectAudioFromBytes(const std::vector<uint8_t>* wav_bytes, 
         }
         r.pre_write_peak_abs = peak;
         double tp = computeTruePeakLinear(pre_samples, hdr.channels);
-        r.pre_write_dbtp = (tp > 1e-12) ? (20.0 * std::log10(tp)) : -120.0;
+        r.pre_write_dbtp = (tp > 1e-12) ? (20.0 * detLog10F64(tp)) : -120.0;
     }
 
     // P0-11: Same-run provenance binding between pre_write (PCM32F) and post_write (WAV)
@@ -1966,7 +2019,7 @@ MeshInspectResult inspectMesh(const std::string& path) {
 namespace {
 double srgbToLinear(uint8_t c8) {
     double c = static_cast<double>(c8) / 255.0;
-    return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    return (c <= 0.04045) ? (c / 12.92) : detExpF64(2.4 * detLnF64((c + 0.055) / 1.055));
 }
 double relativeLuminance(uint32_t rgba8) {
     uint8_t r = static_cast<uint8_t>((rgba8 >> 24) & 0xFFu);
@@ -1999,6 +2052,9 @@ HudInspectResult inspectHudSlots(const AeHudSlot* slots, uint32_t count) {
         }
         double cr = wcagContrastRatio(slots[i].fg_rgba8, slots[i].bg_rgba8);
         if (cr < r.min_wcag_contrast) r.min_wcag_contrast = cr;
+    }
+    if (r.active_slots == 0u) {
+        r.min_wcag_contrast = 0.0;
     }
     for (size_t a = 0; a < active.size(); ++a) {
         const auto& sa = slots[active[a]];

@@ -17,8 +17,8 @@ layout(std430, set = 0, binding = 5) readonly buffer LightBuf {
     T1LightGpu lights[];
 };
 layout(std430, set = 0, binding = 6) readonly buffer ClusterGridBuf {
-    uvec4 cluster_dims;
     vec4  cluster_z_params;
+    uvec4 cluster_dims;
     uint  cluster_counts[T1_CLUSTER_COUNT];
     uint  cluster_indices[T1_CLUSTER_COUNT * T1_CLUSTER_MAX_LIGHTS];
 };

@@ -92,10 +92,12 @@ struct SubframeStepResult {
     float                  preDtSec = 0.0f;   // theta * dt
     float                  postDtSec = 0.0f;  // (1 - theta) * dt
     bool                   valid = true;
+    bool                   overflow = false;  // True when eventCount > kMaxSubframeEvents (never silently truncated!)
 };
 
 class SubframeInputIntegrator {
 public:
+    static constexpr uint32_t kMaxSubframeEvents = 256u;
     // Exact conversion from uint32_t Q32 fraction in [0, 2^32) to theta in [0, 1).
     [[nodiscard]] static float fracToTheta(uint32_t subframe_frac_q32) noexcept;
 
@@ -119,8 +121,9 @@ public:
                                                            const SubframeImpulseEvent& ev,
                                                            float dt) noexcept;
 
-    // Integrate an arbitrary list of subframe events (deterministically sorted by subframe_frac_q32,
-    // stable by index) inside a single fixed tick [0, dt] with zero heap allocations (max 16 events).
+    // Integrate a list of subframe events (deterministically sorted over the FULL span by
+    // (subframe_frac_q32, stable_index)) inside a single fixed tick [0, dt] with zero heap allocations.
+    // Returns valid=false, overflow=true whenever eventCount > kMaxSubframeEvents (never truncates pre-sort!).
     [[nodiscard]] static SubframeStepResult integrateEventBatch(const SubframeKinematicState& initial,
                                                                 const SubframeImpulseEvent* events,
                                                                 uint32_t eventCount,

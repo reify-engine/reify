@@ -57,6 +57,15 @@ std::shared_ptr<PluginV3> PluginV3::use(const AeGameV3* table, const std::string
     return p;
 }
 
+void* PluginV3::lookupSymbol(const char* name) const noexcept {
+    if (!dlHandle_ || !name || name[0] == '\0') return nullptr;
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(dlHandle_), name));
+#else
+    return ::dlsym(dlHandle_, name);
+#endif
+}
+
 std::shared_ptr<PluginV3> PluginV3::load(const std::string& path) {
     AeGameV3EntryFn entry = nullptr;
     void* handle = nullptr;
@@ -76,7 +85,17 @@ std::shared_ptr<PluginV3> PluginV3::load(const std::string& path) {
     if (!std::filesystem::exists(path)) {
         throw SessionError("PLUGIN_LOAD", "Plugin library does not exist: " + path, path);
     }
-    handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    std::string resolvedPath = path;
+    {
+        std::error_code ec;
+        const std::filesystem::path abs_p = std::filesystem::absolute(std::filesystem::path(path), ec);
+        if (!ec) {
+            std::error_code ec2;
+            const std::filesystem::path can_p = std::filesystem::weakly_canonical(abs_p, ec2);
+            resolvedPath = (!ec2 && !can_p.empty()) ? can_p.string() : abs_p.string();
+        }
+    }
+    handle = ::dlopen(resolvedPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (handle) {
         entry = reinterpret_cast<AeGameV3EntryFn>(::dlsym(handle, AE_GAME_V3_SYMBOL));
         if (!entry) why = "symbol " AE_GAME_V3_SYMBOL " not found";
@@ -379,6 +398,42 @@ bool validateSaveMetadataForPlugin(const PluginV3& plugin,
     return true;
 }
 
+uint64_t computeCanonicalStateHash(const AeGameV3* api,
+                                   const void* statePtr,
+                                   const std::vector<uint8_t>& savedBytes,
+                                   uint64_t fallbackHash = 0ULL) noexcept {
+    if (api && api->extract_entities && statePtr) {
+        const uint32_t cap = std::max<uint32_t>(1u, api->max_entities);
+        std::vector<AeEntityObsRecord> recs(cap);
+        AeEntityObsHeader hdr{};
+        if (api->extract_entities(statePtr, &hdr, recs.data(), cap) == AE_V3_OK &&
+            hdr.state_hash_64 != 0ULL) {
+            return hdr.state_hash_64;
+        }
+    }
+    if (fallbackHash != 0ULL) return fallbackHash;
+    return savedBytes.empty() ? 0ULL : ae::core::xxh3_64(savedBytes.data(), savedBytes.size(), 0ULL);
+}
+
+int loadOrMigrateIntoInitializedSlot(const AeGameV3* api,
+                                     void* stateBuf,
+                                     uint32_t fromSchemaVersion,
+                                     const uint8_t* payload,
+                                     uint32_t payloadLen) noexcept {
+    if (!api || !stateBuf || (!payload && payloadLen > 0u)) {
+        return AE_V3_ERR_INVALID_ARG;
+    }
+    if (fromSchemaVersion > api->state_schema_version) {
+        return AE_V3_ERR_UNSUPPORTED_VER;
+    }
+    if (fromSchemaVersion < api->state_schema_version) {
+        if (!api->migrate) return AE_V3_ERR_UNSUPPORTED_VER;
+        return api->migrate(fromSchemaVersion, payload, payloadLen, stateBuf);
+    }
+    if (!api->load_state) return AE_V3_ERR_INVALID_ARG;
+    return api->load_state(stateBuf, payload, payloadLen);
+}
+
 AeStepSummaryV3 makeRestoredSummary(uint64_t tick,
                                     int32_t elapsedMs,
                                     uint64_t stateHash,
@@ -472,31 +527,30 @@ StepperV3::StepperV3(std::shared_ptr<PluginV3> plugin,
     baseSlot_->initialized = true;
 
     if (resumeSave) {
-        // Guard against future schema versions before calling atomic load/migrate helper.
+        // Guard against future schema versions before loading/migrating into the freshly created slot.
         if (resumeSave->schema_version > api->state_schema_version) {
             throw SessionError("UNSUPPORTED_SCHEMA_VERSION",
                                "Save schema_version exceeds plugin schema_version");
         }
-        const int lrc = ae_v3_load_or_migrate_atomic(
+        const int lrc = loadOrMigrateIntoInitializedSlot(
             api, baseSlot_->data, resumeSave->schema_version,
             resumeSave->payload.data(), static_cast<uint32_t>(resumeSave->payload.size()));
         if (lrc != AE_V3_OK) {
             throw SessionError("SAVE_LOAD_FAILED", "Atomic load/migrate failed rc=" + std::to_string(lrc));
         }
         committedTicks_ = resumeSave->tick;
-        uint64_t restoredHash = resumeSave->state_hash_64;
-        if (resumeNeedsMigrate) {
-            std::vector<uint8_t> migratedBytes;
-            captureSaveBytes(baseSlot_->data, migratedBytes);
-            restoredHash = ae::core::xxh3_64(migratedBytes.data(), migratedBytes.size(), 0ULL);
-        }
+        std::vector<uint8_t> restoredBytes;
+        captureSaveBytes(baseSlot_->data, restoredBytes);
+        const uint64_t restoredHash = computeCanonicalStateHash(
+            api, baseSlot_->data, restoredBytes,
+            resumeNeedsMigrate ? 0ULL : resumeSave->state_hash_64);
         committedSummary_ = makeRestoredSummary(
             resumeSave->tick, resumeSave->elapsed_ms, restoredHash,
             configHash_, dataPackHash_, api->state_schema_version, 1u, 1u);
     } else {
         std::vector<uint8_t> initBytes;
         captureSaveBytes(baseSlot_->data, initBytes);
-        const uint64_t initHash = ae::core::xxh3_64(initBytes.data(), initBytes.size(), 0ULL);
+        const uint64_t initHash = computeCanonicalStateHash(api, baseSlot_->data, initBytes);
         committedSummary_ = makeRestoredSummary(
             0u, 0, initHash, configHash_, dataPackHash_, api->state_schema_version, 1u, 1u);
     }
@@ -556,7 +610,7 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
             if (outResult.status == AE_CMD_ACCEPTED) {
                 std::vector<uint8_t> bytes;
                 captureSaveBytes(targetState, bytes);
-                committedSummary_.state_hash_64 = ae::core::xxh3_64(bytes.data(), bytes.size(), 0ULL);
+                committedSummary_.state_hash_64 = computeCanonicalStateHash(api, targetState, bytes);
             }
         };
 
@@ -601,9 +655,11 @@ void StepperV3::adoptPendingPausedFrom(const StepperV3& src) {
     pausedQueue_ = src.pausedQueue_;
 }
 
-void StepperV3::prepareStepBatch(const std::vector<QueuedPaused>& drainedPaused,
-                                 const std::vector<AeInputEventV3>& events,
-                                 const std::vector<uint8_t>& payload) {
+void StepperV3::buildStepBatch(const std::vector<QueuedPaused>& drainedPaused,
+                               const std::vector<AeInputEventV3>& events,
+                               const std::vector<uint8_t>& payload,
+                               std::vector<AeInputEventV3>& outBatch,
+                               std::vector<uint8_t>& outBatchPayload) const {
     const AeGameV3* api = plugin_->api();
     if (drainedPaused.size() > api->max_events_per_tick ||
         events.size() > api->max_events_per_tick - drainedPaused.size()) {
@@ -631,49 +687,55 @@ void StepperV3::prepareStepBatch(const std::vector<QueuedPaused>& drainedPaused,
         }
     }
 
-    stepBatch_.clear();
-    stepBatchPayload_.clear();
+    outBatch.clear();
+    outBatchPayload.clear();
     const size_t needEvents = drainedPaused.size() + events.size();
-    if (stepBatch_.capacity() < needEvents) {
-        stepBatch_.reserve(needEvents);
+    if (outBatch.capacity() < needEvents) {
+        outBatch.reserve(needEvents);
     }
-    if (stepBatchPayload_.capacity() < totalPayloadBytes) {
-        stepBatchPayload_.reserve(totalPayloadBytes);
+    if (outBatchPayload.capacity() < totalPayloadBytes) {
+        outBatchPayload.reserve(totalPayloadBytes);
     }
 
     for (const auto& qp : drainedPaused) {
         AeInputEventV3 e = qp.ev;
         e.tick = committedTicks_;
         if (!qp.payload.empty()) {
-            e.payload_offset = static_cast<uint32_t>(stepBatchPayload_.size());
+            e.payload_offset = static_cast<uint32_t>(outBatchPayload.size());
             e.payload_len    = static_cast<uint32_t>(qp.payload.size());
-            stepBatchPayload_.insert(stepBatchPayload_.end(), qp.payload.begin(), qp.payload.end());
+            outBatchPayload.insert(outBatchPayload.end(), qp.payload.begin(), qp.payload.end());
         } else {
             e.payload_offset = 0u;
             e.payload_len    = 0u;
         }
-        stepBatch_.push_back(e);
+        outBatch.push_back(e);
     }
     for (const auto& oe : events) {
         AeInputEventV3 e = oe;
         e.tick = committedTicks_;
         if (oe.payload_len > 0u) {
-            e.payload_offset = static_cast<uint32_t>(stepBatchPayload_.size());
-            stepBatchPayload_.insert(stepBatchPayload_.end(),
-                                     payload.begin() + static_cast<std::ptrdiff_t>(oe.payload_offset),
-                                     payload.begin() + static_cast<std::ptrdiff_t>(oe.payload_offset) +
-                                         static_cast<std::ptrdiff_t>(oe.payload_len));
+            e.payload_offset = static_cast<uint32_t>(outBatchPayload.size());
+            outBatchPayload.insert(outBatchPayload.end(),
+                                   payload.begin() + static_cast<std::ptrdiff_t>(oe.payload_offset),
+                                   payload.begin() + static_cast<std::ptrdiff_t>(oe.payload_offset) +
+                                       static_cast<std::ptrdiff_t>(oe.payload_len));
         } else {
             e.payload_offset = 0u;
             e.payload_len    = 0u;
         }
-        stepBatch_.push_back(e);
+        outBatch.push_back(e);
     }
+}
+
+void StepperV3::prepareStepBatch(const std::vector<QueuedPaused>& drainedPaused,
+                                 const std::vector<AeInputEventV3>& events,
+                                 const std::vector<uint8_t>& payload) {
+    buildStepBatch(drainedPaused, events, payload, stepBatch_, stepBatchPayload_);
 }
 
 void StepperV3::fillCommittedOutputs(const void* committedStatePtr,
                                      const std::vector<AeInputEventV3>& events,
-                                     const std::vector<uint8_t>& payload,
+                                     const std::vector<uint8_t>& /*payload*/,
                                      const AeHostSpeedV3& hostSpeed,
                                      const AeStepSummaryV3& summary,
                                      int32_t revision,
@@ -684,7 +746,14 @@ void StepperV3::fillCommittedOutputs(const void* committedStatePtr,
     out.speed          = hostSpeed;
     out.events.assign(events.begin(), events.end());
     out.executedEvents.assign(stepBatch_.begin(), stepBatch_.end());
-    out.payload.assign(payload.begin(), payload.end());
+    out.payload.assign(stepBatchPayload_.begin(), stepBatchPayload_.end());
+    if (stepBatch_.size() >= out.events.size()) {
+        const size_t drainedCount = stepBatch_.size() - out.events.size();
+        for (size_t i = 0u; i < out.events.size(); ++i) {
+            out.events[i].payload_offset = stepBatch_[drainedCount + i].payload_offset;
+            out.events[i].payload_len    = stepBatch_[drainedCount + i].payload_len;
+        }
+    }
     out.commandResults.assign(openCmdResults_.begin(), openCmdResults_.end());
     out.audioEvents.clear();
 
@@ -733,43 +802,48 @@ void StepperV3::runStepIntoLive(const std::vector<QueuedPaused>& drainedPaused,
     if (!spErr.ok) {
         throw SessionError(spErr.code, spErr.message);
     }
-    prepareStepBatch(drainedPaused, events, payload);
+    std::vector<AeInputEventV3> nextBatch;
+    std::vector<uint8_t>        nextBatchPayload;
+    buildStepBatch(drainedPaused, events, payload, nextBatch, nextBatchPayload);
 
-    if (!liveSlot_) {
-        liveSlot_ = acquireWritableSlot();
-    }
-    // Rewind private liveSlot_ to last committed baseSlot_ before executing the open event batch.
-    std::memcpy(liveSlot_->data, baseSlot_->data, stateBytes_);
-    liveSlot_->initialized = true;
+    // Stage into a separate writable slot so a failed amend() leaves liveSlot_ and open state 100% intact.
+    auto stagedSlot = acquireWritableSlot();
+    std::memcpy(stagedSlot->data, baseSlot_->data, stateBytes_);
+    stagedSlot->initialized = true;
     ++stateCopyCount_;
     stateCopyBytesTotal_ += stateBytes_;
 
     const AeGameV3* api = plugin_->api();
-    const uint32_t evCnt = static_cast<uint32_t>(stepBatch_.size());
-    openCmdResults_.assign(std::max<size_t>(1u, stepBatch_.size()), AeCommandResultV3{});
+    const uint32_t evCnt = static_cast<uint32_t>(nextBatch.size());
+    std::vector<AeCommandResultV3> nextCmdResults(std::max<size_t>(1u, nextBatch.size()), AeCommandResultV3{});
     uint32_t resCnt = evCnt;
     AeStepSummaryV3 sum{};
     const int rc = api->step_v3(
-        liveSlot_->data,
-        evCnt > 0u ? stepBatch_.data() : nullptr,
+        stagedSlot->data,
+        evCnt > 0u ? nextBatch.data() : nullptr,
         evCnt,
-        stepBatchPayload_.empty() ? nullptr : stepBatchPayload_.data(),
-        static_cast<uint32_t>(stepBatchPayload_.size()),
+        nextBatchPayload.empty() ? nullptr : nextBatchPayload.data(),
+        static_cast<uint32_t>(nextBatchPayload.size()),
         &hostSpeed,
         &sum,
-        evCnt > 0u ? openCmdResults_.data() : nullptr,
+        evCnt > 0u ? nextCmdResults.data() : nullptr,
         &resCnt);
     if (rc != AE_V3_OK) {
-        const char* err = api->get_last_error ? api->get_last_error(liveSlot_->data) : "step_v3 failed";
+        const char* err = api->get_last_error ? api->get_last_error(stagedSlot->data) : "step_v3 failed";
         throw SessionError("RULES_FAILED", std::string("step_v3 failed: ") + (err ? err : "unknown"));
     }
     if (resCnt > evCnt) {
         throw SessionError("INPUT_TRUNCATION", "step_v3 returned out-of-range command_result_count");
     }
-    openCmdResults_.resize(resCnt);
-    openSummary_ = sum;
-    openSpeed_   = hostSpeed;
-    isOpen_      = true;
+    nextCmdResults.resize(resCnt);
+
+    liveSlot_         = std::move(stagedSlot);
+    stepBatch_        = std::move(nextBatch);
+    stepBatchPayload_ = std::move(nextBatchPayload);
+    openCmdResults_   = std::move(nextCmdResults);
+    openSummary_      = sum;
+    openSpeed_        = hostSpeed;
+    isOpen_           = true;
 }
 
 const AeStepSummaryV3& StepperV3::begin(const std::vector<AeInputEventV3>& events,
@@ -1074,7 +1148,7 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
     }
     const uint32_t curSchema = api->state_schema_version;
 
-    // 4. Isolated staging load / migrate (never mutates baseSlot_/prevSlot_/liveSlot_ on error!)
+    // 4. Isolated staging load / migrate (create_v3 + direct load/migrate; never mutates live slots on error!)
     auto stagingSlot = std::make_shared<StateSlot>(plugin_, stateBytes_, stateAlign_);
     if (!stagingSlot || !stagingSlot->data) {
         res.error_code = SaveLoadErrorCode::PluginRejected;
@@ -1082,10 +1156,22 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
         res.message    = "Failed to allocate staging state buffer";
         return res;
     }
-    std::memcpy(stagingSlot->data, baseSlot_->data, stateBytes_);
+    const int crc = api->create_v3(
+        sd.seed,
+        configBytes_.empty() ? nullptr : configBytes_.data(),
+        static_cast<uint32_t>(configBytes_.size()),
+        dataPackBytes_.empty() ? nullptr : dataPackBytes_.data(),
+        static_cast<uint32_t>(dataPackBytes_.size()),
+        stagingSlot->data);
+    if (crc != AE_V3_OK) {
+        res.error_code = SaveLoadErrorCode::PluginRejected;
+        res.plugin_rc  = crc;
+        res.message    = "Plugin create_v3 failed during loadSaveAtomic with rc=" + std::to_string(crc);
+        return res;
+    }
     stagingSlot->initialized = true;
 
-    const int lrc = ae_v3_load_or_migrate_atomic(
+    const int lrc = loadOrMigrateIntoInitializedSlot(
         api, stagingSlot->data, sd.schema_version,
         sd.payload.data(), static_cast<uint32_t>(sd.payload.size()));
     if (lrc != AE_V3_OK) {
@@ -1114,12 +1200,12 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
     if (slotPool_.size() < kMaxStateSlotPool) {
         slotPool_.push_back(stagingSlot);
     }
+    const uint64_t restoredHash = computeCanonicalStateHash(
+        api, stagingSlot->data, upgradedBytes,
+        needsMigrate ? 0ULL : sd.state_hash_64);
     auto applyMeta = [&]() {
         seed_           = sd.seed;
         committedTicks_ = sd.tick;
-        const uint64_t restoredHash = needsMigrate
-            ? ae::core::xxh3_64(upgradedBytes.data(), upgradedBytes.size(), 0ULL)
-            : sd.state_hash_64;
         committedSummary_ = makeRestoredSummary(
             sd.tick, sd.elapsed_ms, restoredHash,
             configHash_, dataPackHash_, curSchema, 1u, 1u);
@@ -1223,29 +1309,41 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
                              (stateAlign_ >= std::max<size_t>(64u, newApi->state_align));
 
     const auto tHand0 = Clock::now();
-    if (sameSchema) {
-        if (auto hrFn = nextPlugin->onHotReloadFn()) {
-            const int hrc = hrFn(
-                baseSlot_->data,
-                configBytes_.empty() ? nullptr : configBytes_.data(),
-                static_cast<uint32_t>(configBytes_.size()),
-                dataPackBytes_.empty() ? nullptr : dataPackBytes_.data(),
-                static_cast<uint32_t>(dataPackBytes_.size()));
-            if (hrc != AE_V3_OK) {
-                res.error_message = "ae_game_v3_on_hot_reload rejected rc=" + std::to_string(hrc);
-                res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
-                res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                return res;
-            }
+    if (!sameGameId) {
+        res.error_message = "Hot-reload game_id mismatch: '" + nextPlugin->gameId() + "' != '" + plugin_->gameId() + "'";
+        res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
+        res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return res;
+    }
+    if (sameSchema && nextPlugin->onHotReloadFn() != nullptr) {
+        std::vector<uint8_t> preimage(stateBytes_);
+        std::memcpy(preimage.data(), baseSlot_->data, stateBytes_);
+        const int hrc = nextPlugin->onHotReloadFn()(
+            baseSlot_->data,
+            configBytes_.empty() ? nullptr : configBytes_.data(),
+            static_cast<uint32_t>(configBytes_.size()),
+            dataPackBytes_.empty() ? nullptr : dataPackBytes_.data(),
+            static_cast<uint32_t>(dataPackBytes_.size()));
+        if (hrc != AE_V3_OK) {
+            std::memcpy(baseSlot_->data, preimage.data(), stateBytes_);
+            res.error_message = "ae_game_v3_on_hot_reload rejected rc=" + std::to_string(hrc);
+            res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
+            res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return res;
         }
-        // Zero-copy handoff: keep baseSlot_/prevSlot_ pointers intact (0 bytes state copied).
-        plugin_ = std::move(nextPlugin);
-        for (auto& s : slotPool_) {
-            if (s) s->plugin = plugin_;
+        // Keep oldPlugin alive until secondary slots cleanly execute oldPlugin->api()->destroy().
+        std::shared_ptr<PluginV3> oldPlugin = plugin_;
+        auto keepBase = baseSlot_;
+        keepBase->plugin = nextPlugin;
+        plugin_   = std::move(nextPlugin);
+        prevSlot_ = keepBase;
+        liveSlot_.reset();
+        slotPool_.clear();
+        slotPool_.push_back(keepBase);
+        if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> sg(snapshotMu_);
+            publishedSnapshot_.reset();
         }
-        if (baseSlot_) baseSlot_->plugin = plugin_;
-        if (prevSlot_) prevSlot_->plugin = plugin_;
-        if (liveSlot_) liveSlot_->plugin = plugin_;
         publishCommittedSnapshot();
         res.ok                  = true;
         res.zero_copy_handoff   = true;
@@ -1253,12 +1351,6 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
         res.config_preserved    = true;
         res.data_pack_preserved = true;
     } else {
-        if (!sameGameId) {
-            res.error_message = "Hot-reload game_id mismatch: '" + nextPlugin->gameId() + "' != '" + plugin_->gameId() + "'";
-            res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
-            res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            return res;
-        }
         if (res.old_schema_version > newApi->state_schema_version) {
             res.error_message = "Hot-reload cannot downgrade schema_version " +
                                 std::to_string(res.old_schema_version) + " -> " +
@@ -1307,7 +1399,7 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             return res;
         }
         shadow->initialized = true;
-        const int lrc = ae_v3_load_or_migrate_atomic(
+        const int lrc = loadOrMigrateIntoInitializedSlot(
             newApi, shadow->data, res.old_schema_version,
             oldSnap.data(), static_cast<uint32_t>(oldSnap.size()));
         if (lrc != AE_V3_OK) {
@@ -1316,7 +1408,7 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return res;
         }
-        // Recompute state hash from the migrated shadow state before committing atomically.
+        // Recompute canonical state hash from the shadow state before committing atomically.
         const uint32_t newCap = std::max<uint32_t>(static_cast<uint32_t>(newBytes) * 2u, 4096u);
         std::vector<uint8_t> migratedSnap(newCap);
         uint32_t migratedLen = 0u;
@@ -1327,9 +1419,14 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return res;
         }
-        const uint64_t migratedHash = ae::core::xxh3_64(migratedSnap.data(), migratedLen, 0ULL);
+        migratedSnap.resize(migratedLen);
+        const bool schemaMigrated = (newApi->state_schema_version != res.old_schema_version);
+        const uint64_t nextHash = computeCanonicalStateHash(
+            newApi, shadow->data, migratedSnap,
+            schemaMigrated ? 0ULL : committedSummary_.state_hash_64);
 
-        // Atomic commit of migrated shadow state; old slots cleanly retire via shared_ptr.
+        // Atomic commit: keep oldPlugin alive until every retired slot invokes oldPlugin->api()->destroy().
+        std::shared_ptr<PluginV3> oldPlugin = plugin_;
         plugin_     = std::move(nextPlugin);
         stateBytes_ = newBytes;
         stateAlign_ = newAlign;
@@ -1341,17 +1438,21 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
         committedSummary_ = makeRestoredSummary(
             committedTicks_,
             committedSummary_.elapsed_ms,
-            migratedHash,
+            nextHash,
             configHash_,
             dataPackHash_,
             newApi->state_schema_version,
             committedSummary_.speed_num,
             committedSummary_.speed_den);
         openSummary_ = committedSummary_;
+        if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> sg(snapshotMu_);
+            publishedSnapshot_.reset();
+        }
         publishCommittedSnapshot();
         res.ok                  = true;
         res.zero_copy_handoff   = false;
-        res.schema_migrated     = (newApi->state_schema_version != res.old_schema_version);
+        res.schema_migrated     = schemaMigrated;
         res.config_preserved    = true;
         res.data_pack_preserved = true;
     }
@@ -1421,11 +1522,19 @@ std::shared_ptr<const CommittedFrameSnapshotV3> StepperV3::acquireCommittedSnaps
 
 int StepperV3::buildFrame(double alpha, const AeFrameRecorderV3* rec, void* recCtx,
                           uint64_t* outGeneration) const {
-    if (!plugin_->api()->build_frame || !rec) return AE_V3_ERR_INVALID_ARG;
+    if (!rec) return AE_V3_ERR_INVALID_ARG;
     const auto snap = acquireCommittedSnapshot();
     if (!snap || !snap->curr_state || !snap->prev_state) return AE_V3_ERR_INVALID_ARG;
+    std::shared_ptr<PluginV3> snapPlugin = plugin_;
+    if (snap->curr_owner) {
+        const auto* slot = static_cast<const StateSlot*>(snap->curr_owner.get());
+        if (slot && slot->plugin) {
+            snapPlugin = slot->plugin;
+        }
+    }
+    if (!snapPlugin || !snapPlugin->api() || !snapPlugin->api()->build_frame) return AE_V3_ERR_INVALID_ARG;
     if (outGeneration) *outGeneration = snap->generation;
-    return plugin_->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, recCtx);
+    return snapPlugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, recCtx);
 }
 
 int StepperV3::extractEntities(AeEntityObsHeader& outHeader, std::vector<AeEntityObsRecord>& outRecords) const {

@@ -36,7 +36,7 @@ inline constexpr u32 kCanonicalQNaNBits     = 0x7FC00000u;
 inline constexpr u32 kCanonicalMxcsr        = 0x00001F80u; // RN-even, FTZ=0, DAZ=0, all exceptions masked
 inline constexpr u32 kWavefrontWidthX86     = 8u;
 inline constexpr u32 kWavefrontWidthArm64   = 4u;
-inline constexpr u32 kPageMaskWords         = 4u; // 256 x 4 KiB pages = 1 MiB exact bitset (+ 64-bit fast mask)
+inline constexpr u32 kPageMaskWords         = (kMaxStateBytes >> ae::core::kCowPageShift) / 64u; // 256 words = 16,384 x 4 KiB pages (full 64 MiB exact bitset)
 
 // =============================================================================
 // Reify-IR v1 Opcodes (Strictly Non-FMA, Ordered Compare+Select, Bounded Loops)
@@ -140,8 +140,8 @@ struct VerifyProof {
     const char*                 error_detail = "";
     u64                         read_page_mask  = 0u;  // 4 KiB pages 0..63 (CowRadixArena direct)
     u64                         write_page_mask = 0u;  // 4 KiB pages 0..63 (CowRadixArena direct)
-    std::array<u64, kPageMaskWords> read_page_mask_ext{};  // 4 KiB pages 0..255
-    std::array<u64, kPageMaskWords> write_page_mask_ext{}; // 4 KiB pages 0..255
+    std::array<u64, kPageMaskWords> read_page_mask_ext{};  // 4 KiB pages 0..16383 (full 64 MiB)
+    std::array<u64, kPageMaskWords> write_page_mask_ext{}; // 4 KiB pages 0..16383 (full 64 MiB)
     VerifyError                 error        = VerifyError::EmptyProgram;
     u32                         error_pc     = 0u;
     u32                         wcet_ops     = 0u;
@@ -151,6 +151,16 @@ struct VerifyProof {
 
     [[nodiscard]] constexpr bool ok() const noexcept { return error == VerifyError::Ok; }
     constexpr explicit operator bool() const noexcept { return ok(); }
+
+    [[nodiscard]] constexpr bool isReadPageTouched(u32 page_index) const noexcept {
+        if (page_index >= kPageMaskWords * 64u) return false;
+        return (read_page_mask_ext[page_index >> 6u] & (1ULL << (page_index & 63u))) != 0u;
+    }
+
+    [[nodiscard]] constexpr bool isWritePageDirty(u32 page_index) const noexcept {
+        if (page_index >= kPageMaskWords * 64u) return false;
+        return (write_page_mask_ext[page_index >> 6u] & (1ULL << (page_index & 63u))) != 0u;
+    }
 
     // Directly marks statically proven write pages into CowRadixArena's DirtyPageBitmap.
     void markWritePages(ae::core::DirtyPageBitmap& bitmap) const noexcept {

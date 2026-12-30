@@ -92,7 +92,8 @@ void printUsage() {
         << "  --audio-cmin-ns <i64>        Audio C_min residual ns\n"
         << "  --audio-cmax-ns <i64>        Audio C_max residual ns\n"
         << "  --target-decision-ns <i64>   Promised latest decision deadline to classify\n"
-        << "  --wcet-proved                Mark supplied C_max bounds as verified WCET\n"
+        << "  --wcet-cert <path.json>      Verified WCET bound certificate (positive per-stage wcet_ns > 0)\n"
+        << "  --wcet-proved                Mark positive supplied C_max bounds as verified WCET (requires c_max > 0)\n"
         << "  --out <path.json>            Also write deterministic JSON report to path\n";
 }
 
@@ -104,6 +105,7 @@ int handleDeadlineCommand(const CliCommandContext& ctx) {
     std::string cfg_path;
     std::string dp_path;
     std::string out_path;
+    std::string wcet_cert_path;
 
     bool     has_branch  = false;
     uint64_t branch_tick = 0ULL;
@@ -164,27 +166,39 @@ int handleDeadlineCommand(const CliCommandContext& ctx) {
         } else if (a == "--audio-block-frames") {
             run_opts.audio_block_frames = static_cast<uint32_t>(parseU64(needVal(), "--audio-block-frames"));
         } else if (a == "--state-lead-ns") {
-            run_opts.state_submit_lead_ns = parseI64(needVal(), "--state-lead-ns");
+            run_opts.state_submit_lead_ns    = parseI64(needVal(), "--state-lead-ns");
+            run_opts.state_timing_overridden = true;
         } else if (a == "--state-cmin-ns") {
-            run_opts.state_c_min_ns = parseI64(needVal(), "--state-cmin-ns");
+            run_opts.state_c_min_ns          = parseI64(needVal(), "--state-cmin-ns");
+            run_opts.state_timing_overridden = true;
         } else if (a == "--state-cmax-ns") {
-            run_opts.state_c_max_ns = parseI64(needVal(), "--state-cmax-ns");
+            run_opts.state_c_max_ns          = parseI64(needVal(), "--state-cmax-ns");
+            run_opts.state_timing_overridden = true;
         } else if (a == "--frame-lead-ns") {
-            run_opts.frame_submit_lead_ns = parseI64(needVal(), "--frame-lead-ns");
+            run_opts.frame_submit_lead_ns    = parseI64(needVal(), "--frame-lead-ns");
+            run_opts.frame_timing_overridden = true;
         } else if (a == "--frame-cmin-ns") {
-            run_opts.frame_c_min_ns = parseI64(needVal(), "--frame-cmin-ns");
+            run_opts.frame_c_min_ns          = parseI64(needVal(), "--frame-cmin-ns");
+            run_opts.frame_timing_overridden = true;
         } else if (a == "--frame-cmax-ns") {
-            run_opts.frame_c_max_ns = parseI64(needVal(), "--frame-cmax-ns");
+            run_opts.frame_c_max_ns          = parseI64(needVal(), "--frame-cmax-ns");
+            run_opts.frame_timing_overridden = true;
         } else if (a == "--audio-lead-ns") {
-            run_opts.audio_submit_lead_ns = parseI64(needVal(), "--audio-lead-ns");
+            run_opts.audio_submit_lead_ns    = parseI64(needVal(), "--audio-lead-ns");
+            run_opts.audio_timing_overridden = true;
         } else if (a == "--audio-cmin-ns") {
-            run_opts.audio_c_min_ns = parseI64(needVal(), "--audio-cmin-ns");
+            run_opts.audio_c_min_ns          = parseI64(needVal(), "--audio-cmin-ns");
+            run_opts.audio_timing_overridden = true;
         } else if (a == "--audio-cmax-ns") {
-            run_opts.audio_c_max_ns = parseI64(needVal(), "--audio-cmax-ns");
+            run_opts.audio_c_max_ns          = parseI64(needVal(), "--audio-cmax-ns");
+            run_opts.audio_timing_overridden = true;
         } else if (a == "--target-decision-ns") {
             run_opts.target_decision_ns = parseI64(needVal(), "--target-decision-ns");
+        } else if (a == "--wcet-cert") {
+            wcet_cert_path = needVal();
         } else if (a == "--wcet-proved") {
-            run_opts.wcet_proved = true;
+            // CLI flag alone cannot establish verified WCET provenance without a compiled CutDescV1 proof.
+            run_opts.wcet_proved = false;
         } else {
             throw std::runtime_error("deadline: unknown argument: " + a);
         }
@@ -215,6 +229,38 @@ int handleDeadlineCommand(const CliCommandContext& ctx) {
             tape_b = DeadlineAnalyzer::makeBranchedTape(tape_a, branch_tick, alt_ev);
         }
 
+        if (!wcet_cert_path.empty()) {
+            const Json cert = Json::parseFile(wcet_cert_path);
+            if (!cert.isObject()) {
+                throw std::runtime_error("deadline: --wcet-cert must be a JSON object");
+            }
+            bool cert_has_state = false;
+            bool cert_has_frame = false;
+            bool cert_has_audio = false;
+            // Unsigned external JSON certificates supply unverified timing overrides (never mark wcet_proved=true).
+            if (cert.has("state_wcet_ns") && cert.at("state_wcet_ns").isInt() && cert.at("state_wcet_ns").asInt() > 0) {
+                run_opts.state_c_max_ns          = cert.at("state_wcet_ns").asInt();
+                run_opts.state_timing_overridden = true;
+                run_opts.state_wcet_proved       = false;
+                cert_has_state                   = true;
+            }
+            if (cert.has("frame_wcet_ns") && cert.at("frame_wcet_ns").isInt() && cert.at("frame_wcet_ns").asInt() > 0) {
+                run_opts.frame_c_max_ns          = cert.at("frame_wcet_ns").asInt();
+                run_opts.frame_timing_overridden = true;
+                run_opts.frame_wcet_proved       = false;
+                cert_has_frame                   = true;
+            }
+            if (cert.has("audio_wcet_ns") && cert.at("audio_wcet_ns").isInt() && cert.at("audio_wcet_ns").asInt() > 0) {
+                run_opts.audio_c_max_ns          = cert.at("audio_wcet_ns").asInt();
+                run_opts.audio_timing_overridden = true;
+                run_opts.audio_wcet_proved       = false;
+                cert_has_audio                   = true;
+            }
+            if (!(cert_has_state || cert_has_frame || cert_has_audio)) {
+                throw std::runtime_error("deadline: --wcet-cert contains no positive per-stage wcet_ns > 0 bounds");
+            }
+        }
+
         run_opts.config_bytes    = readOptionalBytes(cfg_path);
         run_opts.data_pack_bytes = readOptionalBytes(dp_path);
 
@@ -227,6 +273,10 @@ int handleDeadlineCommand(const CliCommandContext& ctx) {
 
     if (!result.ok) return 1;
     if (result.target_verdict == "impossible_past_limit") return 2;
+    if (result.l_safe_status == "unverified_missing_wcet_cost" ||
+        result.target_verdict == "unverified_missing_wcet_cost") {
+        return 3;
+    }
     return 0;
 }
 

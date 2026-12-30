@@ -1154,13 +1154,13 @@ bool T1Renderer::init(T1VulkanDevice& dev, const T1RendererConfig& cfg, std::str
         }, 2);
         fb.skin_morph_meta = dev_->create_buffer({
             "c10_skin_morph_meta", static_cast<uint64_t>(cfg_.max_meshes) * sizeof(T1SkinMorphMetaGpu),
-            BufferUsage::Storage, MemoryHint::HostShared
+            BufferUsage::Storage | BufferUsage::TransferDst, MemoryHint::HostShared
         }, 3);
         std::memset(dev_->get_buffer(fb.skin_morph_meta).mapped, 0,
                     static_cast<size_t>(cfg_.max_meshes) * sizeof(T1SkinMorphMetaGpu));
         fb.morph_weights = dev_->create_buffer({
             "c10_morph_weights", static_cast<uint64_t>(morph_weights_cap_) * sizeof(float),
-            BufferUsage::Storage, MemoryHint::HostShared
+            BufferUsage::Storage | BufferUsage::TransferDst, MemoryHint::HostShared
         }, 3);
         std::memset(dev_->get_buffer(fb.morph_weights).mapped, 0,
                     static_cast<size_t>(morph_weights_cap_) * sizeof(float));
@@ -1989,6 +1989,10 @@ bool T1Renderer::create_descriptors_and_pipelines(std::string& out_error) {
 
     auto make_compute = [&](const char* name, VkPipelineLayout pl, VkPipeline& out_pipe) -> bool {
         VkShaderModule sm = dev_->load_spv_file(spv(name));
+        if (sm == VK_NULL_HANDLE) {
+            out_error = "Missing or invalid SPIR-V compute shader: " + spv(name);
+            return false;
+        }
         VkComputePipelineCreateInfo ci{};
         ci.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         ci.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2381,6 +2385,9 @@ void T1Renderer::shutdown() {
     ds_local_shadow_draw_.clear();
     frame_bufs_.clear();
     meshes_.clear();
+    free_static_mesh_slots_.clear();
+    free_vbo_slices_.clear();
+    free_ibo_slices_.clear();
     skin_meshes_.clear();
     base_skin_seed_verts_.clear();
     materials_.clear();
@@ -2442,6 +2449,56 @@ void T1Renderer::record_resource_error(const std::string& msg, std::string* out_
     std::fprintf(stderr, "[ae::gfx::T1] %s\n", msg.c_str());
 }
 
+void T1Renderer::return_free_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump,
+                                   uint32_t offset, uint32_t count) {
+    if (count == 0u) return;
+    auto it = std::lower_bound(pool.begin(), pool.end(), offset,
+                               [](const FreeBufferSlice& a, uint32_t off) { return a.offset < off; });
+    it = pool.insert(it, FreeBufferSlice{offset, count});
+    if (it != pool.begin()) {
+        auto prev = std::prev(it);
+        if (prev->offset + prev->count == it->offset) {
+            prev->count += it->count;
+            it = pool.erase(it);
+            it = prev;
+        }
+    }
+    auto next = std::next(it);
+    if (next != pool.end() && it->offset + it->count == next->offset) {
+        it->count += next->count;
+        pool.erase(next);
+    }
+    while (!pool.empty() && pool.back().offset + pool.back().count == next_bump) {
+        next_bump = pool.back().offset;
+        pool.pop_back();
+    }
+}
+
+bool T1Renderer::alloc_buffer_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump, uint32_t max_cap,
+                                    uint32_t need, uint32_t& out_off, uint32_t& out_cap) {
+    for (auto it = pool.begin(); it != pool.end(); ++it) {
+        if (it->count >= need) {
+            out_off = it->offset;
+            if (it->count - need >= 64u) {
+                out_cap = need;
+                it->offset += need;
+                it->count  -= need;
+            } else {
+                out_cap = it->count;
+                pool.erase(it);
+            }
+            return true;
+        }
+    }
+    if (next_bump + need <= max_cap) {
+        out_off = next_bump;
+        out_cap = need;
+        next_bump += need;
+        return true;
+    }
+    return false;
+}
+
 uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t vert_count,
                                           const uint32_t* indices, uint32_t index_count,
                                           std::string* out_error) {
@@ -2453,22 +2510,43 @@ uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t ver
         record_resource_error("register_static_mesh failed: null data or zero vertex/index count", out_error);
         return T1_INVALID_INDEX;
     }
-    if (meshes_.size() >= cfg_.max_meshes ||
-        next_vertex_offset_ + vert_count > cfg_.max_vertices ||
-        next_index_offset_ + index_count > cfg_.max_indices) {
-        record_resource_error("register_static_mesh failed: unified mesh/vertex/index capacity exceeded", out_error);
+    const bool reuse_slot = !free_static_mesh_slots_.empty();
+    if (!reuse_slot && meshes_.size() >= cfg_.max_meshes) {
+        record_resource_error("register_static_mesh failed: unified mesh capacity exceeded", out_error);
         return T1_INVALID_INDEX;
     }
 
+    const auto saved_vbo_pool = free_vbo_slices_;
+    const uint32_t saved_next_v = next_vertex_offset_;
+    uint32_t voff = 0u, vcap = 0u, ioff = 0u, icap = 0u;
+    if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, voff, vcap) ||
+        !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, ioff, icap)) {
+        free_vbo_slices_    = saved_vbo_pool;
+        next_vertex_offset_ = saved_next_v;
+        record_resource_error("register_static_mesh failed: unified vertex/index capacity exceeded", out_error);
+        return T1_INVALID_INDEX;
+    }
+
+    uint32_t mesh_id = 0u;
+    if (reuse_slot) {
+        mesh_id = free_static_mesh_slots_.front();
+        free_static_mesh_slots_.erase(free_static_mesh_slots_.begin());
+    } else {
+        mesh_id = static_cast<uint32_t>(meshes_.size());
+    }
+
     T1MeshAllocation alloc{};
-    alloc.mesh_id       = static_cast<uint32_t>(meshes_.size());
-    alloc.vertex_offset = next_vertex_offset_;
-    alloc.vertex_count  = vert_count;
-    alloc.index_offset  = next_index_offset_;
-    alloc.index_count   = index_count;
-    alloc.is_skinned     = false;
-    alloc.skin_slot      = T1_INVALID_INDEX;
-    alloc.default_mat_id = verts[0].material_index;
+    alloc.mesh_id         = mesh_id;
+    alloc.vertex_offset   = voff;
+    alloc.vertex_count    = vert_count;
+    alloc.vertex_capacity = vcap;
+    alloc.index_offset    = ioff;
+    alloc.index_count     = index_count;
+    alloc.index_capacity  = icap;
+    alloc.alive           = true;
+    alloc.is_skinned      = false;
+    alloc.skin_slot       = T1_INVALID_INDEX;
+    alloc.default_mat_id  = verts[0].material_index;
 
     (void)dev_->upload_buffer_async(unified_vbo_, verts,
                                     static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex),
@@ -2484,11 +2562,114 @@ uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t ver
                                                 alloc.index_offset, index_count, false);
     }
 
-    next_vertex_offset_ += vert_count;
-    next_index_offset_  += index_count;
-    meshes_.push_back(alloc);
+    if (reuse_slot) {
+        meshes_[mesh_id] = alloc;
+    } else {
+        meshes_.push_back(alloc);
+    }
     upload_gpu_mesh_desc(alloc.mesh_id);
     return alloc.mesh_id;
+}
+
+bool T1Renderer::update_static_mesh(uint32_t mesh_id,
+                                    const ReifyVertex* verts, uint32_t vert_count,
+                                    const uint32_t* indices, uint32_t index_count,
+                                    std::string* out_error) {
+    if (!initialized_) {
+        record_resource_error("update_static_mesh failed: renderer is not initialized", out_error);
+        return false;
+    }
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || meshes_[mesh_id].is_skinned) {
+        record_resource_error("update_static_mesh failed: invalid, unregistered, or skinned mesh_id", out_error);
+        return false;
+    }
+    if (!verts || !indices || vert_count == 0u || index_count == 0u) {
+        record_resource_error("update_static_mesh failed: null data or zero vertex/index count", out_error);
+        return false;
+    }
+
+    auto& alloc = meshes_[mesh_id];
+    uint32_t voff = alloc.vertex_offset;
+    uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+    uint32_t ioff = alloc.index_offset;
+    uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+
+    if (vert_count > vcap || index_count > icap) {
+        const auto saved_vbo_pool   = free_vbo_slices_;
+        const auto saved_ibo_pool   = free_ibo_slices_;
+        const uint32_t saved_next_v = next_vertex_offset_;
+        const uint32_t saved_next_i = next_index_offset_;
+        return_free_slice(free_vbo_slices_, next_vertex_offset_, voff, vcap);
+        return_free_slice(free_ibo_slices_, next_index_offset_, ioff, icap);
+        if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, voff, vcap) ||
+            !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, ioff, icap)) {
+            free_vbo_slices_    = saved_vbo_pool;
+            free_ibo_slices_    = saved_ibo_pool;
+            next_vertex_offset_ = saved_next_v;
+            next_index_offset_  = saved_next_i;
+            record_resource_error("update_static_mesh failed: unified vertex/index capacity exceeded", out_error);
+            return false;
+        }
+    }
+
+    alloc.vertex_offset   = voff;
+    alloc.vertex_count    = vert_count;
+    alloc.vertex_capacity = vcap;
+    alloc.index_offset    = ioff;
+    alloc.index_count     = index_count;
+    alloc.index_capacity  = icap;
+    alloc.default_mat_id  = verts[0].material_index;
+
+    (void)dev_->upload_buffer_async(unified_vbo_, verts,
+                                    static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex),
+                                    static_cast<uint64_t>(alloc.vertex_offset) * sizeof(ReifyVertex));
+    (void)dev_->upload_buffer_async(unified_ibo_, indices,
+                                    static_cast<uint64_t>(index_count) * sizeof(uint32_t),
+                                    static_cast<uint64_t>(alloc.index_offset) * sizeof(uint32_t));
+
+    build_meshlets_for_mesh(verts, vert_count, indices, index_count, false,
+                            alloc.meshlet_offset, alloc.meshlet_count, alloc.bound_sphere);
+    if (cfg_.max_tier >= QualityTier::T3) {
+        alloc.blas_index = create_blas_for_mesh(alloc.vertex_offset, vert_count,
+                                                alloc.index_offset, index_count, false);
+    }
+    upload_gpu_mesh_desc(mesh_id);
+    return true;
+}
+
+bool T1Renderer::unregister_static_mesh(uint32_t mesh_id, std::string* out_error) {
+    if (!initialized_) {
+        record_resource_error("unregister_static_mesh failed: renderer is not initialized", out_error);
+        return false;
+    }
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || meshes_[mesh_id].is_skinned) {
+        record_resource_error("unregister_static_mesh failed: invalid, already unregistered, or skinned mesh_id", out_error);
+        return false;
+    }
+    auto& alloc = meshes_[mesh_id];
+    const uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+    const uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+    return_free_slice(free_vbo_slices_, next_vertex_offset_, alloc.vertex_offset, vcap);
+    return_free_slice(free_ibo_slices_, next_index_offset_, alloc.index_offset, icap);
+
+    alloc.alive           = false;
+    alloc.vertex_offset   = 0u;
+    alloc.vertex_count    = 0u;
+    alloc.vertex_capacity = 0u;
+    alloc.index_offset    = 0u;
+    alloc.index_count     = 0u;
+    alloc.index_capacity  = 0u;
+    alloc.meshlet_offset  = 0u;
+    alloc.meshlet_count   = 0u;
+    alloc.bound_sphere[0] = 0.0f; alloc.bound_sphere[1] = 0.0f;
+    alloc.bound_sphere[2] = 0.0f; alloc.bound_sphere[3] = 0.0f;
+    upload_gpu_mesh_desc(mesh_id);
+
+    auto it = std::lower_bound(free_static_mesh_slots_.begin(), free_static_mesh_slots_.end(), mesh_id);
+    if (it == free_static_mesh_slots_.end() || *it != mesh_id) {
+        free_static_mesh_slots_.insert(it, mesh_id);
+    }
+    return true;
 }
 
 uint32_t T1Renderer::register_skinned_mesh(const T1SkinBindVertex* bind_verts, uint32_t vert_count,
@@ -2893,6 +3074,71 @@ void T1Renderer::upload_frame_morph_weights(uint32_t ring_s, const T1FrameRecord
     }
 }
 
+void T1Renderer::upload_batched_view_morph_weights(VkCommandBuffer cmd, uint32_t ring_s,
+                                                   const T1FrameRecorder& rec, uint32_t& io_weight_cursor) {
+    if (!has_any_morph_mesh_ || skin_meshes_.empty()) return;
+    auto& fb = frame_bufs_[ring_s];
+    auto* wgt_dst = static_cast<float*>(dev_->get_buffer(fb.morph_weights).mapped);
+    if (!wgt_dst) return;
+
+    const auto& wmap = rec.morph_weights_map();
+    const size_t scnt = std::min<size_t>(skin_meshes_.size(), cfg_.max_meshes);
+    std::vector<T1SkinMorphMetaGpu> view_meta(scnt);
+    std::vector<float> view_weights;
+
+    for (size_t s = 0u; s < scnt; ++s) {
+        const auto& sk = skin_meshes_[s];
+        T1SkinMorphMetaGpu m{};
+        m.morph_delta_offset = sk.morph_delta_offset;
+        if (sk.morph_target_count > 0u) {
+            auto it = wmap.find(sk.mesh_id);
+            if (it != wmap.end() && !it->second.curr.empty()) {
+                const uint32_t n = std::min<uint32_t>(
+                    sk.morph_target_count,
+                    static_cast<uint32_t>(it->second.curr.size()));
+                if (view_weights.size() + static_cast<size_t>(n) * 2u <= morph_weights_cap_) {
+                    m.morph_target_count = n;
+                    m.weight_offset      = static_cast<uint32_t>(view_weights.size());
+                    view_weights.insert(view_weights.end(), it->second.curr.begin(), it->second.curr.begin() + n);
+                    m.prev_weight_offset = static_cast<uint32_t>(view_weights.size());
+                    if (it->second.prev.size() >= n) {
+                        view_weights.insert(view_weights.end(), it->second.prev.begin(), it->second.prev.begin() + n);
+                    } else {
+                        view_weights.insert(view_weights.end(), it->second.curr.begin(), it->second.curr.begin() + n);
+                    }
+                }
+            }
+        }
+        view_meta[s] = m;
+    }
+
+    if (!view_weights.empty()) {
+        const uint32_t need = static_cast<uint32_t>(view_weights.size());
+        if (io_weight_cursor + need <= morph_weights_cap_) {
+            const uint32_t base_off = io_weight_cursor;
+            std::memcpy(wgt_dst + base_off, view_weights.data(), view_weights.size() * sizeof(float));
+            for (auto& m : view_meta) {
+                if (m.morph_target_count > 0u) {
+                    m.weight_offset      += base_off;
+                    m.prev_weight_offset += base_off;
+                }
+            }
+            io_weight_cursor += need;
+        } else {
+            // Extreme multi-view batch exceeding single-buffer slice budget: stream in-order at offset 0.
+            cmd_update_buffer_chunked(cmd, dev_->get_buffer(fb.morph_weights).buf, 0,
+                                      view_weights.data(),
+                                      static_cast<VkDeviceSize>(view_weights.size()) * sizeof(float));
+        }
+    }
+
+    if (!view_meta.empty()) {
+        cmd_update_buffer_chunked(cmd, dev_->get_buffer(fb.skin_morph_meta).buf, 0,
+                                  view_meta.data(),
+                                  static_cast<VkDeviceSize>(view_meta.size()) * sizeof(T1SkinMorphMetaGpu));
+    }
+}
+
 void T1Renderer::update_material_texture_descriptor(uint32_t slot, VkImageView view, VkSampler sampler) {
     if (slot >= max_bindless_textures_) return;
     VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -3120,6 +3366,7 @@ bool T1Renderer::render_frame(
         ae.world_pos[0]   = m[12];
         ae.world_pos[1]   = m[13];
         ae.world_pos[2]   = m[14];
+        std::memcpy(ae.model_mat, m, sizeof(float) * 16);
         ae.zero_or_degenerate_xform = (!std::isfinite(det) || std::fabs(det) < 1e-12 ||
                                        sx < 1e-6 || sy < 1e-6 || sz < 1e-6);
         if (mesh) {
@@ -3226,7 +3473,7 @@ bool T1Renderer::render_frame(
         delta_reset_prev = batch.reset_prev_xforms;
 
         auto validate_meta = [&](uint32_t sub_idx, const AeGpuInstanceMeta& meta) -> bool {
-            if (meta.mesh_id >= meshes_.size()) {
+            if (meta.mesh_id >= meshes_.size() || !meshes_[meta.mesh_id].alive || meshes_[meta.mesh_id].index_count == 0u) {
                 ++ledger.dropped_invalid_mesh;
                 ledger.record_first_error(SubmissionDropReason::InvalidMesh, sub_idx, meta.object_id,
                                           meta.mesh_id, static_cast<uint32_t>(meshes_.size()));
@@ -3453,7 +3700,7 @@ bool T1Renderer::render_frame(
                     asi.mask                                   = (((m.flags & T1_INST_FLAG_CAST_SHADOW) != 0u) ? 0x01u : 0x00u) | 0x02u;
                     asi.instanceShaderBindingTableRecordOffset = 0u;
                     asi.flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) : 0u);
+                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
                     asi.accelerationStructureReference         = blases_[mesh.blas_index].as.address;
                     scratch_tlas_insts_.push_back(asi);
                 }
@@ -3760,7 +4007,7 @@ bool T1Renderer::render_frame(
                     asi.mask                                   = (((flags & T1_INST_FLAG_CAST_SHADOW) != 0u) ? 0x01u : 0x00u) | 0x02u;
                     asi.instanceShaderBindingTableRecordOffset = 0u;
                     asi.flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) : 0u);
+                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
                     asi.accelerationStructureReference         = blases_[mesh.blas_index].as.address;
                     scratch_tlas_insts_.push_back(asi);
                 }
@@ -5609,6 +5856,7 @@ bool T1Renderer::render_batched_views(
     const T1FrameRecorder* loaded_scene_ptr = nullptr;
     uint32_t loaded_active_n   = 0u;
     uint32_t loaded_bone_count = 0u;
+    uint32_t batch_morph_cursor = 0u;
     uint32_t total_tris_drawn  = 0u;
 
     for (size_t vi = 0; vi < views.size(); ++vi) {
@@ -5658,7 +5906,7 @@ bool T1Renderer::render_batched_views(
                                           cur_scene.bones_ptr,
                                           static_cast<VkDeviceSize>(loaded_bone_count) * sizeof(T1DualQuat));
             }
-            upload_frame_morph_weights(ring_s, *cur_rec_ptr);
+            upload_batched_view_morph_weights(cmd, ring_s, *cur_rec_ptr, batch_morph_cursor);
             T1VulkanDevice::cmd_memory_barrier(cmd,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

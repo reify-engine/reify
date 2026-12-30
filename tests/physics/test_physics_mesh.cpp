@@ -380,6 +380,7 @@ bool testAtomicShapeTopologyRejection() {
 
     PhysicsWorld src;
     if (!buildWorld(0.0f, 0.6f, 0.0f, src)) return false;
+    const u64 hSrc = src.compute_layer_a_hash();
     PhysicsSnapshot snap{};
     if (!src.save_snapshot(snap)) return false;
 
@@ -389,9 +390,13 @@ bool testAtomicShapeTopologyRejection() {
         const u64 hBefore = dst.compute_layer_a_hash();
         PhysicsSnapshot sBefore{}, sAfter{};
         if (!dst.save_snapshot(sBefore)) return false;
-        if (dst.restore_snapshot(snap)) return false; // MUST reject!
+        // Strict mode must reject topology mismatch with 0-bit mutation
+        if (dst.restore_snapshot(snap, nullptr, false)) return false;
         if (!dst.save_snapshot(sAfter)) return false;
-        return (dst.compute_layer_a_hash() == hBefore) && (sBefore.bytes == sAfter.bytes);
+        if ((dst.compute_layer_a_hash() != hBefore) || (sBefore.bytes != sAfter.bytes)) return false;
+        // Default U3 mode must rebuild mesh/hull/heightfield topology & restore 0-bit identical Layer A hash
+        if (!dst.restore_snapshot(snap)) return false;
+        return dst.compute_layer_a_hash() == hSrc;
     };
 
     const bool rejMesh = verifyReject(0.05f, 0.6f, 0.0f);

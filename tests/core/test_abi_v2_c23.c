@@ -1,11 +1,14 @@
 /* Pure C23 verification of include/ae/abi_v2.h under -std=c2x -Wall -Wextra -Werror -Wpadded */
 #include "ae/abi_v2.h"
+#include "ae/rig_pose_v1.h"
 #include <stdio.h>
 #include <math.h>
 
 int main(void) {
     bool ok = true;
     const uint64_t lhash = ae_abi_v2_compute_layout_hash();
+    const uint64_t rig_hash = ae_rig_pose_v1_compute_layout_hash();
+    if (rig_hash == 0ULL) ok = false;
 
     /* 1. Coordinate contract & row3x4 -> col4x4 translation remap */
     const AeCoordContract cc = ae_coord_contract_default();
@@ -69,9 +72,10 @@ int main(void) {
     ae_v2_free_state(st64);
 
     printf("{\"test\":\"test_abi_v2_c23\",\"lang\":\"c23\",\"layout_hash\":\"0x%016llx\","
+           "\"rig_pose_v1_layout_hash\":\"0x%016llx\","
            "\"spec_bytes\":%zu,\"obs_hdr_bytes\":%zu,\"obs_rec_bytes\":%zu,\"game_v2_bytes\":%zu,"
            "\"blocks_4ticks\":%u,\"sub_sim_12ticks\":%u,\"ok\":%s}\n",
-           (unsigned long long)lhash,
+           (unsigned long long)lhash, (unsigned long long)rig_hash,
            sizeof(AeGameSpecV2), sizeof(AeEntityObsHeader), sizeof(AeEntityObsRecord), sizeof(AeGameV2),
            total_blocks_4, sub_sim_count_12, ok ? "true" : "false");
     return ok ? 0 : 1;

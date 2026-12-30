@@ -28,6 +28,9 @@
 
 #include "ae/jit/emit_arm64.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace ae::jit {
 
 namespace {
@@ -71,6 +74,18 @@ public:
             buf_[pos_++] = static_cast<u8>((insn >> 8u) & 0xFFu);
             buf_[pos_++] = static_cast<u8>((insn >> 16u) & 0xFFu);
             buf_[pos_++] = static_cast<u8>((insn >> 24u) & 0xFFu);
+        } else {
+            overflow_ = true;
+        }
+    }
+
+    void patchW32(usize word_idx, u32 insn) noexcept {
+        const usize byte_off = word_idx << 2u;
+        if (byte_off + 4u <= cap_) {
+            buf_[byte_off + 0u] = static_cast<u8>(insn & 0xFFu);
+            buf_[byte_off + 1u] = static_cast<u8>((insn >> 8u) & 0xFFu);
+            buf_[byte_off + 2u] = static_cast<u8>((insn >> 16u) & 0xFFu);
+            buf_[byte_off + 3u] = static_cast<u8>((insn >> 24u) & 0xFFu);
         } else {
             overflow_ = true;
         }
@@ -123,9 +138,28 @@ public:
         w32(0x51000400u | ((static_cast<u32>(wn) & 31u) << 5u) | (wd & 31u)); // sub wd, wn, #1
     }
 
-    void emitCbnzW(u8 wn, i32 rel_words) noexcept {
-        const u32 imm19 = static_cast<u32>(rel_words) & 0x7FFFFu;
-        w32(0x35000000u | (imm19 << 5u) | (wn & 31u));
+    void emitB(int64_t rel_words) noexcept {
+        constexpr int64_t kImm26Min = -(1LL << 25);
+        constexpr int64_t kImm26Max =  (1LL << 25) - 1LL;
+        if (rel_words < kImm26Min || rel_words > kImm26Max) {
+            overflow_ = true;
+            return;
+        }
+        const u32 imm26 = static_cast<u32>(rel_words) & 0x03FFFFFFu;
+        w32(0x14000000u | imm26);
+    }
+
+    void emitCbnzW(u8 wn, int64_t rel_words) noexcept {
+        constexpr int64_t kImm19Min = -(1LL << 18);
+        constexpr int64_t kImm19Max =  (1LL << 18) - 1LL;
+        if (rel_words >= kImm19Min && rel_words <= kImm19Max) {
+            const u32 imm19 = static_cast<u32>(rel_words) & 0x7FFFFu;
+            w32(0x35000000u | (imm19 << 5u) | (wn & 31u));
+            return;
+        }
+        // Long-range fallback: CBZ Wn, +2_words; B (rel_words - 1) (±128 MiB range)
+        w32(0x34000000u | (2u << 5u) | (wn & 31u));
+        emitB(rel_words - 1);
     }
 
     // Load/Store scalar sT (4B) or vector qT (16B) at [base + byte_off]
@@ -351,8 +385,11 @@ usize emitArm64(const AeIrProgram& prog, u8* out_buf, usize out_cap, bool wavefr
     };
     LoopState loop_stack[kMaxLoopNesting]{};
     u32 loop_depth = 0u;
+    std::vector<usize> ret_patch_words;
 
-    for (const AeIrInst& ins : prog.code) {
+    const usize num_insts = prog.code.size();
+    for (usize pc = 0u; pc < num_insts; ++pc) {
+        const AeIrInst& ins = prog.code[pc];
         switch (ins.op) {
             case AeIrOp::NOP:
                 break;
@@ -552,15 +589,30 @@ usize emitArm64(const AeIrProgram& prog, u8* out_buf, usize out_cap, bool wavefr
                 }
                 const u8 ctr = (loop_depth == 0u) ? kX9 : kX11;
                 e.emitSubWImm1(ctr, ctr);
-                const i32 rel = static_cast<i32>(ls.head_word) - static_cast<i32>(e.wordIndex());
+                const int64_t rel = static_cast<int64_t>(ls.head_word) - static_cast<int64_t>(e.wordIndex());
                 e.emitCbnzW(ctr, rel);
                 e.emitMovX(kX0, (loop_depth == 0u) ? kX10 : kX12);
                 break;
             }
 
             case AeIrOp::RET:
+                if (loop_depth != 0u) return 0u;
+                if (pc + 1u < num_insts) {
+                    ret_patch_words.push_back(e.wordIndex());
+                    e.w32(0x14000000u); // B rel26 placeholder, patched to epilogue
+                }
                 break;
         }
+    }
+
+    const usize epilogue_word = e.wordIndex();
+    constexpr int64_t kImm26Min = -(1LL << 25);
+    constexpr int64_t kImm26Max =  (1LL << 25) - 1LL;
+    for (usize patch_w : ret_patch_words) {
+        const int64_t rel = static_cast<int64_t>(epilogue_word) - static_cast<int64_t>(patch_w);
+        if (rel < kImm26Min || rel > kImm26Max) return 0u;
+        const u32 imm26 = static_cast<u32>(rel) & 0x03FFFFFFu;
+        e.patchW32(patch_w, 0x14000000u | imm26);
     }
 
     if (needs_spill) {

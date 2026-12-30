@@ -305,6 +305,22 @@ private:
     static constexpr usize kMaxL2Chunks    = 1024u; // Up to 1,048,576 L2 nodes
     static constexpr usize kMaxSnapChunks  = 256u;  // Up to 262,144 snapshots
 
+    // Generation-tagged SnapshotId layout: [31..18] = 14-bit generation (1..kSnapGenMax),
+    // [17..0] = 18-bit slot index (0..262,143). Never collides with kCowInvalidId (0xFFFFFFFFu).
+    static constexpr u32 kSnapSlotBits = 18u;
+    static constexpr u32 kSnapSlotMask = (1u << kSnapSlotBits) - 1u;
+    static constexpr u32 kSnapGenBits  = 32u - kSnapSlotBits;
+    static constexpr u32 kSnapGenMax   = (1u << kSnapGenBits) - 2u;
+
+    static constexpr u32 snapSlotIndex(SnapshotId id) noexcept { return id & kSnapSlotMask; }
+    static constexpr u32 snapGenTag(SnapshotId id) noexcept    { return id >> kSnapSlotBits; }
+    static constexpr SnapshotId makeSnapshotId(u32 slot, u32 gen) noexcept {
+        return (gen << kSnapSlotBits) | (slot & kSnapSlotMask);
+    }
+    static constexpr u32 nextSnapGen(u32 gen) noexcept {
+        return (gen >= kSnapGenMax) ? 1u : (gen + 1u);
+    }
+
     struct PageMeta {
         u64 leaf_xxh3  = 0u;
         u32 epoch_tick = 0u;
@@ -327,6 +343,7 @@ private:
         u32                      num_pages              = 0u;
         u32                      num_l2                 = 0u;
         u32                      dirty_count            = 0u;
+        std::atomic<u32>         generation{1u};
         std::atomic<u32>         handle_alive{0u};
         std::atomic<u32>         ref_count{0u};
         u32                      inline_owned_pages_cnt = 0u;

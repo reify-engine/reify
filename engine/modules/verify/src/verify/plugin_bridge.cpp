@@ -30,7 +30,22 @@ inline void* osDlOpen(const char* path) {
     return static_cast<void*>(::LoadLibraryA(path));
 #else
     ::dlerror();
-    return ::dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!path || path[0] == '\0') return nullptr;
+    std::string resolved(path);
+    {
+        std::error_code ec;
+        const std::filesystem::path p(path);
+        const bool has_sep = (resolved.find('/') != std::string::npos || resolved.find('\\') != std::string::npos);
+        if (has_sep || std::filesystem::exists(p, ec)) {
+            const std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
+            if (!ec) {
+                std::error_code ec2;
+                const std::filesystem::path can_p = std::filesystem::weakly_canonical(abs_p, ec2);
+                resolved = (!ec2 && !can_p.empty()) ? can_p.string() : abs_p.string();
+            }
+        }
+    }
+    return ::dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
 }
 
@@ -1500,6 +1515,11 @@ static void bindV1UpToV3Slot(const AeGameV1* v1,
     out_v3      = &sl.api_v3;
     out_spec_v3 = s3;
     out_align   = eff_align;
+}
+
+void* GamePlugin::lookupSymbol(const char* name) const noexcept {
+    if (!handle_ || !name || name[0] == '\0') return nullptr;
+    return osDlSym(handle_, name);
 }
 
 void GamePlugin::loadInternal(const std::string& open_path, const std::string& label) {

@@ -1,5 +1,5 @@
 /* Single canonical C ABI header for legacy rules plugins (AE_RULES_ABI == 1).
- * Shared identically by legacy rule plugins (e.g. tests/toy/toy.cpp),
+ * Shared identically by engine/session/rules.h, legacy rule plugins (e.g. tests/toy/toy.cpp),
  * and engine/modules/core/src/abi/rules_v2_adapter.cpp so all function pointer types match
  * strictly under C/C++ and Clang UBSan (-fsanitize=function). */
 #pragma once

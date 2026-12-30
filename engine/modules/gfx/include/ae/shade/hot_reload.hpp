@@ -1,20 +1,74 @@
 #pragma once
-// ae::shade — Deterministic In-Process GPU Shader Hot-Reload Engine (P0-06 hardened)
+// ae::shade — Deterministic In-Process GPU Shader Hot-Reload Engine
 // - Full transitive #include dependency tree resolution with normalized sorted paths + SHA-256 byte hashes
 // - Compiler version + fixed optimization profile + sorted macros embedded in cache key
 // - Static SPIR-V analyzer + VkPipelineCache live PSO swapper
-// - Frame-fence / in-flight deferred PSO retirement queue (NEVER destroys an in-flight VkPipeline immediately!)
+// - Frame-fenced deferred PSO retirement queue (never destroys an in-flight VkPipeline immediately)
+// - Public header is decoupled from <shaderc/shaderc.hpp> via PIMPL so external SDK consumers can
+//   include this header without shaderc installed.
 
-#include "ae/gfx/rhi_vulkan.hpp"
-#include <shaderc/shaderc.hpp>
+#if defined(__has_include) && __has_include(<vulkan/vulkan.h>)
+#  define AE_SHADE_HAS_VULKAN 1
+#  include "ae/gfx/rhi_vulkan.hpp"
+#else
+#  define AE_SHADE_HAS_VULKAN 0
+#endif
+
+#if !defined(SHADERC_SHADERC_H_)
+typedef enum {
+    shaderc_vertex_shader          = 0,
+    shaderc_fragment_shader        = 1,
+    shaderc_compute_shader         = 2,
+    shaderc_geometry_shader        = 3,
+    shaderc_tess_control_shader    = 4,
+    shaderc_tess_evaluation_shader = 5,
+    shaderc_glsl_vertex_shader          = shaderc_vertex_shader,
+    shaderc_glsl_fragment_shader        = shaderc_fragment_shader,
+    shaderc_glsl_compute_shader         = shaderc_compute_shader,
+    shaderc_glsl_geometry_shader        = shaderc_geometry_shader,
+    shaderc_glsl_tess_control_shader    = shaderc_tess_control_shader,
+    shaderc_glsl_tess_evaluation_shader = shaderc_tess_evaluation_shader
+} shaderc_shader_kind;
+
+enum {
+    shaderc_env_version_vulkan_1_0 = (1u << 22),
+    shaderc_env_version_vulkan_1_1 = ((1u << 22) | (1u << 12)),
+    shaderc_env_version_vulkan_1_2 = ((1u << 22) | (2u << 12)),
+    shaderc_env_version_vulkan_1_3 = ((1u << 22) | (3u << 12))
+};
+
+enum {
+    shaderc_spirv_version_1_0 = 0x010000u,
+    shaderc_spirv_version_1_1 = 0x010100u,
+    shaderc_spirv_version_1_2 = 0x010200u,
+    shaderc_spirv_version_1_3 = 0x010300u,
+    shaderc_spirv_version_1_4 = 0x010400u,
+    shaderc_spirv_version_1_5 = 0x010500u,
+    shaderc_spirv_version_1_6 = 0x010600u
+};
+#endif
+
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace ae::shade {
+
+enum class ShaderStage : uint32_t {
+    Vertex         = 0u,
+    Fragment       = 1u,
+    Compute        = 2u,
+    Geometry       = 3u,
+    TessControl    = 4u,
+    TessEvaluation = 5u,
+};
+
+inline constexpr uint32_t kVulkanEnvVersion1_3 = ((1u << 22) | (3u << 12));
+inline constexpr uint32_t kSpirvVersion1_6     = 0x010600u;
 
 enum class ShaderOptProfile : uint8_t {
     Performance = 0, // Fixed production & verification default (guarantees preview == live bit-identity)
@@ -27,8 +81,8 @@ inline const char* opt_profile_name(ShaderOptProfile p) noexcept {
 
 struct ShaderCompileConfig {
     ShaderOptProfile opt_profile = ShaderOptProfile::Performance;
-    uint32_t vulkan_env_version  = shaderc_env_version_vulkan_1_3;
-    uint32_t spirv_version       = shaderc_spirv_version_1_6;
+    uint32_t vulkan_env_version  = kVulkanEnvVersion1_3;
+    uint32_t spirv_version       = kSpirvVersion1_6;
     std::map<std::string, std::string> macros; // Lexicographically sorted macro defs
 };
 
@@ -84,6 +138,7 @@ struct HotSwapResult {
     std::string                         error_message;
 };
 
+#if AE_SHADE_HAS_VULKAN
 // Frame-fenced deferred retirement queue for VkPipeline objects replaced during live hot-reload.
 class DeferredPipelineQueue {
 public:
@@ -144,11 +199,17 @@ private:
     uint64_t          total_retired_ = 0;
     uint64_t          total_destroyed_ = 0;
 };
+#endif // AE_SHADE_HAS_VULKAN
 
 class ShaderHotReloader {
 public:
     explicit ShaderHotReloader(std::string include_dir, ShaderCompileConfig cfg = {});
-    ~ShaderHotReloader() = default;
+    ~ShaderHotReloader();
+
+    ShaderHotReloader(const ShaderHotReloader&) = delete;
+    ShaderHotReloader& operator=(const ShaderHotReloader&) = delete;
+    ShaderHotReloader(ShaderHotReloader&&) noexcept;
+    ShaderHotReloader& operator=(ShaderHotReloader&&) noexcept;
 
     // Fixed compile config (changing opt profile / macros changes compiler_fingerprint & cache key)
     const ShaderCompileConfig& config() const noexcept { return config_; }
@@ -161,9 +222,17 @@ public:
     // Compile GLSL source in-process to Vulkan SPIR-V with full transitive #include content SHA-256 caching.
     CompileResult compile_glsl(const std::string& virtual_name,
                                const std::string& glsl_source,
-                               shaderc_shader_kind kind,
+                               uint32_t kind,
                                bool bypass_cache = false);
 
+    CompileResult compile_glsl(const std::string& virtual_name,
+                               const std::string& glsl_source,
+                               ShaderStage stage,
+                               bool bypass_cache = false) {
+        return compile_glsl(virtual_name, glsl_source, static_cast<uint32_t>(stage), bypass_cache);
+    }
+
+#if AE_SHADE_HAS_VULKAN
     // Compile + verify + build VkPipeline using VkPipelineCache + atomic swap into *active_pipe.
     // Old pipeline is queued into DeferredPipelineQueue (NEVER destroyed immediately!).
     // On failure, *active_pipe remains untouched (zero-downtime rollback!).
@@ -185,6 +254,7 @@ public:
         return retirement_queue_.flush_all(dev);
     }
     const DeferredPipelineQueue& retirement_queue() const noexcept { return retirement_queue_; }
+#endif // AE_SHADE_HAS_VULKAN
 
     size_t cache_size() const noexcept { return spv_cache_.size(); }
     std::string compiler_fingerprint() const;
@@ -201,12 +271,15 @@ private:
                                     std::map<std::string, TransitiveIncludeEntry>& out_sorted,
                                     std::string& out_err) const;
 
+    struct Impl;
     std::string include_dir_;
     ShaderCompileConfig config_;
-    shaderc::Compiler compiler_;
+    std::unique_ptr<Impl> impl_;
     std::unordered_map<std::string, std::string> include_cache_;
     std::unordered_map<std::string, std::vector<uint32_t>> spv_cache_;
+#if AE_SHADE_HAS_VULKAN
     DeferredPipelineQueue retirement_queue_;
+#endif
 };
 
 } // namespace ae::shade

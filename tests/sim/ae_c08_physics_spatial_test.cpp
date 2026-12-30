@@ -16,7 +16,6 @@
 #include "ae/core/prng.hpp"
 #include "ae/core/thread_pool.hpp"
 #include "ae/sim/spatial.hpp"
-#include <cstdlib>
 
 #ifndef AE_C08_SPATIAL_HASH_ONLY
 #include "ae/physics/nav_world.hpp"
@@ -528,7 +527,7 @@ bool run_gate1_jolt_rollback_and_nav_hash() {
                               (hits[0].hit_y > hits[1].hit_y && hits[1].hit_y > hits[2].hit_y);
     }
 
-    const bool speedup_ok = (kIsSanitizedBuild || std::getenv("REIFY_RELAX_TIMING_GATES")) ? (speedup >= 1.0) : (speedup >= 3.0);
+    const bool speedup_ok = kIsSanitizedBuild ? (speedup >= 1.5) : (speedup >= 3.0);
     std::printf("[Gate1] bodies=%u snap_bytes=%zu legacy_avg=%.4fms fast_1pass_avg=%.4fms speedup=%.2fx "
                 "bit_exact=%d fail_closed=(flip:%d trunc:%d extra:%d bound_nav:%d nav_mesh:%d) vert_support=%d\n",
                 kDynBodies, snap40.size_bytes(), legacy_avg_ms, fast_avg_ms, speedup,
@@ -703,7 +702,7 @@ int main() {
                                (s1.los_clear_count == s8.los_clear_count);
     const bool overlap_reduced = (s8.initial_overlaps >= 1000u) &&
                                  (s8.final_overlaps * 4u <= s8.initial_overlaps);
-    const bool perf_ok = (kIsSanitizedBuild || std::getenv("REIFY_RELAX_TIMING_GATES"))
+    const bool perf_ok = kIsSanitizedBuild
                              ? (s8.avg_tick_ms <= 25.0)
                              : (s8.avg_tick_ms <= 1.00 && s8.p95_tick_ms <= 1.00);
     const bool g3 = s1.ok && mt_sha_parity && overlap_reduced && perf_ok;

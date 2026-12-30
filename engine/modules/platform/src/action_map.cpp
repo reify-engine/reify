@@ -15,11 +15,22 @@ int64_t detRoundScaled(float v, int32_t scale) noexcept {
                            : static_cast<int64_t>(scaled - 0.5);
 }
 
+std::string canonicalButtonName(std::string_view name) {
+    if (name == "LeftShift" || name == "LShift") return "Shift";
+    if (name == "RightShift")                    return "RShift";
+    if (name == "LeftCtrl"  || name == "LCtrl")  return "Ctrl";
+    if (name == "RightCtrl")                     return "RCtrl";
+    if (name == "LeftAlt"   || name == "LAlt")   return "Alt";
+    if (name == "RightAlt")                      return "RAlt";
+    return std::string(name);
+}
+
 } // namespace
 
 void AeActionMap::clear() {
     buttons_.clear();
     axes_.clear();
+    heldButtons_.clear();
     hasTextCommit_ = false;
     textCommitAction_ = 0u;
     textCommitSource_ = 0u;
@@ -33,6 +44,7 @@ void AeActionMap::clear() {
 }
 
 void AeActionMap::bindButton(AeActionBinding binding) {
+    binding.buttonName = canonicalButtonName(binding.buttonName);
     buttons_.push_back(std::move(binding));
 }
 
@@ -79,7 +91,7 @@ uint32_t AeActionMap::translate(const Happen& h,
                                 ActionTranslateReport* outReport,
                                 bool windowFocused) const {
     uint32_t emitted = 0u;
-    const bool effectiveFocused = windowFocused;
+    const bool effectiveFocused = h.windowFocused && windowFocused;
 
     auto finishReport = [&](ActionTranslateDisposition disp, uint32_t matchedAction,
                             uint32_t firstCmd, bool allowIme) {
@@ -92,6 +104,12 @@ uint32_t AeActionMap::translate(const Happen& h,
         outReport->allowDuringIme  = allowIme;
         outReport->windowFocused   = effectiveFocused;
     };
+
+    if (h.kind == Happen::Blur) {
+        heldButtons_.clear();
+        finishReport(ActionTranslateDisposition::IgnoredEventKind, 0u, 0u, false);
+        return 0u;
+    }
 
     const bool isInputKind = (h.kind == Happen::Button || h.kind == Happen::Stick ||
                               h.kind == Happen::Point || h.kind == Happen::Wheel ||
@@ -119,8 +137,19 @@ uint32_t AeActionMap::translate(const Happen& h,
         uint32_t emittedFirstCmd  = 0u;
         bool emittedAllowIme      = false;
 
+        const std::string canonName = canonicalButtonName(h.name);
+
+        // Update live held-button set for deterministic stateful directional axis recomputation.
+        if (h.down) {
+            if (std::find(heldButtons_.begin(), heldButtons_.end(), canonName) == heldButtons_.end()) {
+                heldButtons_.push_back(canonName);
+            }
+        } else {
+            heldButtons_.erase(std::remove(heldButtons_.begin(), heldButtons_.end(), canonName), heldButtons_.end());
+        }
+
         for (const auto& b : buttons_) {
-            if (b.buttonName != h.name) continue;
+            if (b.buttonName != canonName) continue;
             // IME collision guard: block game shortcut presses while IME text input is active.
             if (h.imeActive && !b.allowDuringIme && h.down) {
                 blockedByIme = true;
@@ -149,6 +178,22 @@ uint32_t AeActionMap::translate(const Happen& h,
             ev.flags      = h.down ? 1u : 0u;
             const int64_t* vals = h.down ? b.pressValues : b.releaseValues;
             for (int i = 0; i < 4; ++i) ev.v[i] = vals[i];
+            if (b.axisGroupId != 0u) {
+                int64_t sumX = 0;
+                int64_t sumY = 0;
+                for (const auto& other : buttons_) {
+                    if (other.axisGroupId != b.axisGroupId) continue;
+                    if (std::find(heldButtons_.begin(), heldButtons_.end(), other.buttonName) != heldButtons_.end()) {
+                        sumX += other.pressValues[0];
+                        sumY += other.pressValues[1];
+                    }
+                }
+                ev.v[0] = std::clamp<int64_t>(sumX, -1, 1);
+                ev.v[1] = std::clamp<int64_t>(sumY, -1, 1);
+            }
+            if (b.keyCodeTag != 0 && ev.v[2] == 0) {
+                ev.v[2] = b.keyCodeTag;
+            }
             if (h.x >= 0.0f && h.y >= 0.0f) {
                 // Mouse click normalized coords in milli-units on v[2], v[3] if default 0
                 if (ev.v[2] == 0 && ev.v[3] == 0) {
@@ -213,9 +258,9 @@ uint32_t AeActionMap::translate(const Happen& h,
             ev.source     = pointerMotionSource_;
             ev.command_id = ioNextCommandId++;
             ev.action     = pointerMotionAction_;
-            ev.flags      = 8u; // Pointer motion update
-            ev.v[0]       = 0;
-            ev.v[1]       = 0;
+            ev.flags      = h.relativeMouse ? (8u | 32u) : 8u; // Pointer motion (bit 5 = relative mode)
+            ev.v[0]       = detRoundScaled(h.relX, 1000);
+            ev.v[1]       = detRoundScaled(h.relY, 1000);
             ev.v[2]       = (h.x >= 0.0f) ? detRoundScaled(h.x, 1000) : 0;
             ev.v[3]       = (h.y >= 0.0f) ? detRoundScaled(h.y, 1000) : 0;
             outEvents.push_back(ev);

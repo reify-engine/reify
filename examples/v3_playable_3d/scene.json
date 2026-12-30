@@ -1,0 +1,94 @@
+{
+  "schema": "reify.scene_manifest/1",
+  "atmosphere": {
+    "sky_zenith": [0.16, 0.30, 0.56],
+    "sky_horizon": [0.64, 0.74, 0.86],
+    "ambient_sky": [0.24, 0.32, 0.44],
+    "ambient_ground": [0.14, 0.13, 0.12],
+    "fog_color": [0.52, 0.62, 0.74],
+    "fog_density": 0.008,
+    "exposure": 1.15
+  },
+  "materials": [
+    {
+      "id": 0,
+      "name": "player_armor",
+      "base_color_factor": [0.16, 0.58, 0.94, 1.0],
+      "metallic": 0.32,
+      "roughness": 0.34
+    },
+    {
+      "id": 1,
+      "name": "arena_floor",
+      "base_color_factor": [0.30, 0.34, 0.40, 1.0],
+      "metallic": 0.05,
+      "roughness": 0.76
+    },
+    {
+      "id": 2,
+      "name": "destructible_barrier",
+      "base_color_factor": [0.78, 0.44, 0.24, 1.0],
+      "metallic": 0.08,
+      "roughness": 0.66
+    },
+    {
+      "id": 3,
+      "name": "physics_projectile",
+      "base_color_factor": [0.98, 0.78, 0.16, 1.0],
+      "metallic": 0.50,
+      "roughness": 0.22,
+      "emissive_factor": [0.45, 0.28, 0.04]
+    },
+    {
+      "id": 4,
+      "name": "pursuer_armor",
+      "base_color_factor": [0.90, 0.24, 0.22, 1.0],
+      "metallic": 0.34,
+      "roughness": 0.36
+    },
+    {
+      "id": 5,
+      "name": "arena_wall",
+      "base_color_factor": [0.48, 0.52, 0.58, 1.0],
+      "metallic": 0.06,
+      "roughness": 0.70
+    }
+  ],
+  "meshes": [
+    {
+      "id": 0,
+      "source": "glb",
+      "path": "actor_rig8.glb",
+      "skinned": true,
+      "import_embedded_materials": false,
+      "default_material_id": 0
+    },
+    {
+      "id": 1,
+      "source": "procedural",
+      "preset": "plane",
+      "size": [16.0, 0.1, 12.0],
+      "default_material_id": 1
+    },
+    {
+      "id": 2,
+      "source": "procedural",
+      "preset": "box",
+      "size": [1.0, 1.0, 1.0],
+      "default_material_id": 2
+    },
+    {
+      "id": 3,
+      "source": "procedural",
+      "preset": "unit_cube",
+      "default_material_id": 3
+    },
+    {
+      "id": 4,
+      "source": "procedural",
+      "preset": "box",
+      "size": [0.1, 0.1, 0.1],
+      "default_material_id": 2
+    }
+  ]
+}

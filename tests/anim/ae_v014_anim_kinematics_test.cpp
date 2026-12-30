@@ -877,6 +877,78 @@ void testPhaseSocketAndDiagnostics(DetSha256& outSubSha, DetSha256& outAllSha) {
                 cleanDiag.max_socket_gap_mm, cleanDiag.max_frame_snap_m_per_tick, cleanDiag.max_angular_snap_rad_per_tick);
 }
 
+// =============================================================================
+// Test 5: MotionClip Huge/NaN timeSec & solveTwoBoneIk6Dof Descendant Propagation
+// =============================================================================
+void testKinematicsHardeningRegressions() {
+    // 5a. MotionClip::sampleRoot & samplePose huge / non-finite timeSec (0 UBSan float-cast-overflow)
+    {
+        MotionClip clip{};
+        clip.durationSec = 1.0f;
+        clip.boneCount   = 2u;
+        clip.looping     = true;
+        clip.rootTrack.push_back({0.0f, {0.0f, 0.0f, 0.0f}, 0.0f});
+        clip.rootTrack.push_back({1.0f, {0.0f, 0.0f, 2.0f}, 0.5f});
+        MotionClipKeyframe kf0{}, kf1{};
+        kf0.timeSec = 0.0f; kf0.pose.count = 2u;
+        kf1.timeSec = 1.0f; kf1.pose.count = 2u;
+        clip.keyframes.push_back(kf0);
+        clip.keyframes.push_back(kf1);
+
+        const float bad_times[] = {
+            1e20f, -1e20f, 1e35f,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity()
+        };
+        for (float t : bad_times) {
+            const RootMotionSample rs = clip.sampleRoot(t);
+            check(std::isfinite(rs.position.x) && std::isfinite(rs.position.y) &&
+                  std::isfinite(rs.position.z) && std::isfinite(rs.yawRad),
+                  "MotionClip::sampleRoot must handle huge/non-finite timeSec without float-cast-overflow");
+            Pose64 outP{};
+            clip.samplePose(t, outP);
+            check(outP.count == 2u && std::isfinite(outP.local[0].t.x),
+                  "MotionClip::samplePose must handle huge/non-finite timeSec cleanly");
+        }
+    }
+
+    // 5b. solveTwoBoneIk6Dof (RigTopology64 overload) propagates FK to descendant socket bone!
+    {
+        RigTopology64 rig{};
+        rig.count = 4u;
+        rig.parent[0] = -1;
+        rig.parent[1] = 0;
+        rig.parent[2] = 1;
+        rig.parent[3] = 2;
+        rig.bindLocalPos[0] = {0.0f, 0.0f, 0.0f};
+        rig.bindLocalPos[1] = {0.0f, 0.4f, 0.0f};
+        rig.bindLocalPos[2] = {0.0f, 0.4f, 0.0f};
+        rig.bindLocalPos[3] = {0.0f, 0.25f, 0.0f}; // Child socket under tip bone 2
+        rig.finalizeHierarchy();
+
+        Pose64 local{};
+        rig.makeBindPose(local);
+        WorldPose64 world{};
+        rig.computeFK(local, world, false, false);
+
+        const RigidTransform target{{0.30f, 0.45f, 0.10f}, Quat::fromAxisAngle({0.0f, 0.0f, 1.0f}, -0.8f)};
+        const auto ikRes = solveTwoBoneIk6Dof(
+            rig, local, world,
+            0, 1, 2,
+            target, {0.0f, 0.0f, 1.0f}, 0.0f,
+            nullptr, nullptr, nullptr, true, 0.0f, false);
+        check(!ikRes.degenerateInput && ikRes.targetReachable, "4-bone chain 6-DOF IK must solve cleanly");
+
+        // Compare world.pos[3] directly from solveTwoBoneIk6Dof against a fresh full computeFK!
+        WorldPose64 refWorld{};
+        rig.computeFK(local, refWorld, false, false);
+        const Vec3 diff = world.pos[3] - refWorld.pos[3];
+        const float err = detSqrt(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
+        check(err < 1e-5f, "solveTwoBoneIk6Dof must immediately update descendant bone world transforms");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -886,6 +958,7 @@ int main() {
     testSwingTwistLimits(shaSwingTwist, shaCombined);
     testTwoBoneIk6Dof(shaIk6Dof, shaCombined);
     testPhaseSocketAndDiagnostics(shaPhaseDiag, shaCombined);
+    testKinematicsHardeningRegressions();
 
     char hexRetarget[65]{}, hexSwingTwist[65]{}, hexIk6Dof[65]{}, hexPhaseDiag[65]{}, hexCombined[65]{};
     shaRetarget.finalizeHex(hexRetarget);

@@ -5,7 +5,9 @@
 // - Stage B: T2/T3 GPU culling bitmask + single-pass hardware raster occlusion probe (`why_invisible_probe.frag`).
 
 #include "ae/gfx/why_invisible.hpp"
+#if !defined(__APPLE__)
 #include "ae/gfx/t1_renderer.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -92,6 +94,7 @@ bool parse_u32_strict(const std::string& s, uint32_t& out) noexcept {
     return true;
 }
 
+#if !defined(__APPLE__)
 void decode_scene_packed_to_draw(const InspectCapture& cap,
                                  uint32_t packed_id,
                                  uint32_t& out_entity_id,
@@ -287,6 +290,7 @@ void collect_hiz_projected_occluders(const InspectCapture& cap,
         out_occ.push_back(e);
     }
 }
+#endif // !defined(__APPLE__)
 
 } // namespace
 
@@ -448,6 +452,7 @@ std::string WhyInvisibleReport::to_json(bool pretty) const {
     return oss.str();
 }
 
+#if !defined(__APPLE__)
 bool T1Renderer::run_why_invisible_probe(
     const std::vector<uint32_t>& draw_indices,
     std::vector<WhyProbeResultGpu>& out_results) {
@@ -864,11 +869,50 @@ WhyInvisibleReport T1Renderer::query_why_invisible(
     }
 
     // Stage A — 6-Plane Vulkan Y-down Reversed-Z Frustum Audit
+    // For skinned actors, recompute world bounds from the actual GPU-deformed vertices so
+    // off-screen translations applied via `ae_rig_pose_v1` are classified as OUT_OF_FRUSTUM.
     static constexpr const char* kPlaneNames[6] = {"LEFT", "RIGHT", "TOP", "BOTTOM", "FAR", "NEAR"};
-    const float cx = e.world_bound_center[0];
-    const float cy = e.world_bound_center[1];
-    const float cz = e.world_bound_center[2];
-    const float r  = e.world_bound_radius;
+    float cx = e.world_bound_center[0];
+    float cy = e.world_bound_center[1];
+    float cz = e.world_bound_center[2];
+    float r  = e.world_bound_radius;
+    if (e.is_skinned && e.mesh_id < meshes_.size()) {
+        std::vector<ReifyVertex> deformed;
+        if (readback_skinned_vertices(e.mesh_id, deformed) && !deformed.empty()) {
+            const float* m = e.model_mat;
+            float mn[3] = { 1e30f,  1e30f,  1e30f};
+            float mx[3] = {-1e30f, -1e30f, -1e30f};
+            bool any_fin = false;
+            for (const auto& v : deformed) {
+                const float wx = m[0] * v.pos[0] + m[4] * v.pos[1] + m[8]  * v.pos[2] + m[12];
+                const float wy = m[1] * v.pos[0] + m[5] * v.pos[1] + m[9]  * v.pos[2] + m[13];
+                const float wz = m[2] * v.pos[0] + m[6] * v.pos[1] + m[10] * v.pos[2] + m[14];
+                if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+                any_fin = true;
+                mn[0] = std::min(mn[0], wx); mx[0] = std::max(mx[0], wx);
+                mn[1] = std::min(mn[1], wy); mx[1] = std::max(mx[1], wy);
+                mn[2] = std::min(mn[2], wz); mx[2] = std::max(mx[2], wz);
+            }
+            if (any_fin) {
+                cx = 0.5f * (mn[0] + mx[0]);
+                cy = 0.5f * (mn[1] + mx[1]);
+                cz = 0.5f * (mn[2] + mx[2]);
+                float r2 = 0.0f;
+                for (const auto& v : deformed) {
+                    const float wx = m[0] * v.pos[0] + m[4] * v.pos[1] + m[8]  * v.pos[2] + m[12];
+                    const float wy = m[1] * v.pos[0] + m[5] * v.pos[1] + m[9]  * v.pos[2] + m[13];
+                    const float wz = m[2] * v.pos[0] + m[6] * v.pos[1] + m[10] * v.pos[2] + m[14];
+                    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+                    const float dx = wx - cx, dy = wy - cy, dz = wz - cz;
+                    r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
+                }
+                r = std::max(std::sqrt(r2), 0.05f);
+                rep.world_pos_m[0] = cx;
+                rep.world_pos_m[1] = cy;
+                rep.world_pos_m[2] = cz;
+            }
+        }
+    }
 
     float worst_signed = 0.0f;
     for (int p = 0; p < 6; ++p) {
@@ -1020,5 +1064,6 @@ WhyInvisibleReport T1Renderer::query_why_invisible(
     rep.summary = "Target produced zero visible pixels in the final scene ID buffer.";
     return rep;
 }
+#endif // !defined(__APPLE__)
 
 } // namespace ae::gfx

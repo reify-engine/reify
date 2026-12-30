@@ -455,7 +455,7 @@ int main(int argc, char** argv) {
         tierATps = j.at("timing").at("tier_a_ticks_per_sec").asDouble();
         std::cout << "[C14][METRIC] Tier-A 10,000-tick headless throughput = "
                   << std::fixed << std::setprecision(1) << tierATps << " ticks/s (0 FP)\n";
-        if (!std::getenv("REIFY_RELAX_TIMING_GATES")) require(tierATps >= 30000.0,
+        require(tierATps >= 30000.0,
                 "Tier-A CPU throughput below 30,000 ticks/s: " + std::to_string(tierATps));
     }
 
@@ -676,7 +676,7 @@ int main(int argc, char** argv) {
                   << " elapsed_ms=" << std::fixed << std::setprecision(2) << elapsed8Ms
                   << " states/s=" << j8.at("states_per_sec").asDouble() << "\n";
 
-        if (!std::getenv("REIFY_RELAX_TIMING_GATES")) require(elapsed8Ms <= 5000.0, "reify explore 8T exceeded 5.0 s budget: " + std::to_string(elapsed8Ms));
+        require(elapsed8Ms <= 5000.0, "reify explore 8T exceeded 5.0 s budget: " + std::to_string(elapsed8Ms));
         require(uniq8 >= 10000, "Expected >= 10,000 unique states, got " + std::to_string(uniq8));
         require(pruned8 >= 50000, "Expected heavy duplicate pruning (>= 50,000), got " + std::to_string(pruned8));
         require(j8.at("found_invariant_violation").asBool(), "Missing INVARIANT_VIOLATION");

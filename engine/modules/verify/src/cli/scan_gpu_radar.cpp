@@ -846,6 +846,8 @@ bool runTemporalScanGpuMicrobursts(const GamePlugin& plugin,
 
     ae::gfx::T1FrameRecorder rec;
     const AeFrameRecorderV3 rec_tbl = rec.make_v3_table();
+    const ProbedRigPoseV1 probed_rig = probeRigPoseV1FromSymbol(plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+    SkinnedMeshSlotPool slot_pool;
     ae::core::CanonicalStepOutputV3 step_out{};
     const ScanThresholds& th = cpu_opts.thresholds;
     const uint64_t last_needed = *needed_ticks.rbegin();
@@ -881,13 +883,15 @@ bool runTemporalScanGpuMicrobursts(const GamePlugin& plugin,
                 dev.shutdown();
                 return false;
             }
-            if (has_manifest) {
-                std::string pose_err;
-                (void)applyManifestSkinPosesToRecorder(
-                    bind_res, rec, tick, io_summary.tick_hz, "", false, 0.0f, nullptr, false, &pose_err);
-                if (!pose_err.empty()) {
-                    io_summary.error_message = "Tier-B skinned pose sampling failed at tick " +
-                                               std::to_string(tick) + ": " + pose_err;
+            if (has_manifest || probed_rig.present) {
+                const auto rrep = applyUnifiedRigPosesToVulkanRecorder(
+                    bind_res, renderer, slot_pool, rec,
+                    probed_rig.present ? &probed_rig : nullptr,
+                    stepper.state(), stepper.prevState(), 1.0, tick, io_summary.tick_hz,
+                    "", false, 0.0f, nullptr, false);
+                if (!rrep.ok) {
+                    io_summary.error_message = "Tier-B rig pose apply failed at tick " +
+                                               std::to_string(tick) + ": " + rrep.error_message;
                     radar.shutdown();
                     renderer.shutdown();
                     dev.shutdown();

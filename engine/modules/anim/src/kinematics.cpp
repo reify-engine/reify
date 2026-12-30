@@ -634,6 +634,50 @@ TwoBoneIk6DofResult solveTwoBoneIk6Dof(
     worldPose.pos[static_cast<uint32_t>(tipBone)]    = res.tipWorldPos;
     worldPose.rot[static_cast<uint32_t>(tipBone)]    = res.tipWorldRot;
     worldPose.scale[static_cast<uint32_t>(tipBone)]  = tipWorldScale;
+
+    // Recompute global transforms for all descendant bones of {rootBone, midBone, tipBone}
+    // in topological order so child sockets/hands/weapons never lag at stale coordinates.
+    bool dirty[ae::motion::kMaxBones]{};
+    bool updated[ae::motion::kMaxBones]{};
+    dirty[static_cast<uint32_t>(rootBone)]   = true;
+    dirty[static_cast<uint32_t>(midBone)]    = true;
+    dirty[static_cast<uint32_t>(tipBone)]    = true;
+    updated[static_cast<uint32_t>(rootBone)] = true;
+    updated[static_cast<uint32_t>(midBone)]  = true;
+    updated[static_cast<uint32_t>(tipBone)]  = true;
+
+    for (uint32_t pass = 0u; pass < rig.count; ++pass) {
+        bool changed = false;
+        for (uint32_t i = 0u; i < rig.count; ++i) {
+            if (dirty[i]) continue;
+            const int16_t par = rig.parent[i];
+            if (par >= 0 && static_cast<uint32_t>(par) < rig.count &&
+                dirty[static_cast<uint32_t>(par)]) {
+                dirty[i] = true;
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (uint32_t pass = 0u; pass < rig.count; ++pass) {
+        bool progressed = false;
+        for (uint32_t i = 0u; i < rig.count; ++i) {
+            if (!dirty[i] || updated[i]) continue;
+            const int16_t par = rig.parent[i];
+            if (par < 0 || static_cast<uint32_t>(par) >= rig.count) continue;
+            const uint32_t p = static_cast<uint32_t>(par);
+            if (!updated[p]) continue;
+            const float ls = sanitizeScale(localPose.local[i].s);
+            const float ps = sanitizeScale(worldPose.scale[p]);
+            worldPose.scale[i] = ps * ls;
+            worldPose.rot[i]   = sanitizeQuat(worldPose.rot[p] * localPose.local[i].r);
+            worldPose.pos[i]   = worldPose.pos[p] + worldPose.rot[p].rotate(localPose.local[i].t * ps);
+            updated[i] = true;
+            progressed = true;
+        }
+        if (!progressed) break;
+    }
     return res;
 }
 
@@ -674,10 +718,22 @@ RootMotionSample MotionClip::sampleRoot(float timeSec) const noexcept {
 
     float t = out.timeSec;
     int32_t cycles = 0;
-    if (looping && durationSec > 1e-6f) {
-        const float cycF = detFloor(t / durationSec);
-        cycles = static_cast<int32_t>(cycF);
-        t = t - cycF * durationSec;
+    if (looping && isFiniteF32(durationSec) && durationSec > 1e-6f) {
+        const double durD = static_cast<double>(durationSec);
+        const double ratio = static_cast<double>(t) / durD;
+        constexpr double kMaxSafeCycles = 2147483520.0; // strictly inside int32_t range
+        if (std::isfinite(ratio) && ratio >= -kMaxSafeCycles && ratio <= kMaxSafeCycles) {
+            int64_t qi = static_cast<int64_t>(ratio);
+            if (static_cast<double>(qi) > ratio) --qi;
+            cycles = static_cast<int32_t>(qi);
+            t = static_cast<float>(static_cast<double>(t) - static_cast<double>(qi) * durD);
+            if (!isFiniteF32(t) || t < 0.0f) t = 0.0f;
+            if (t > durationSec) t = durationSec;
+        } else {
+            cycles = (ratio < 0.0) ? static_cast<int32_t>(-kMaxSafeCycles)
+                                   : static_cast<int32_t>(kMaxSafeCycles);
+            t = 0.0f;
+        }
     } else {
         t = clampf(t, rootTrack.front().timeSec, rootTrack.back().timeSec);
     }
@@ -735,9 +791,19 @@ void MotionClip::samplePose(float timeSec, ae::motion::Pose64& outPose) const no
     }
 
     float t = sanitizeFloat(timeSec, 0.0f);
-    if (looping && durationSec > 1e-6f) {
-        const float cycF = detFloor(t / durationSec);
-        t = t - cycF * durationSec;
+    if (looping && isFiniteF32(durationSec) && durationSec > 1e-6f) {
+        const double durD = static_cast<double>(durationSec);
+        const double ratio = static_cast<double>(t) / durD;
+        constexpr double kMaxSafeCycles = 2147483520.0;
+        if (std::isfinite(ratio) && ratio >= -kMaxSafeCycles && ratio <= kMaxSafeCycles) {
+            int64_t qi = static_cast<int64_t>(ratio);
+            if (static_cast<double>(qi) > ratio) --qi;
+            t = static_cast<float>(static_cast<double>(t) - static_cast<double>(qi) * durD);
+            if (!isFiniteF32(t) || t < 0.0f) t = 0.0f;
+            if (t > durationSec) t = durationSec;
+        } else {
+            t = 0.0f;
+        }
     } else {
         t = clampf(t, keyframes.front().timeSec, keyframes.back().timeSec);
     }

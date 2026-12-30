@@ -20,10 +20,17 @@
 #include "ae/verify/scene_manifest.hpp"
 #include "ae/verify/scene_manifest_gfx.hpp"
 
+#include "ae/rig_pose_v1.h"
+
 #if defined(AE_CLI_HAS_GFX_INSPECT)
 #include "ae/gfx/rhi_vulkan.hpp"
 #include "ae/gfx/t1_renderer.hpp"
 #include "ae/gfx/t1_types.hpp"
+#define AE_VISION_SHEET_HAS_GFX 1
+#elif defined(AE_CLI_HAS_METAL_GFX)
+#include "ae/gfx/t1_metal.hpp"
+#include "ae/gfx/t1_types.hpp"
+#define AE_VISION_SHEET_HAS_GFX 1
 #endif
 
 #if defined(AE_CLI_HAS_ANIM)
@@ -95,10 +102,124 @@ void parseVisionTicksRange(const std::string& spec, uint64_t& out_start, uint64_
 
 namespace {
 
-#if defined(AE_CLI_HAS_GFX_INSPECT)
+#if defined(AE_VISION_SHEET_HAS_GFX)
 constexpr uint32_t kSheetW = 2048u;
 constexpr uint32_t kSheetH = 1024u;
 constexpr double   kPiD    = 3.14159265358979323846;
+
+#if defined(AE_CLI_HAS_GFX_INSPECT)
+using SheetRecorder = ae::gfx::T1FrameRecorder;
+using SheetViewSpec = ae::gfx::T1BatchedViewSpec;
+
+inline void computeSheetCameraMatricesExt(const AeFrameCameraV3& cam,
+                                          const ae::gfx::T1CameraProjection& proj,
+                                          float out_view[16], float out_proj[16],
+                                          float out_vp[16], float out_inv_vp[16]) {
+    ae::gfx::T1Renderer::compute_camera_matrices_ext(cam, proj, out_view, out_proj, out_vp, out_inv_vp);
+}
+#elif defined(AE_CLI_HAS_METAL_GFX)
+using SheetRecorder = ae::gfx::T1MetalFrameRecorder;
+
+struct SheetViewSpec {
+    AeFrameCameraV3            camera{};
+    ae::gfx::T1CameraProjection projection{};
+    uint32_t                   vp_x = 0u;
+    uint32_t                   vp_y = 0u;
+    uint32_t                   vp_w = 512u;
+    uint32_t                   vp_h = 512u;
+    uint32_t                   shade_mode = ae::gfx::T1_SHADE_MODE_PBR;
+    bool                       csm_enabled = true;
+    bool                       sscs_enabled = true;
+    const SheetRecorder*       scene_override = nullptr;
+};
+
+inline void computeSheetCameraMatricesExt(const AeFrameCameraV3& cam,
+                                          const ae::gfx::T1CameraProjection& proj,
+                                          float out_view[16], float out_proj[16],
+                                          float out_vp[16], float out_inv_vp[16]) {
+    ae::gfx::T1MetalRenderer::compute_camera_matrices_ext(cam, proj, out_view, out_proj, out_vp, out_inv_vp);
+}
+
+bool renderMetalBatchedViews(ae::gfx::T1MetalRenderer& renderer,
+                             const SheetRecorder& baseRec,
+                             const std::vector<SheetViewSpec>& views,
+                             ae::gfx::T1FrameStats& out_stats,
+                             ae::gfx::T1ReadbackData& out_rb) {
+    out_stats = ae::gfx::T1FrameStats{};
+    out_rb.width  = kSheetW;
+    out_rb.height = kSheetH;
+    const size_t totalPx = static_cast<size_t>(kSheetW) * static_cast<size_t>(kSheetH);
+    out_rb.rgba8.assign(totalPx * 4u, 0u);
+    out_rb.object_id.assign(totalPx, 0u);
+    out_rb.depth.assign(totalPx, 0.0f);
+    out_rb.shadow_mask.assign(totalPx, 1.0f);
+
+    for (const auto& vs : views) {
+        if (vs.vp_w == 0u || vs.vp_h == 0u) continue;
+        if (renderer.width() != vs.vp_w || renderer.height() != vs.vp_h) {
+            std::string rerr;
+            if (!renderer.resize(vs.vp_w, vs.vp_h, rerr)) {
+                return false;
+            }
+        }
+        const SheetRecorder& src = vs.scene_override ? *vs.scene_override : baseRec;
+        SheetRecorder trec;
+        trec.reset(vs.vp_w, vs.vp_h);
+        trec.set_atmosphere(src.atmosphere());
+        trec.set_time_sec(src.time_sec());
+        trec.set_projection(vs.projection);
+        trec.set_shade_mode(vs.shade_mode);
+        trec.set_csm_enabled(vs.csm_enabled);
+        trec.set_sscs_enabled(vs.sscs_enabled);
+
+        AeFrameCameraV3 cam = vs.camera;
+        cam.width  = vs.vp_w;
+        cam.height = vs.vp_h;
+        cam.aspect = static_cast<float>(vs.vp_w) / static_cast<float>(vs.vp_h);
+        AeFrameRecorderV3 tbl = trec.make_v3_table();
+        tbl.set_camera(&trec, &cam);
+        for (const auto& l : src.lights()) tbl.push_light(&trec, &l);
+        for (const auto& inst : src.instances()) tbl.push_instance_3d(&trec, &inst);
+        if (!src.curr_bones().empty()) {
+            trec.push_skin_pose(src.curr_bones().data(),
+                                src.prev_bones().empty() ? nullptr : src.prev_bones().data(),
+                                static_cast<uint32_t>(src.curr_bones().size()));
+        }
+        for (const auto& kv : src.morph_weights_map()) {
+            if (!kv.second.empty()) {
+                const auto pit = src.prev_morph_weights_map().find(kv.first);
+                const float* prevPtr = (pit != src.prev_morph_weights_map().end() &&
+                                        pit->second.size() == kv.second.size())
+                    ? pit->second.data()
+                    : nullptr;
+                trec.set_skinned_morph_weights(kv.first, kv.second.data(),
+                                               static_cast<uint32_t>(kv.second.size()),
+                                               prevPtr);
+            }
+        }
+
+        ae::gfx::T1FrameStats tstats{};
+        ae::gfx::T1ReadbackData trb{};
+        if (!renderer.render_frame(trec, /*request_readback=*/true, tstats, &trb)) {
+            out_stats = tstats;
+            return false;
+        }
+        out_stats.nan_inf_count += tstats.nan_inf_count;
+        out_stats.ledger = tstats.ledger;
+
+        const uint32_t cw = std::min(trb.width,  kSheetW - std::min(vs.vp_x, kSheetW));
+        const uint32_t ch = std::min(trb.height, kSheetH - std::min(vs.vp_y, kSheetH));
+        for (uint32_t ly = 0u; ly < ch; ++ly) {
+            const size_t srcRow = static_cast<size_t>(ly) * trb.width;
+            const size_t dstRow = static_cast<size_t>(vs.vp_y + ly) * kSheetW + vs.vp_x;
+            std::memcpy(out_rb.rgba8.data() + dstRow * 4u, trb.rgba8.data() + srcRow * 4u, static_cast<size_t>(cw) * 4u);
+            std::memcpy(out_rb.object_id.data() + dstRow, trb.object_id.data() + srcRow, static_cast<size_t>(cw) * sizeof(uint32_t));
+            std::memcpy(out_rb.depth.data() + dstRow, trb.depth.data() + srcRow, static_cast<size_t>(cw) * sizeof(float));
+        }
+    }
+    return true;
+}
+#endif
 
 double round4(double v) noexcept {
     if (!std::isfinite(v)) return 0.0;
@@ -111,6 +232,7 @@ std::string fmtFloat2(double v) {
     return std::string(buf);
 }
 
+#if defined(AE_CLI_HAS_GFX_INSPECT)
 fs::path resolveExePath(const std::string& argv0) {
     std::error_code ec;
 #if defined(__linux__)
@@ -161,6 +283,7 @@ std::string resolveSpvDir(const std::string& explicitDir, const std::string& arg
     }
     return explicitDir;
 }
+#endif
 
 // Fast, lossless, 0-bit deterministic RGB24 PNG writer (zlib level 1 + SUB filter)
 bool writeFastDeterministicPngFromRgba8(const std::string& path,
@@ -540,7 +663,7 @@ struct TilePhysicalMetrics {
 };
 
 TilePhysicalMetrics measureTileFromReadback(const ae::gfx::T1ReadbackData& rb,
-                                            const ae::gfx::T1BatchedViewSpec& vspec) {
+                                            const SheetViewSpec& vspec) {
     TilePhysicalMetrics m{};
     const uint32_t W = rb.width;
     const uint32_t H = rb.height;
@@ -555,7 +678,7 @@ TilePhysicalMetrics measureTileFromReadback(const ae::gfx::T1ReadbackData& rb,
     cam.height = th;
     cam.aspect = static_cast<float>(tw) / static_cast<float>(th);
     float viewM[16], projM[16], vpM[16], invVpM[16];
-    ae::gfx::T1Renderer::compute_camera_matrices_ext(cam, vspec.projection, viewM, projM, vpM, invVpM);
+    computeSheetCameraMatricesExt(cam, vspec.projection, viewM, projM, vpM, invVpM);
 
     // Camera view direction (for orthographic signed distance)
     const double dx = static_cast<double>(cam.target[0]) - static_cast<double>(cam.position[0]);
@@ -592,7 +715,11 @@ TilePhysicalMetrics measureTileFromReadback(const ae::gfx::T1ReadbackData& rb,
                 const double u = (static_cast<double>(lx) + 0.5) / static_cast<double>(tw);
                 const double v = (static_cast<double>(ly) + 0.5) / static_cast<double>(th);
                 const double cx = u * 2.0 - 1.0;
+#if defined(AE_CLI_HAS_METAL_GFX)
+                const double cy = 1.0 - v * 2.0;
+#else
                 const double cy = v * 2.0 - 1.0;
+#endif
                 const double cz = static_cast<double>(dep);
                 const double wx = invVpM[0]*cx + invVpM[4]*cy + invVpM[8]*cz  + invVpM[12];
                 const double wy = invVpM[1]*cx + invVpM[5]*cy + invVpM[9]*cz  + invVpM[13];
@@ -709,7 +836,11 @@ bool projectWorldToTilePx(const float vp[16],
     const double ndc_z = z / w;
     if (ndc_z < 0.0 || ndc_z > 1.0) return false;
     const double u = ndc_x * 0.5 + 0.5;
+#if defined(AE_CLI_HAS_METAL_GFX)
+    const double v = 0.5 - ndc_y * 0.5;
+#else
     const double v = ndc_y * 0.5 + 0.5;
+#endif
     out_x = static_cast<int32_t>(ox) + static_cast<int32_t>(std::floor(u * static_cast<double>(tw) + 0.5));
     out_y = static_cast<int32_t>(oy) + static_cast<int32_t>(std::floor(v * static_cast<double>(th) + 0.5));
     return true;
@@ -723,7 +854,7 @@ const char* shadeModeName(uint32_t sm) {
         default:                                          return "pbr";
     }
 }
-#endif // AE_CLI_HAS_GFX_INSPECT
+#endif // AE_VISION_SHEET_HAS_GFX
 
 } // namespace
 
@@ -735,13 +866,15 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         throw std::runtime_error("--sheet requires --game <plugin.so>");
     }
 
-#if !defined(AE_CLI_HAS_GFX_INSPECT)
+#if !defined(AE_VISION_SHEET_HAS_GFX)
     Json err = Json::object();
-    err["protocol"]       = "reify.vision_sheet/1";
-    err["status"]         = "error";
-    err["visual_quality"] = "not_measured";
-    err["error_code"]     = "GFX_UNAVAILABLE";
-    err["error_message"]  = "This reify binary was built without Vulkan GFX support.";
+    err["protocol"]            = "reify.vision_sheet/1";
+    err["status"]              = "error";
+    err["gpu_available"]       = false;
+    err["gpu_pixels_observed"] = false;
+    err["visual_quality"]      = "not_measured";
+    err["error_code"]          = "GFX_UNAVAILABLE";
+    err["error_message"]       = "This reify binary was built without GFX (Vulkan/Metal) support.";
     std::cout << err.dump(2) << "\n";
     return 1;
 #else
@@ -755,6 +888,20 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         std::fprintf(stderr, "[C15_PROF] %-20s +%.2f ms\n", label, ms);
         tProf0 = now;
     };
+
+    if (opts.no_gpu) {
+        Json err = Json::object();
+        err["protocol"]            = "reify.vision_sheet/1";
+        err["status"]              = "error";
+        err["visual_quality"]      = "not_measured";
+        err["gpu_available"]       = false;
+        err["gpu_pixels_observed"] = false;
+        err["pixel_channels"]      = nullptr;
+        err["error_code"]          = "GPU_DISABLED_BY_FLAG";
+        err["error_message"]       = "vision-sheet requires GPU rendering and cannot run when --no-gpu is set";
+        std::cout << err.dump(2) << "\n";
+        return 1;
+    }
 
     // 1. Validate optional --assets manifest fail-closed
     const bool hasManifest = !opts.assets_path.empty();
@@ -823,11 +970,13 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         }
     }
 
-    // 3. Step plugin deterministically & record raw T1FrameRecorder at each sample tick
+    // 3. Step plugin deterministically & record raw SheetRecorder (+ aligned state snapshots for rig_pose_v1) at each sample tick
     AlignedStateBuffer stateBuf(plugin.stateBytes(), plugin.stateAlign());
     AlignedStateBuffer prevBuf(plugin.stateBytes(), plugin.stateAlign());
-    std::vector<ae::gfx::T1FrameRecorder> sampleRecs(sampleTicks.size());
-    std::vector<bool>                     sampleCaptured(sampleTicks.size(), false);
+    std::vector<SheetRecorder>                       sampleRecs(sampleTicks.size());
+    std::vector<std::unique_ptr<AlignedStateBuffer>> sampleCurrStates(sampleTicks.size());
+    std::vector<std::unique_ptr<AlignedStateBuffer>> samplePrevStates(sampleTicks.size());
+    std::vector<bool>                                sampleCaptured(sampleTicks.size(), false);
 
     auto captureAtTick = [&](uint64_t curTick, const void* curState, const void* prvState, bool overwrite) {
         for (size_t k = 0u; k < sampleTicks.size(); ++k) {
@@ -843,6 +992,14 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
                     }
                 }
                 sampleRecs[k].clear_ui_cmds(); // 0% GUI button/HUD chrome on vision sheets
+                if (curState && plugin.stateBytes() > 0u) {
+                    sampleCurrStates[k] = std::make_unique<AlignedStateBuffer>(plugin.stateBytes(), plugin.stateAlign());
+                    std::memcpy(sampleCurrStates[k]->data(), curState, plugin.stateBytes());
+                }
+                if (prvState && plugin.stateBytes() > 0u) {
+                    samplePrevStates[k] = std::make_unique<AlignedStateBuffer>(plugin.stateBytes(), plugin.stateAlign());
+                    std::memcpy(samplePrevStates[k]->data(), prvState, plugin.stateBytes());
+                }
                 sampleCaptured[k] = true;
             }
         }
@@ -951,7 +1108,8 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
     }
     profMark("sim_and_capture");
 
-    // 4. Initialize Vulkan T1Renderer (2048x1024, T1 path, csm=1024, 0 geometry re-uploads)
+    // 4. Initialize Vulkan T1Renderer or Apple Silicon Metal T1MetalRenderer
+#if defined(AE_CLI_HAS_GFX_INSPECT)
     ae::gfx::T1VulkanDevice vkDev;
     ae::gfx::T1DeviceConfig dcfg{};
     dcfg.enable_swapchain        = false;
@@ -1019,14 +1177,80 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             });
         }
     };
+    auto getValErrors   = [&]() -> uint32_t { return vkDev.validation_error_count(); };
+    auto getValWarnings = [&]() -> uint32_t { return vkDev.validation_warning_count(); };
+    auto shutdownNow    = [&]() { renderer.shutdown(); vkDev.shutdown(); gpuShutdownStarted = true; };
+    auto renderViews    = [&](const SheetRecorder& base, const std::vector<SheetViewSpec>& views,
+                              ae::gfx::T1FrameStats& st, ae::gfx::T1ReadbackData& rb) -> bool {
+        return renderer.render_batched_views(base, views, true, st, &rb);
+    };
+#elif defined(AE_CLI_HAS_METAL_GFX)
+    ae::gfx::T1MetalRenderer renderer;
+    ae::gfx::T1MetalConfig mcfg{};
+    mcfg.width               = 512u;
+    mcfg.height              = (opts.sheet_mode == "turntable") ? 512u : 256u;
+    mcfg.csm_resolution      = 1024u;
+    mcfg.max_instances       = opts.max_instances;
+    mcfg.max_vertices        = 131072u;
+    mcfg.max_indices         = 393216u;
+    mcfg.max_skin_bind_verts = 32768u;
+    mcfg.max_bones_total     = 1024u;
+    mcfg.max_meshes          = 256u;
+    mcfg.max_materials       = 128u;
+    mcfg.max_ui_cmds         = 64u;
+    mcfg.strict_submission   = true;
+    std::string renErr;
+    if (!renderer.init(mcfg, renErr)) {
+        throw std::runtime_error("vision-sheet: T1MetalRenderer init failed: " + renErr);
+    }
+    renderer.set_compute_sha256_on_readback(false);
+    profMark("metal_renderer.init");
+
+    bool gpuShutdownStarted = false;
+    std::thread gpuShutdownThread;
+    struct GpuShutdownGuard {
+        bool& started;
+        ae::gfx::T1MetalRenderer& ren;
+        ~GpuShutdownGuard() {
+            if (!started) {
+                ren.wait_idle();
+                ren.shutdown();
+            }
+        }
+    } gpuGuard{gpuShutdownStarted, renderer};
+
+    auto startAsyncGpuShutdown = [&]() {
+        if (!gpuShutdownStarted) {
+            renderer.wait_idle();
+            renderer.shutdown();
+            gpuShutdownStarted = true;
+        }
+    };
+    auto getValErrors   = [&]() -> uint32_t { return 0u; };
+    auto getValWarnings = [&]() -> uint32_t { return 0u; };
+    auto shutdownNow    = [&]() {
+        if (!gpuShutdownStarted) {
+            renderer.wait_idle();
+            renderer.shutdown();
+            gpuShutdownStarted = true;
+        }
+    };
+    auto renderViews    = [&](const SheetRecorder& base, const std::vector<SheetViewSpec>& views,
+                              ae::gfx::T1FrameStats& st, ae::gfx::T1ReadbackData& rb) -> bool {
+        return renderMetalBatchedViews(renderer, base, views, st, rb);
+    };
+#endif
 
     // 5. Bind real GLB/static+skinned assets from manifest (or explicit unit-cube fallback when --assets omitted)
     SceneManifestBindResult bindRes{};
     if (hasManifest) {
+#if defined(AE_CLI_HAS_GFX_INSPECT)
         bindRes = bindSceneManifestToT1Renderer(manifestLoad.manifest, renderer, opts.font_path, {}, nullptr);
+#elif defined(AE_CLI_HAS_METAL_GFX)
+        bindRes = bindSceneManifestToT1MetalRenderer(manifestLoad.manifest, renderer, opts.font_path, {}, nullptr);
+#endif
         if (!bindRes.ok) {
-            renderer.shutdown();
-            vkDev.shutdown();
+            shutdownNow();
             Json err = Json::object();
             err["protocol"]       = "reify.vision_sheet/1";
             err["status"]         = "error";
@@ -1063,7 +1287,9 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         }
     }
 
-    // 6. Apply atmosphere & sample skinned GLB actor poses for every captured sample tick
+    // 6. Apply atmosphere & unified rig poses + morph targets for every captured sample tick
+    const ProbedRigPoseV1 probedRig = probeRigPoseV1FromSymbol(plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+    SkinnedMeshSlotPool sheetSlotPool{};
     std::vector<std::vector<SceneManifestSkinnedPoseSample>> sampleSkinPoses(sampleTicks.size());
     uint32_t totalSkinnedSubmitted = 0u;
     bool studioLightApplied = false;
@@ -1082,16 +1308,31 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             tbl.push_light(&sampleRecs[k], &sun);
             studioLightApplied = true;
         }
-        if (hasManifest && !bindRes.skinned_actors.empty()) {
-            std::string poseErr;
-            totalSkinnedSubmitted += applyManifestSkinPosesToRecorder(
-                bindRes, sampleRecs[k], sampleTicks[k], tickHz,
+        if (probedRig.present || (hasManifest && !bindRes.skinned_actors.empty())) {
+            const void* cState = sampleCurrStates[k] ? sampleCurrStates[k]->data() : nullptr;
+            const void* pState = samplePrevStates[k] ? samplePrevStates[k]->data() : cState;
+#if defined(AE_CLI_HAS_GFX_INSPECT)
+            const RigPoseApplyReport rrep = applyUnifiedRigPosesToVulkanRecorder(
+                bindRes, renderer, sheetSlotPool, sampleRecs[k],
+                probedRig.present ? &probedRig : nullptr,
+                cState, pState, 1.0,
+                sampleTicks[k], tickHz,
                 opts.clip_override, opts.has_phase_override, opts.phase_override,
-                &sampleSkinPoses[k], false, &poseErr);
-            if (!poseErr.empty()) {
+                &sampleSkinPoses[k], false);
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            const RigPoseApplyReport rrep = applyUnifiedRigPosesToMetalRecorder(
+                bindRes, renderer, sheetSlotPool, sampleRecs[k],
+                probedRig.present ? &probedRig : nullptr,
+                cState, pState, 1.0,
+                sampleTicks[k], tickHz,
+                opts.clip_override, opts.has_phase_override, opts.phase_override,
+                &sampleSkinPoses[k], false);
+#endif
+            if (!rrep.ok) {
                 throw std::runtime_error("vision-sheet: skinned pose sampling failed at tick " +
-                                         std::to_string(sampleTicks[k]) + ": " + poseErr);
+                                         std::to_string(sampleTicks[k]) + ": " + rrep.error_message);
             }
+            totalSkinnedSubmitted += rrep.instances_posed;
         }
     }
 
@@ -1103,6 +1344,13 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
     Json rep = Json::object();
     rep["protocol"]            = "reify.vision_sheet/1";
     rep["status"]              = "ok";
+    rep["gpu_available"]       = true;
+    rep["gpu_pixels_observed"] = true;
+#if defined(AE_CLI_HAS_METAL_GFX)
+    rep["backend"]             = "metal";
+#else
+    rep["backend"]             = "vulkan";
+#endif
     rep["sheet_kind"]          = opts.sheet_mode;
     rep["visual_quality"]      = "not_measured";
     rep["chrome_pixels"]       = static_cast<int64_t>(0);
@@ -1138,8 +1386,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             frameBox.expandLocalBox(inst.transform, lmin, lmax);
         }
         if (!frameBox.valid) {
-            renderer.shutdown();
-            vkDev.shutdown();
+            shutdownNow();
             throw std::runtime_error(opts.entity_id != 0u
                 ? ("vision-sheet: --entity " + std::to_string(opts.entity_id) + " not found in frame")
                 : "vision-sheet: no 3D instances in frame to auto-frame");
@@ -1159,7 +1406,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             const char* name;
             uint32_t    col;
             uint32_t    row;
-            ae::gfx::T1BatchedViewSpec spec;
+            SheetViewSpec spec;
         };
 
         std::vector<TurntableDef> defs(8u);
@@ -1191,15 +1438,15 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         defs[6] = {"ORTHO TOP",         2u, 1u, {makeOrthoCam({0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}), {true, orthoHalfH}, 1024u, 512u, 512u, 512u, ae::gfx::T1_SHADE_MODE_PBR, true, true, nullptr}};
         defs[7] = {"SILHOUETTE | CLAY SPLIT", 3u, 1u, {makeOrbitCamera(center, perspDist, -32.0f, 16.0f, kFovDeg, 512u, 512u, exposure), {false, 0.0f}, 1536u, 512u, 512u, 512u, ae::gfx::T1_SHADE_MODE_SILHOUETTE_CLAY_SPLIT, true, true, nullptr}};
 
-        std::vector<ae::gfx::T1BatchedViewSpec> batchViews;
+        std::vector<SheetViewSpec> batchViews;
         batchViews.reserve(8u);
         for (const auto& d : defs) batchViews.push_back(d.spec);
 
         ae::gfx::T1FrameStats bstats{};
         ae::gfx::T1ReadbackData rb{};
-        if (!renderer.render_batched_views(baseRec, batchViews, true, bstats, &rb)) {
-            const uint32_t verr = vkDev.validation_error_count();
-            const uint32_t vwrn = vkDev.validation_warning_count();
+        if (!renderViews(baseRec, batchViews, bstats, rb)) {
+            const uint32_t verr = getValErrors();
+            const uint32_t vwrn = getValWarnings();
             if (bstats.ledger.has_drops()) {
                 Json errRep = Json::object();
                 errRep["protocol"]                 = "reify.vision_sheet/1";
@@ -1222,8 +1469,8 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         }
         profMark("gpu_batched_render");
 
-        const uint32_t valErr = vkDev.validation_error_count();
-        const uint32_t valWrn = vkDev.validation_warning_count();
+        const uint32_t valErr = getValErrors();
+        const uint32_t valWrn = getValWarnings();
         startAsyncGpuShutdown();
 
         // Measure pure GPU tile metrics BEFORE stamping physical text labels (parallel across 4 worker slices)
@@ -1474,8 +1721,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             }
         }
         if (!unionActorBox.valid) {
-            renderer.shutdown();
-            vkDev.shutdown();
+            shutdownNow();
             throw std::runtime_error("vision-sheet: motion-strip found no target entity instances");
         }
 
@@ -1496,9 +1742,37 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         const float heroDist  = std::max({heroDistV, heroDistH, uRadius * 1.85f, 3.0f});
         const AeFrameCameraV3 heroCam = makeOrbitCamera(uCenter, heroDist, 14.0f, 11.0f, kFovDeg, 2048u, 512u, exposure);
 
+        auto copyMorphWeightsForFilteredRecorder = [](const SheetRecorder& src, SheetRecorder& dst) {
+#if defined(AE_CLI_HAS_GFX_INSPECT)
+            for (const auto& kv : src.morph_weights_map()) {
+                if (!kv.second.curr.empty()) {
+                    const float* prevPtr = (!kv.second.prev.empty() && kv.second.prev.size() == kv.second.curr.size())
+                        ? kv.second.prev.data()
+                        : nullptr;
+                    dst.set_skinned_morph_weights(kv.first, kv.second.curr.data(),
+                                                  static_cast<uint32_t>(kv.second.curr.size()),
+                                                  prevPtr);
+                }
+            }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            for (const auto& kv : src.morph_weights_map()) {
+                if (!kv.second.empty()) {
+                    const auto pit = src.prev_morph_weights_map().find(kv.first);
+                    const float* prevPtr = (pit != src.prev_morph_weights_map().end() &&
+                                            pit->second.size() == kv.second.size())
+                        ? pit->second.data()
+                        : nullptr;
+                    dst.set_skinned_morph_weights(kv.first, kv.second.data(),
+                                                  static_cast<uint32_t>(kv.second.size()),
+                                                  prevPtr);
+                }
+            }
+#endif
+        };
+
         // Build hero static background recorder (fixed at t_mid, target actor(s) excluded)
         const uint32_t midIdx = sampleCount / 2u;
-        ae::gfx::T1FrameRecorder heroBgRec;
+        SheetRecorder heroBgRec;
         heroBgRec.reset(kSheetW, kSheetH);
         heroBgRec.set_atmosphere(sampleRecs[midIdx].atmosphere());
         heroBgRec.set_time_sec(sampleRecs[midIdx].time_sec());
@@ -1507,7 +1781,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             for (const auto& l : sampleRecs[midIdx].lights()) tbl.push_light(&heroBgRec, &l);
             for (const auto& inst : sampleRecs[midIdx].instances()) {
                 if (targetIds.count(inst.instance_id) == 0u) {
-                    heroBgRec.push_instance_3d(inst);
+                    tbl.push_instance_3d(&heroBgRec, &inst);
                 }
             }
             if (!sampleRecs[midIdx].curr_bones().empty()) {
@@ -1515,10 +1789,11 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
                                          sampleRecs[midIdx].prev_bones().empty() ? nullptr : sampleRecs[midIdx].prev_bones().data(),
                                          static_cast<uint32_t>(sampleRecs[midIdx].curr_bones().size()));
             }
+            copyMorphWeightsForFilteredRecorder(sampleRecs[midIdx], heroBgRec);
         }
 
         // Build target-actor-only recorders for each of the S ghost poses
-        std::vector<ae::gfx::T1FrameRecorder> ghostRecs(sampleCount);
+        std::vector<SheetRecorder> ghostRecs(sampleCount);
         for (uint32_t k = 0u; k < sampleCount; ++k) {
             ghostRecs[k].reset(kSheetW, kSheetH);
             ghostRecs[k].set_atmosphere(sampleRecs[k].atmosphere());
@@ -1530,15 +1805,16 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
                                             sampleRecs[k].prev_bones().empty() ? nullptr : sampleRecs[k].prev_bones().data(),
                                             static_cast<uint32_t>(sampleRecs[k].curr_bones().size()));
             }
+            copyMorphWeightsForFilteredRecorder(sampleRecs[k], ghostRecs[k]);
             for (const auto& inst : sampleRecs[k].instances()) {
                 if (targetIds.count(inst.instance_id) > 0u) {
-                    ghostRecs[k].push_instance_3d(inst);
+                    tbl.push_instance_3d(&ghostRecs[k], &inst);
                 }
             }
         }
 
-        // GPU Pass 1: 8 keyframe tiles (512x256 top half) + hero background (2048x512 bottom half) in ONE CmdBuf!
-        std::vector<ae::gfx::T1BatchedViewSpec> pass1Views;
+        // GPU Pass 1: 8 keyframe tiles (512x256 top half) + hero background (2048x512 bottom half)
+        std::vector<SheetViewSpec> pass1Views;
         pass1Views.reserve(sampleCount + 1u);
         for (uint32_t k = 0u; k < sampleCount; ++k) {
             const uint32_t col = k % 4u;
@@ -1547,7 +1823,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             const auto kc = tileBox.center();
             const float kr = std::max(tileBox.radius(), 0.55f);
             const float kDist = (1.20f * kr) / std::max(sinHalfFov, 0.05f);
-            ae::gfx::T1BatchedViewSpec vs{};
+            SheetViewSpec vs{};
             vs.camera         = makeOrbitCamera(kc, kDist, 26.0f, 16.0f, kFovDeg, 512u, 256u, exposure);
             vs.projection     = {false, 0.0f};
             vs.vp_x           = col * 512u;
@@ -1561,7 +1837,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             pass1Views.push_back(vs);
         }
         {
-            ae::gfx::T1BatchedViewSpec hvs{};
+            SheetViewSpec hvs{};
             hvs.camera         = heroCam;
             hvs.projection     = {false, 0.0f};
             hvs.vp_x           = 0u;
@@ -1577,9 +1853,9 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
 
         ae::gfx::T1FrameStats p1Stats{};
         ae::gfx::T1ReadbackData sheetRb{};
-        if (!renderer.render_batched_views(sampleRecs[0], pass1Views, true, p1Stats, &sheetRb)) {
-            const uint32_t verr = vkDev.validation_error_count();
-            const uint32_t vwrn = vkDev.validation_warning_count();
+        if (!renderViews(sampleRecs[0], pass1Views, p1Stats, sheetRb)) {
+            const uint32_t verr = getValErrors();
+            const uint32_t vwrn = getValWarnings();
             if (p1Stats.ledger.has_drops()) {
                 Json errRep = Json::object();
                 errRep["protocol"]                 = "reify.vision_sheet/1";
@@ -1619,9 +1895,9 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
         // GPU Pass 2: Render target actor ghosts 2 at a time (2048x512 top + 2048x512 bottom) & onion-skin composite
         uint32_t heroOnionPixels = 0u;
         for (uint32_t pairBase = 0u; pairBase < sampleCount; pairBase += 2u) {
-            std::vector<ae::gfx::T1BatchedViewSpec> gviews;
+            std::vector<SheetViewSpec> gviews;
             for (uint32_t slot = 0u; slot < 2u && (pairBase + slot) < sampleCount; ++slot) {
-                ae::gfx::T1BatchedViewSpec gv{};
+                SheetViewSpec gv{};
                 gv.camera         = heroCam;
                 gv.projection     = {false, 0.0f};
                 gv.vp_x           = 0u;
@@ -1636,9 +1912,9 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             }
             ae::gfx::T1FrameStats gstats{};
             ae::gfx::T1ReadbackData grb{};
-            if (!renderer.render_batched_views(ghostRecs[pairBase], gviews, true, gstats, &grb)) {
-                const uint32_t verr = vkDev.validation_error_count();
-                const uint32_t vwrn = vkDev.validation_warning_count();
+            if (!renderViews(ghostRecs[pairBase], gviews, gstats, grb)) {
+                const uint32_t verr = getValErrors();
+                const uint32_t vwrn = getValWarnings();
                 if (gstats.ledger.has_drops()) {
                     Json errRep = Json::object();
                     errRep["protocol"]                 = "reify.vision_sheet/1";
@@ -1703,13 +1979,13 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
             }
         }
 
-        const uint32_t valErrMs = vkDev.validation_error_count();
-        const uint32_t valWrnMs = vkDev.validation_warning_count();
+        const uint32_t valErrMs = getValErrors();
+        const uint32_t valWrnMs = getValWarnings();
         startAsyncGpuShutdown();
 
         // Overlay 3D trajectories (root + extremity joints) onto hero panel [0..2048) x [512..1024)
         float hView[16], hProj[16], hVp[16], hInvVp[16];
-        ae::gfx::T1Renderer::compute_camera_matrices_ext(heroCam, {false, 0.0f}, hView, hProj, hVp, hInvVp);
+        computeSheetCameraMatricesExt(heroCam, {false, 0.0f}, hView, hProj, hVp, hInvVp);
         uint32_t trajSegmentsDrawn = 0u;
 
         // Root trajectory (3px crisp white-core / time-ramp polyline) — only between consecutive present samples
@@ -1925,9 +2201,7 @@ int runVisionSheetCli(const VisionSheetCliOptions& opts) {
     if (gpuShutdownStarted && gpuShutdownThread.joinable()) {
         gpuShutdownThread.join();
     } else if (!gpuShutdownStarted) {
-        renderer.shutdown();
-        vkDev.shutdown();
-        gpuShutdownStarted = true;
+        shutdownNow();
     }
     profMark("shutdown_join");
 

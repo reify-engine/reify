@@ -1,5 +1,5 @@
 # cmake/ae_third_party.cmake
-# Single authoritative pinned third-party dependency registry (P0-01 / R0-Clean).
+# Single authoritative pinned third-party dependency registry.
 #
 # Every dependency is instantiated LAZILY on demand by the module that requires it:
 #   - ae_ensure_meshopt()  -> ae_meshopt  (meshoptimizer v1.3, 67a14bf4845963b35b67f857234ab3baf62260d9, MIT)
@@ -154,8 +154,6 @@ function(ae_ensure_fastgltf)
 
   if(NOT TARGET fastgltf::fastgltf)
     set(FASTGLTF_COMPILE_AS_CPP20 ON CACHE BOOL "" FORCE)
-    set(CMAKE_DISABLE_FIND_PACKAGE_simdjson TRUE)
-    set(CMAKE_DISABLE_FIND_PACKAGE_simdutf TRUE)
     set(_src_dir "")
     if(DEFINED AE_FASTGLTF_DIR AND EXISTS "${AE_FASTGLTF_DIR}/CMakeLists.txt")
       set(_src_dir "${AE_FASTGLTF_DIR}")

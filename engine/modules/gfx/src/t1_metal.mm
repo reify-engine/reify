@@ -262,6 +262,41 @@ struct ClusterGridHostHeader {
     uint32_t cluster_indices[T1_CLUSTER_COUNT * T1_CLUSTER_MAX_LIGHTS];
 };
 
+static inline uint16_t f32_to_f16_bits(float f) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t sign = (u >> 16u) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp < -14) return static_cast<uint16_t>(sign);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 15) << 10u) | (mant >> 13u));
+}
+
+static inline void unpack_octn_cpu(uint32_t packed, float out_n[3]) noexcept {
+    const float ox = (static_cast<float>(packed & 0xFFFu) / 4095.0f) * 2.0f - 1.0f;
+    const float oy = (static_cast<float>((packed >> 12u) & 0xFFFu) / 4095.0f) * 2.0f - 1.0f;
+    float vx = ox;
+    float vy = oy;
+    float vz = 1.0f - std::fabs(vx) - std::fabs(vy);
+    if (vz < 0.0f) {
+        const float sx = (vx >= 0.0f) ? 1.0f : -1.0f;
+        const float sy = (vy >= 0.0f) ? 1.0f : -1.0f;
+        const float nx = (1.0f - std::fabs(vy)) * sx;
+        const float ny = (1.0f - std::fabs(vx)) * sy;
+        vx = nx;
+        vy = ny;
+    }
+    const float len = std::sqrt(vx * vx + vy * vy + vz * vz);
+    const float inv = (len > 1e-8f) ? (1.0f / len) : 1.0f;
+    out_n[0] = vx * inv;
+    out_n[1] = vy * inv;
+    out_n[2] = vz * inv;
+}
+
 void extract_frustum_planes_mtl(const float vp[16], bool is_revz, float out_planes[6][4]) {
     auto row = [&](int r, float out[4]) {
         out[0] = vp[0 + r]; out[1] = vp[4 + r]; out[2] = vp[8 + r]; out[3] = vp[12 + r];
@@ -2077,6 +2112,7 @@ void T1MetalFrameRecorder::reset(uint32_t default_w, uint32_t default_h) {
     curr_bones_.clear();
     prev_bones_.clear();
     morph_weights_by_mesh_.clear();
+    prev_morph_weights_by_mesh_.clear();
     ui_cmds_.clear();
     audio_events_.clear();
     scene_delta_             = {};
@@ -2088,6 +2124,13 @@ void T1MetalFrameRecorder::reset(uint32_t default_w, uint32_t default_h) {
     bones_span_              = nullptr;
     bones_span_count_        = 0u;
     dropped_lights_recorded_ = 0u;
+    active_cause_event_id_   = 0u;
+    active_cause_tick_       = 0u;
+    active_entity_id_        = 0u;
+    draw_table_3d_.clear();
+    draw_table_ui_.clear();
+    ui_elem_causal_.clear();
+    ui_cmd_causal_slot_.clear();
 }
 
 AeFrameRecorderV3 T1MetalFrameRecorder::make_v3_table() const noexcept {
@@ -2120,11 +2163,22 @@ uint32_t T1MetalFrameRecorder::push_skin_pose(const T1DualQuat* curr_bones, cons
 void T1MetalFrameRecorder::set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count) {
     if (!weights || count == 0u) {
         morph_weights_by_mesh_.erase(mesh_id);
+        prev_morph_weights_by_mesh_.erase(mesh_id);
         return;
     }
     const uint32_t clamped = std::min(count, T1_MAX_MORPH_TARGETS);
     auto& dst = morph_weights_by_mesh_[mesh_id];
     dst.assign(weights, weights + clamped);
+    prev_morph_weights_by_mesh_.erase(mesh_id);
+}
+
+void T1MetalFrameRecorder::set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count,
+                                                     const float* prev_weights) {
+    set_skinned_morph_weights(mesh_id, weights, count);
+    if (!weights || count == 0u || !prev_weights) return;
+    const uint32_t clamped = std::min(count, T1_MAX_MORPH_TARGETS);
+    auto& pdst = prev_morph_weights_by_mesh_[mesh_id];
+    pdst.assign(prev_weights, prev_weights + clamped);
 }
 
 void T1MetalFrameRecorder::set_skinned_morph_weights(uint32_t mesh_id, std::span<const float> weights) {
@@ -2132,7 +2186,24 @@ void T1MetalFrameRecorder::set_skinned_morph_weights(uint32_t mesh_id, std::span
 }
 
 void T1MetalFrameRecorder::push_ui_cmd(const T1UiDrawCmdGpu& cmd) {
+    const uint32_t u_idx = static_cast<uint32_t>(ui_cmds_.size());
     ui_cmds_.push_back(cmd);
+    CausalDrawRecord rec{};
+    rec.pass_name      = "ui_overlay";
+    rec.draw_index     = u_idx;
+    rec.mesh_id        = T1_INVALID_INDEX;
+    rec.material_id    = cmd.texture_id;
+    rec.object_id      = u_idx + 1u;
+    rec.entity_id      = active_entity_id_;
+    rec.cause_event_id = active_cause_event_id_;
+    rec.cause_tick     = active_cause_tick_;
+    auto slot_it = ui_cmd_causal_slot_.find(u_idx);
+    if (slot_it != ui_cmd_causal_slot_.end()) {
+        rec.entity_id      = slot_it->second.entity_id;
+        rec.cause_event_id = slot_it->second.cause_event_id;
+        rec.cause_tick     = slot_it->second.cause_tick;
+    }
+    draw_table_ui_.push_back(std::move(rec));
 }
 
 int T1MetalFrameRecorder::cb_set_camera(void* ctx, const AeFrameCameraV3* cam) {
@@ -2143,7 +2214,19 @@ int T1MetalFrameRecorder::cb_set_camera(void* ctx, const AeFrameCameraV3* cam) {
 
 int T1MetalFrameRecorder::cb_push_instance_3d(void* ctx, const AeFrameInstance3DV3* inst) {
     if (!ctx || !inst) return AE_V3_ERR_INVALID_ARG;
-    static_cast<T1MetalFrameRecorder*>(ctx)->instances_.push_back(*inst);
+    auto* self = static_cast<T1MetalFrameRecorder*>(ctx);
+    const uint32_t d_idx = static_cast<uint32_t>(self->instances_.size());
+    self->instances_.push_back(*inst);
+    CausalDrawRecord rec{};
+    rec.pass_name      = "gbuffer_3d";
+    rec.draw_index     = d_idx;
+    rec.mesh_id        = inst->mesh_id;
+    rec.material_id    = inst->material_id;
+    rec.object_id      = (inst->instance_id != 0u) ? inst->instance_id : (d_idx + 1u);
+    rec.entity_id      = (inst->instance_id != 0u) ? inst->instance_id : self->active_entity_id_;
+    rec.cause_event_id = self->active_cause_event_id_;
+    rec.cause_tick     = self->active_cause_tick_;
+    self->draw_table_3d_.push_back(std::move(rec));
     return AE_V3_OK;
 }
 
@@ -2204,7 +2287,31 @@ int T1MetalFrameRecorder::cb_push_2d_rect(void* ctx, const AeFrame2DRectV3* rect
     cmd.border_rgba8     = rect->border_rgba8;
     cmd.border_width_px  = rect->border_px;
     cmd.corner_radius_px = rect->corner_radius_px;
+    const uint32_t u_idx = static_cast<uint32_t>(self->ui_cmds_.size());
     self->ui_cmds_.push_back(cmd);
+    CausalDrawRecord rec{};
+    rec.pass_name      = "ui_overlay";
+    rec.draw_index     = u_idx;
+    rec.mesh_id        = T1_INVALID_INDEX;
+    rec.material_id    = 0u;
+    rec.object_id      = (rect->elem_id != 0u) ? rect->elem_id : (u_idx + 1u);
+    rec.entity_id      = self->active_entity_id_;
+    rec.cause_event_id = self->active_cause_event_id_;
+    rec.cause_tick     = self->active_cause_tick_;
+    auto elem_it = self->ui_elem_causal_.find(rect->elem_id);
+    if (elem_it != self->ui_elem_causal_.end()) {
+        rec.entity_id      = elem_it->second.entity_id;
+        rec.cause_event_id = elem_it->second.cause_event_id;
+        rec.cause_tick     = elem_it->second.cause_tick;
+    } else {
+        auto slot_it = self->ui_cmd_causal_slot_.find(u_idx);
+        if (slot_it != self->ui_cmd_causal_slot_.end()) {
+            rec.entity_id      = slot_it->second.entity_id;
+            rec.cause_event_id = slot_it->second.cause_event_id;
+            rec.cause_tick     = slot_it->second.cause_tick;
+        }
+    }
+    self->draw_table_ui_.push_back(std::move(rec));
     return AE_V3_OK;
 }
 
@@ -2228,7 +2335,31 @@ int T1MetalFrameRecorder::cb_push_2d_image(void* ctx, const AeFrame2DImageV3* im
     cmd.uv_rect[1]   = img->uv_min[1];
     cmd.uv_rect[2]   = img->uv_max[0] - img->uv_min[0];
     cmd.uv_rect[3]   = img->uv_max[1] - img->uv_min[1];
+    const uint32_t u_idx = static_cast<uint32_t>(self->ui_cmds_.size());
     self->ui_cmds_.push_back(cmd);
+    CausalDrawRecord rec{};
+    rec.pass_name      = "ui_overlay";
+    rec.draw_index     = u_idx;
+    rec.mesh_id        = T1_INVALID_INDEX;
+    rec.material_id    = img->image_id;
+    rec.object_id      = (img->elem_id != 0u) ? img->elem_id : (u_idx + 1u);
+    rec.entity_id      = self->active_entity_id_;
+    rec.cause_event_id = self->active_cause_event_id_;
+    rec.cause_tick     = self->active_cause_tick_;
+    auto elem_it = self->ui_elem_causal_.find(img->elem_id);
+    if (elem_it != self->ui_elem_causal_.end()) {
+        rec.entity_id      = elem_it->second.entity_id;
+        rec.cause_event_id = elem_it->second.cause_event_id;
+        rec.cause_tick     = elem_it->second.cause_tick;
+    } else {
+        auto slot_it = self->ui_cmd_causal_slot_.find(u_idx);
+        if (slot_it != self->ui_cmd_causal_slot_.end()) {
+            rec.entity_id      = slot_it->second.entity_id;
+            rec.cause_event_id = slot_it->second.cause_event_id;
+            rec.cause_tick     = slot_it->second.cause_tick;
+        }
+    }
+    self->draw_table_ui_.push_back(std::move(rec));
     return AE_V3_OK;
 }
 
@@ -2236,7 +2367,35 @@ int T1MetalFrameRecorder::cb_push_2d_text_utf8(void* ctx, const AeFrame2DTextV3*
     if (!ctx || !desc || !utf8_bytes) return AE_V3_ERR_INVALID_ARG;
     auto* self = static_cast<T1MetalFrameRecorder*>(ctx);
     if (self->text_expander_) {
+        const size_t before = self->ui_cmds_.size();
         self->text_expander_(*desc, utf8_bytes, self->ui_cmds_);
+        const size_t after  = self->ui_cmds_.size();
+        for (size_t i = before; i < after; ++i) {
+            const uint32_t u_idx = static_cast<uint32_t>(i);
+            CausalDrawRecord rec{};
+            rec.pass_name      = "ui_overlay";
+            rec.draw_index     = u_idx;
+            rec.mesh_id        = T1_INVALID_INDEX;
+            rec.material_id    = self->ui_cmds_[i].texture_id;
+            rec.object_id      = (desc->elem_id != 0u) ? desc->elem_id : (u_idx + 1u);
+            rec.entity_id      = self->active_entity_id_;
+            rec.cause_event_id = self->active_cause_event_id_;
+            rec.cause_tick     = self->active_cause_tick_;
+            auto elem_it = self->ui_elem_causal_.find(desc->elem_id);
+            if (elem_it != self->ui_elem_causal_.end()) {
+                rec.entity_id      = elem_it->second.entity_id;
+                rec.cause_event_id = elem_it->second.cause_event_id;
+                rec.cause_tick     = elem_it->second.cause_tick;
+            } else {
+                auto slot_it = self->ui_cmd_causal_slot_.find(u_idx);
+                if (slot_it != self->ui_cmd_causal_slot_.end()) {
+                    rec.entity_id      = slot_it->second.entity_id;
+                    rec.cause_event_id = slot_it->second.cause_event_id;
+                    rec.cause_tick     = slot_it->second.cause_tick;
+                }
+            }
+            self->draw_table_ui_.push_back(std::move(rec));
+        }
     }
     return AE_V3_OK;
 }
@@ -2256,6 +2415,7 @@ struct T1MetalRenderer::Impl {
         std::atomic<uint64_t> frames_completed{0u};
         std::atomic<uint64_t> sync_wait_count{0u};
         std::atomic<uint64_t> wsi_frames_presented{0u};
+        std::atomic<uint32_t> validation_errors{0u};
         std::atomic<uint64_t> wsi_null_drawables{0u};
         std::atomic<uint64_t> wsi_frames_dropped{0u};
         std::atomic<uint64_t> total_nan_inf_detected{0u};
@@ -2351,16 +2511,17 @@ struct T1MetalRenderer::Impl {
     id<MTLComputePipelineState> pipe_light_prexform       = nil;
     id<MTLComputePipelineState> pipe_light_cluster        = nil;
     id<MTLComputePipelineState> pipe_ui_bin               = nil;
-    id<MTLComputePipelineState> pipe_sscs_compute         = nil;
-    id<MTLComputePipelineState> pipe_ui_overlay_c11       = nil;
+    id<MTLComputePipelineState> pipe_sscs_compute           = nil;
+    id<MTLComputePipelineState> pipe_ui_overlay_c11         = nil;
+    id<MTLComputePipelineState> pipe_ui_overlay_inspect_c11 = nil;
 
     // C11 Graphics Pipelines (Single TBDR Pass + CSM + Local Shadow Atlas + WSI Present)
     id<MTLRenderPipelineState>  pipe_csm_c11                     = nil;
     id<MTLRenderPipelineState>  pipe_csm_c11_alphamask           = nil;
     id<MTLRenderPipelineState>  pipe_local_shadow_c11            = nil;
     id<MTLRenderPipelineState>  pipe_local_shadow_c11_alphamask  = nil;
-    // 64-entry cache keyed by (alpha_mask | filter_custom<<1 | hdr_c5<<2 | has_double_sided<<3 | has_surf_program<<4 | has_micro_detail<<5)
-    std::array<id<MTLRenderPipelineState>, 64u> pipe_raster_c11_cache{};
+    // 128-entry cache keyed by (alpha_mask | filter_custom<<1 | hdr_c5<<2 | has_double_sided<<3 | has_surf_program<<4 | has_micro_detail<<5 | inspect_mode<<6)
+    std::array<id<MTLRenderPipelineState>, 128u> pipe_raster_c11_cache{};
     id<MTLRenderPipelineState>  pipe_shade_c11                   = nil;
     id<MTLRenderPipelineState>  pipe_shade_c11_hdr               = nil;
     id<MTLRenderPipelineState>  pipe_shade_c11_aux               = nil;
@@ -2445,10 +2606,13 @@ struct T1MetalRenderer::Impl {
     uint32_t      max_local_shadow_pairs = 65536u;
 
     // On-demand readback buffers (MTLStorageModeShared, lazily allocated)
-    id<MTLBuffer> rb_color       = nil;
-    id<MTLBuffer> rb_object_id   = nil;
-    id<MTLBuffer> rb_depth       = nil;
-    id<MTLBuffer> rb_shadow_mask = nil;
+    id<MTLBuffer> rb_color           = nil;
+    id<MTLBuffer> rb_object_id       = nil;
+    id<MTLBuffer> rb_depth           = nil;
+    id<MTLBuffer> rb_shadow_mask     = nil;
+    id<MTLBuffer> rb_octn_flags      = nil;
+    id<MTLBuffer> rb_inspect_ui_id   = nil;
+    id<MTLBuffer> rb_inspect_ui_hits = nil;
 
     // Dynamic per-frame 3-Ring buffers
     std::vector<std::unique_ptr<FrameRingSlot>> ring;
@@ -2463,11 +2627,16 @@ struct T1MetalRenderer::Impl {
     id<MTLTexture> rt_emissive_ao  = nil; // WxH RGBA16Float (Memoryless -> 0 DRAM!)
     id<MTLTexture> rt_color_out      = nil; // WxH RGBA8Unorm (Private, RT + read_write compute + present)
     id<MTLTexture> rt_shadow_mask    = nil; // WxH R32Float (Private, RT + read_write SSCS compute)
-    id<MTLTexture> rt_octn_flags_memless = nil; // WxH R32Uint (Memoryless -> 0 DRAM when SSCS off!)
-    id<MTLTexture> rt_octn_flags         = nil; // WxH R32Uint (Lazy Private, allocated only when SSCS enabled)
+    id<MTLTexture> rt_octn_flags_memless = nil; // WxH R32Uint (Memoryless -> 0 DRAM when SSCS/inspect off!)
+    id<MTLTexture> rt_octn_flags         = nil; // WxH R32Uint (Lazy Private, allocated for SSCS or inspect)
+    id<MTLTexture> rt_inspect_ui_id      = nil; // WxH R32Uint (Lazy Private, UI inspect packed ID)
+    id<MTLTexture> rt_inspect_ui_hits    = nil; // WxH R32Uint (Lazy Private, UI inspect hit count)
     id<MTLTexture> rt_motion_memless     = nil; // WxH RG16Float (Memoryless -> 0 DRAM when TAA off!)
     id<MTLTexture> rt_motion_taa         = nil; // WxH RG16Float (Lazy Private, allocated only when TAA enabled)
     bool           taa_motion_bufs_allocated = false;
+    bool           inspect_enabled_flag      = false;
+    bool           validation_requested_flag = false;
+    bool           validation_active_flag    = false;
 
     // Material (16,384 bindless argument buffer) & UI texture tables
     id<MTLTexture>                                default_white_tex    = nil;
@@ -2478,10 +2647,66 @@ struct T1MetalRenderer::Impl {
     std::vector<id<MTLHeap>>                      heaps;
 
     // Scene bookkeeping
+    struct FreeBufferSlice {
+        uint32_t offset = 0u;
+        uint32_t count  = 0u;
+    };
+    static void return_free_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump,
+                                  uint32_t offset, uint32_t count) {
+        if (count == 0u) return;
+        auto it = std::lower_bound(pool.begin(), pool.end(), offset,
+                                   [](const FreeBufferSlice& a, uint32_t off) { return a.offset < off; });
+        it = pool.insert(it, FreeBufferSlice{offset, count});
+        if (it != pool.begin()) {
+            auto prev = std::prev(it);
+            if (prev->offset + prev->count == it->offset) {
+                prev->count += it->count;
+                it = pool.erase(it);
+                it = prev;
+            }
+        }
+        auto next = std::next(it);
+        if (next != pool.end() && it->offset + it->count == next->offset) {
+            it->count += next->count;
+            pool.erase(next);
+        }
+        while (!pool.empty() && pool.back().offset + pool.back().count == next_bump) {
+            next_bump = pool.back().offset;
+            pool.pop_back();
+        }
+    }
+    static bool alloc_buffer_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump, uint32_t max_cap,
+                                   uint32_t need, uint32_t& out_off, uint32_t& out_cap) {
+        for (auto it = pool.begin(); it != pool.end(); ++it) {
+            if (it->count >= need) {
+                out_off = it->offset;
+                if (it->count - need >= 64u) {
+                    out_cap = need;
+                    it->offset += need;
+                    it->count  -= need;
+                } else {
+                    out_cap = it->count;
+                    pool.erase(it);
+                }
+                return true;
+            }
+        }
+        if (next_bump + need <= max_cap) {
+            out_off = next_bump;
+            out_cap = need;
+            next_bump += need;
+            return true;
+        }
+        return false;
+    }
+
     uint32_t next_vertex_offset = 0u;
     uint32_t next_index_offset  = 0u;
     uint32_t next_skin_bind_off = 0u;
 
+    std::vector<uint32_t>              free_static_mesh_slots;
+    std::vector<FreeBufferSlice>       free_vbo_slices;
+    std::vector<FreeBufferSlice>       free_ibo_slices;
     std::vector<T1MetalMeshAllocation> meshes;
     std::vector<T1SkinMeshSlot>        skin_meshes;
     std::vector<T1PbrMaterial>         materials;
@@ -2628,6 +2853,13 @@ struct T1MetalRenderer::Impl {
             rb_color = nil; rb_object_id = nil; rb_depth = nil; rb_shadow_mask = nil;
             ensure_readback_buffers(w, h);
         }
+        if (rb_octn_flags != nil || rb_inspect_ui_id != nil || rb_inspect_ui_hits != nil) {
+            rb_octn_flags = nil; rb_inspect_ui_id = nil; rb_inspect_ui_hits = nil;
+        }
+        if (rt_inspect_ui_id != nil || rt_inspect_ui_hits != nil) {
+            rt_inspect_ui_id = nil; rt_inspect_ui_hits = nil;
+            ensure_inspect_targets();
+        }
         if (rt_post_scratch != nil) {
             rt_post_scratch = make_rt(MTLPixelFormatRGBA8Unorm, MTLStorageModePrivate,
                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
@@ -2675,13 +2907,15 @@ struct T1MetalRenderer::Impl {
                                                             bool has_double_sided,
                                                             bool has_surf_program,
                                                             bool has_micro_detail,
+                                                            bool inspect_mode = false,
                                                             std::string* out_error = nullptr) {
         const uint32_t key = (alpha_mask ? 1u : 0u) |
                              (filter_custom ? 2u : 0u) |
                              (hdr_c5 ? 4u : 0u) |
                              (has_double_sided ? 8u : 0u) |
                              (has_surf_program ? 16u : 0u) |
-                             (has_micro_detail ? 32u : 0u);
+                             (has_micro_detail ? 32u : 0u) |
+                             (inspect_mode ? 64u : 0u);
         if (pipe_raster_c11_cache[key] != nil) return pipe_raster_c11_cache[key];
 
         MTLFunctionConstantValues* fc = [[MTLFunctionConstantValues alloc] init];
@@ -2690,6 +2924,7 @@ struct T1MetalRenderer::Impl {
         [fc setConstantValue:&has_double_sided type:MTLDataTypeBool atIndex:3];
         [fc setConstantValue:&has_surf_program type:MTLDataTypeBool atIndex:4];
         [fc setConstantValue:&has_micro_detail type:MTLDataTypeBool atIndex:6];
+        [fc setConstantValue:&inspect_mode type:MTLDataTypeBool atIndex:7];
         NSError* ferr = nil;
         id<MTLFunction> ffn = [lib newFunctionWithName:@"t1_c11_raster_frag" constantValues:fc error:&ferr];
         if (!ffn) {
@@ -2758,6 +2993,40 @@ struct T1MetalRenderer::Impl {
             rt_octn_flags = [device newTextureWithDescriptor:td];
             rt_octn_flags.label = @"t1_rt_octn_flags";
         }
+    }
+
+    void ensure_inspect_targets() {
+        const uint32_t w = cfg.width, h = cfg.height;
+        ensure_octn_flags_target();
+        if (rt_inspect_ui_id == nil || rt_inspect_ui_id.width != w || rt_inspect_ui_id.height != h) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:w height:h mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage       = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+            rt_inspect_ui_id = [device newTextureWithDescriptor:td];
+            rt_inspect_ui_id.label = @"t1_rt_inspect_ui_id";
+        }
+        if (rt_inspect_ui_hits == nil || rt_inspect_ui_hits.width != w || rt_inspect_ui_hits.height != h) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:w height:h mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage       = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+            rt_inspect_ui_hits = [device newTextureWithDescriptor:td];
+            rt_inspect_ui_hits.label = @"t1_rt_inspect_ui_hits";
+        }
+    }
+
+    void ensure_inspect_readback_buffers(uint32_t w, uint32_t h) {
+        const uint64_t px_bytes = static_cast<uint64_t>(w) * h * 4u;
+        if (rb_octn_flags != nil && [rb_octn_flags length] >= px_bytes &&
+            rb_inspect_ui_id != nil && [rb_inspect_ui_id length] >= px_bytes &&
+            rb_inspect_ui_hits != nil && [rb_inspect_ui_hits length] >= px_bytes) {
+            return;
+        }
+        rb_octn_flags      = [device newBufferWithLength:px_bytes options:MTLResourceStorageModeShared];
+        rb_inspect_ui_id   = [device newBufferWithLength:px_bytes options:MTLResourceStorageModeShared];
+        rb_inspect_ui_hits = [device newBufferWithLength:px_bytes options:MTLResourceStorageModeShared];
+        rb_octn_flags.label      = @"t1_rb_octn_flags";
+        rb_inspect_ui_id.label   = @"t1_rb_inspect_ui_id";
+        rb_inspect_ui_hits.label = @"t1_rb_inspect_ui_hits";
     }
 
     void ensure_hdr_target() {
@@ -3236,7 +3505,8 @@ struct T1MetalRenderer::Impl {
                        bool request_readback,
                        bool present_wsi,
                        T1FrameStats& out_stats,
-                       T1ReadbackData* out_readback);
+                       T1ReadbackData* out_readback,
+                       InspectCapture* out_inspect = nullptr);
 };
 
 // =========================================================================
@@ -3282,7 +3552,24 @@ bool T1MetalRenderer::project_world_to_pixel(const float vp[16], uint32_t w, uin
 bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
     @autoreleasepool {
         if (impl_->initialized) return true;
+        if (cfg.requested_tier != QualityTier::T1) {
+            const char* tname = (cfg.requested_tier == QualityTier::T2) ? "T2"
+                              : (cfg.requested_tier == QualityTier::T3) ? "T3"
+                                                                        : "unknown";
+            out_error = std::string("UNSUPPORTED_TIER_ON_BACKEND: Metal renderer supports T1 only (requested ") +
+                        tname + ")";
+            return false;
+        }
         impl_->cfg = cfg;
+        impl_->inspect_enabled_flag      = cfg.enable_inspect;
+        impl_->validation_requested_flag = cfg.enable_validation;
+        {
+            const char* dbg = std::getenv("MTL_DEBUG_LAYER");
+            const char* sbv = std::getenv("MTL_SHADER_VALIDATION");
+            const bool env_val = (dbg && dbg[0] == '1') || (sbv && sbv[0] == '1');
+            impl_->validation_active_flag = env_val || cfg.enable_validation;
+        }
+        impl_->async->validation_errors.store(0u, std::memory_order_relaxed);
         if (impl_->cfg.frames_in_flight == 0u) impl_->cfg.frames_in_flight = 3u;
         if (impl_->cfg.max_meshes == 0u)       impl_->cfg.max_meshes = 4096u;
         impl_->cfg.max_instances = std::min(std::max(impl_->cfg.max_instances, 1u), T1_MAX_GPU_INSTANCES);
@@ -3369,8 +3656,9 @@ bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
         if (!(impl_->pipe_light_prexform       = make_compute(@"t1_light_prexform_main")))       return false;
         if (!(impl_->pipe_light_cluster        = make_compute(@"t1_light_cluster_main")))        return false;
         if (!(impl_->pipe_ui_bin               = make_compute(@"t1_ui_bin_main")))               return false;
-        if (!(impl_->pipe_sscs_compute         = make_compute(@"t1_c11_sscs_main")))             return false;
-        if (!(impl_->pipe_ui_overlay_c11       = make_compute(@"t1_c11_ui_overlay_main")))       return false;
+        if (!(impl_->pipe_sscs_compute           = make_compute(@"t1_c11_sscs_main")))               return false;
+        if (!(impl_->pipe_ui_overlay_c11         = make_compute(@"t1_c11_ui_overlay_main")))         return false;
+        if (!(impl_->pipe_ui_overlay_inspect_c11 = make_compute(@"t1_c11_ui_overlay_inspect_main"))) return false;
 
         // 2. Graphics Pipelines: CSM + Local Shadow Atlas + Single-Pass TBDR (Raster + Tile Shade) + WSI Present
         {
@@ -3414,7 +3702,7 @@ bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
             // double-sided or surf-program variants are lazily compiled & cached on demand.
             for (uint32_t k = 0u; k < 8u; ++k) {
                 if (!impl_->get_or_create_raster_c11_pso(
-                        (k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u, false, false, false, &out_error)) {
+                        (k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u, false, false, false, false, &out_error)) {
                     return false;
                 }
             }
@@ -3743,11 +4031,11 @@ bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
             return false;
         }
 
-        // 7. Default 1x1 white texture + 16,384-slot Metal 3 Bindless Argument Buffer (MTL_DEBUG_LAYER=1 clean!)
+        // 7. Default 1x1 white texture + 16,384-slot Metal 3 Bindless Argument Buffer (0-based user texture slots, dedicated white fallback at index T1_METAL_MAX_BINDLESS_TEXTURES)
         const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
         impl_->default_white_tex = impl_->create_rgba8_texture(white_px, 1u, 1u, @"t1_default_white");
         static_assert(sizeof(MTLResourceID) == 8u, "MTLResourceID must be 8 bytes to match T1BindlessTexSlot");
-        impl_->bindless_tex_arg_buf = [impl_->device newBufferWithLength:static_cast<NSUInteger>(T1_METAL_MAX_BINDLESS_TEXTURES) * sizeof(MTLResourceID)
+        impl_->bindless_tex_arg_buf = [impl_->device newBufferWithLength:static_cast<NSUInteger>(T1_METAL_MAX_BINDLESS_TEXTURES + 1u) * sizeof(MTLResourceID)
                                                                  options:MTLResourceStorageModeShared];
         impl_->bindless_tex_arg_buf.label = @"t1_bindless_tex_arg_buf_16k";
         if (!impl_->bindless_tex_arg_buf) {
@@ -3756,11 +4044,10 @@ bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
         }
         const MTLResourceID white_rid = impl_->default_white_tex.gpuResourceID;
         auto* rid_table = static_cast<MTLResourceID*>([impl_->bindless_tex_arg_buf contents]);
-        for (uint32_t i = 0u; i < T1_METAL_MAX_BINDLESS_TEXTURES; ++i) {
+        for (uint32_t i = 0u; i <= T1_METAL_MAX_BINDLESS_TEXTURES; ++i) {
             rid_table[i] = white_rid;
         }
         impl_->mat_textures.clear();
-        impl_->mat_textures.push_back(impl_->default_white_tex);
         impl_->mat_tex_res_list.clear();
         impl_->mat_tex_res_list.push_back(impl_->default_white_tex);
         for (uint32_t i = 0; i < T1_MAX_UI_TEXTURES; ++i) impl_->ui_textures[i] = impl_->default_white_tex;
@@ -3786,6 +4073,9 @@ void T1MetalRenderer::shutdown() {
         wait_idle();
         impl_->metal_layer = nil;
         impl_->meshes.clear();
+        impl_->free_static_mesh_slots.clear();
+        impl_->free_vbo_slices.clear();
+        impl_->free_ibo_slices.clear();
         impl_->skin_meshes.clear();
         impl_->materials.clear();
         impl_->soa_xforms_cache.clear();
@@ -3803,12 +4093,14 @@ void T1MetalRenderer::shutdown() {
         impl_->rt_albedo_metal = nil; impl_->rt_normal_rough = nil; impl_->rt_emissive_ao = nil;
         impl_->rt_color_out = nil; impl_->rt_shadow_mask = nil;
         impl_->rt_octn_flags_memless = nil; impl_->rt_octn_flags = nil;
+        impl_->rt_inspect_ui_id = nil; impl_->rt_inspect_ui_hits = nil;
         impl_->rt_motion_memless = nil; impl_->rt_motion_taa = nil;
         impl_->taa_motion_bufs_allocated = false;
         impl_->rt_post_scratch = nil; impl_->rt_hdr_color = nil;
         impl_->rt_wboit_accum = nil; impl_->rt_wboit_reveal = nil;
         impl_->rt_taa_hist[0] = nil; impl_->rt_taa_hist[1] = nil; impl_->rt_prev_depth = nil;
         impl_->rb_color = nil; impl_->rb_object_id = nil; impl_->rb_depth = nil; impl_->rb_shadow_mask = nil;
+        impl_->rb_octn_flags = nil; impl_->rb_inspect_ui_id = nil; impl_->rb_inspect_ui_hits = nil;
         impl_->unified_vbo = nil; impl_->unified_prev_pos_buf = nil; impl_->unified_ibo = nil; impl_->skin_bind_buf = nil;
         impl_->morph_delta_buf = nil; impl_->morph_delta_cap = 0u; impl_->next_morph_delta_off = 0u; impl_->has_any_morph_mesh = false;
         impl_->material_buf = nil; impl_->surf_program_buf = nil;
@@ -3833,7 +4125,7 @@ void T1MetalRenderer::shutdown() {
         impl_->pipe_local_shadow_clear = nil; impl_->pipe_local_shadow_cull = nil;
         impl_->pipe_local_shadow_prefix = nil; impl_->pipe_local_shadow_scatter = nil; impl_->pipe_local_shadow_sort = nil;
         impl_->pipe_skin_batched = nil; impl_->pipe_light_prexform = nil; impl_->pipe_light_cluster = nil; impl_->pipe_ui_bin = nil;
-        impl_->pipe_sscs_compute = nil; impl_->pipe_ui_overlay_c11 = nil;
+        impl_->pipe_sscs_compute = nil; impl_->pipe_ui_overlay_c11 = nil; impl_->pipe_ui_overlay_inspect_c11 = nil;
         impl_->pipe_csm_c11 = nil; impl_->pipe_csm_c11_alphamask = nil;
         impl_->pipe_local_shadow_c11 = nil; impl_->pipe_local_shadow_c11_alphamask = nil;
         for (auto& p : impl_->pipe_raster_c11_cache) p = nil;
@@ -3866,13 +4158,19 @@ uint32_t T1MetalRenderer::register_static_mesh(const ReifyVertex* verts, uint32_
             impl_->record_resource_error("register_static_mesh: null pointers or zero vertex/index count", out_error);
             return T1_INVALID_INDEX;
         }
-        if (impl_->meshes.size() >= impl_->cfg.max_meshes) {
+        const bool reuse_slot = !impl_->free_static_mesh_slots.empty();
+        if (!reuse_slot && impl_->meshes.size() >= impl_->cfg.max_meshes) {
             impl_->record_resource_error("register_static_mesh: max_meshes capacity exceeded (" +
                                          std::to_string(impl_->cfg.max_meshes) + ")", out_error);
             return T1_INVALID_INDEX;
         }
-        if (impl_->next_vertex_offset + vert_count > impl_->cfg.max_vertices ||
-            impl_->next_index_offset + index_count > impl_->cfg.max_indices) {
+        const auto saved_vbo_pool = impl_->free_vbo_slices;
+        const uint32_t saved_nv   = impl_->next_vertex_offset;
+        uint32_t voff = 0u, vcap = 0u, ioff = 0u, icap = 0u;
+        if (!Impl::alloc_buffer_slice(impl_->free_vbo_slices, impl_->next_vertex_offset, impl_->cfg.max_vertices, vert_count, voff, vcap) ||
+            !Impl::alloc_buffer_slice(impl_->free_ibo_slices, impl_->next_index_offset, impl_->cfg.max_indices, index_count, ioff, icap)) {
+            impl_->free_vbo_slices    = saved_vbo_pool;
+            impl_->next_vertex_offset = saved_nv;
             impl_->record_resource_error("register_static_mesh: unified VBO/IBO capacity exceeded (verts=" +
                                          std::to_string(impl_->next_vertex_offset + vert_count) + "/" +
                                          std::to_string(impl_->cfg.max_vertices) + ", indices=" +
@@ -3881,10 +4179,13 @@ uint32_t T1MetalRenderer::register_static_mesh(const ReifyVertex* verts, uint32_
             return T1_INVALID_INDEX;
         }
 
-        const uint32_t voff = impl_->next_vertex_offset;
-        const uint32_t ioff = impl_->next_index_offset;
-        impl_->next_vertex_offset += vert_count;
-        impl_->next_index_offset  += index_count;
+        uint32_t mesh_id = 0u;
+        if (reuse_slot) {
+            mesh_id = impl_->free_static_mesh_slots.front();
+            impl_->free_static_mesh_slots.erase(impl_->free_static_mesh_slots.begin());
+        } else {
+            mesh_id = static_cast<uint32_t>(impl_->meshes.size());
+        }
 
         impl_->upload_buffer_slice(impl_->unified_vbo,
                                    static_cast<uint64_t>(voff) * sizeof(ReifyVertex),
@@ -3896,16 +4197,23 @@ uint32_t T1MetalRenderer::register_static_mesh(const ReifyVertex* verts, uint32_
                                    static_cast<uint64_t>(index_count) * sizeof(uint32_t));
 
         T1MetalMeshAllocation alloc{};
-        alloc.mesh_id        = static_cast<uint32_t>(impl_->meshes.size());
-        alloc.vertex_offset  = voff;
-        alloc.vertex_count   = vert_count;
-        alloc.index_offset   = ioff;
-        alloc.index_count    = index_count;
-        alloc.is_skinned     = false;
-        alloc.skin_slot      = T1_INVALID_INDEX;
-        alloc.default_mat_id = verts[0].material_index;
+        alloc.mesh_id         = mesh_id;
+        alloc.vertex_offset   = voff;
+        alloc.vertex_count    = vert_count;
+        alloc.vertex_capacity = vcap;
+        alloc.index_offset    = ioff;
+        alloc.index_count     = index_count;
+        alloc.index_capacity  = icap;
+        alloc.alive           = true;
+        alloc.is_skinned      = false;
+        alloc.skin_slot       = T1_INVALID_INDEX;
+        alloc.default_mat_id  = verts[0].material_index;
         compute_bound_sphere_static(verts, vert_count, alloc.bound_sphere);
-        impl_->meshes.push_back(alloc);
+        if (reuse_slot) {
+            impl_->meshes[mesh_id] = alloc;
+        } else {
+            impl_->meshes.push_back(alloc);
+        }
 
         if (alloc.mesh_id < impl_->cfg.max_meshes) {
             auto* mt = static_cast<AeGpuMeshDesc*>([impl_->mesh_table_buf contents]);
@@ -3921,6 +4229,125 @@ uint32_t T1MetalRenderer::register_static_mesh(const ReifyVertex* verts, uint32_
             mt[alloc.mesh_id] = desc;
         }
         return alloc.mesh_id;
+    }
+}
+
+bool T1MetalRenderer::update_static_mesh(uint32_t mesh_id,
+                                         const ReifyVertex* verts, uint32_t vert_count,
+                                         const uint32_t* indices, uint32_t index_count,
+                                         std::string* out_error) {
+    @autoreleasepool {
+        if (!impl_->initialized) {
+            impl_->record_resource_error("update_static_mesh: renderer not initialized", out_error);
+            return false;
+        }
+        if (mesh_id >= impl_->meshes.size() || !impl_->meshes[mesh_id].alive || impl_->meshes[mesh_id].is_skinned) {
+            impl_->record_resource_error("update_static_mesh: invalid, unregistered, or skinned mesh_id", out_error);
+            return false;
+        }
+        if (!verts || !indices || vert_count == 0u || index_count == 0u) {
+            impl_->record_resource_error("update_static_mesh: null pointers or zero vertex/index count", out_error);
+            return false;
+        }
+
+        auto& alloc = impl_->meshes[mesh_id];
+        uint32_t voff = alloc.vertex_offset;
+        uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+        uint32_t ioff = alloc.index_offset;
+        uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+
+        if (vert_count > vcap || index_count > icap) {
+            const auto saved_vbo = impl_->free_vbo_slices;
+            const auto saved_ibo = impl_->free_ibo_slices;
+            const uint32_t saved_nv = impl_->next_vertex_offset;
+            const uint32_t saved_ni = impl_->next_index_offset;
+            Impl::return_free_slice(impl_->free_vbo_slices, impl_->next_vertex_offset, voff, vcap);
+            Impl::return_free_slice(impl_->free_ibo_slices, impl_->next_index_offset, ioff, icap);
+            if (!Impl::alloc_buffer_slice(impl_->free_vbo_slices, impl_->next_vertex_offset, impl_->cfg.max_vertices, vert_count, voff, vcap) ||
+                !Impl::alloc_buffer_slice(impl_->free_ibo_slices, impl_->next_index_offset, impl_->cfg.max_indices, index_count, ioff, icap)) {
+                impl_->free_vbo_slices    = saved_vbo;
+                impl_->free_ibo_slices    = saved_ibo;
+                impl_->next_vertex_offset = saved_nv;
+                impl_->next_index_offset  = saved_ni;
+                impl_->record_resource_error("update_static_mesh: unified VBO/IBO capacity exceeded", out_error);
+                return false;
+            }
+        }
+
+        impl_->upload_buffer_slice(impl_->unified_vbo,
+                                   static_cast<uint64_t>(voff) * sizeof(ReifyVertex),
+                                   verts,
+                                   static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex));
+        impl_->upload_buffer_slice(impl_->unified_ibo,
+                                   static_cast<uint64_t>(ioff) * sizeof(uint32_t),
+                                   indices,
+                                   static_cast<uint64_t>(index_count) * sizeof(uint32_t));
+
+        alloc.vertex_offset   = voff;
+        alloc.vertex_count    = vert_count;
+        alloc.vertex_capacity = vcap;
+        alloc.index_offset    = ioff;
+        alloc.index_count     = index_count;
+        alloc.index_capacity  = icap;
+        alloc.default_mat_id  = verts[0].material_index;
+        compute_bound_sphere_static(verts, vert_count, alloc.bound_sphere);
+
+        if (mesh_id < impl_->cfg.max_meshes) {
+            auto* mt = static_cast<AeGpuMeshDesc*>([impl_->mesh_table_buf contents]);
+            AeGpuMeshDesc desc{};
+            std::memcpy(desc.bound_sphere, alloc.bound_sphere, sizeof(float) * 4);
+            desc.vertex_offset      = voff;
+            desc.vertex_count       = vert_count;
+            desc.index_offset       = ioff;
+            desc.index_count        = index_count;
+            desc.is_skinned         = 0u;
+            desc.skin_slot          = T1_INVALID_INDEX;
+            desc.prev_vertex_offset = T1_INVALID_INDEX;
+            mt[mesh_id] = desc;
+        }
+        return true;
+    }
+}
+
+bool T1MetalRenderer::unregister_static_mesh(uint32_t mesh_id, std::string* out_error) {
+    @autoreleasepool {
+        if (!impl_->initialized) {
+            impl_->record_resource_error("unregister_static_mesh: renderer not initialized", out_error);
+            return false;
+        }
+        if (mesh_id >= impl_->meshes.size() || !impl_->meshes[mesh_id].alive || impl_->meshes[mesh_id].is_skinned) {
+            impl_->record_resource_error("unregister_static_mesh: invalid, already unregistered, or skinned mesh_id", out_error);
+            return false;
+        }
+        auto& alloc = impl_->meshes[mesh_id];
+        const uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+        const uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+        Impl::return_free_slice(impl_->free_vbo_slices, impl_->next_vertex_offset, alloc.vertex_offset, vcap);
+        Impl::return_free_slice(impl_->free_ibo_slices, impl_->next_index_offset, alloc.index_offset, icap);
+
+        alloc.alive           = false;
+        alloc.vertex_offset   = 0u;
+        alloc.vertex_count    = 0u;
+        alloc.vertex_capacity = 0u;
+        alloc.index_offset    = 0u;
+        alloc.index_count     = 0u;
+        alloc.index_capacity  = 0u;
+        alloc.bound_sphere[0] = 0.0f; alloc.bound_sphere[1] = 0.0f;
+        alloc.bound_sphere[2] = 0.0f; alloc.bound_sphere[3] = 0.0f;
+
+        if (mesh_id < impl_->cfg.max_meshes) {
+            auto* mt = static_cast<AeGpuMeshDesc*>([impl_->mesh_table_buf contents]);
+            AeGpuMeshDesc desc{};
+            desc.skin_slot          = T1_INVALID_INDEX;
+            desc.prev_vertex_offset = T1_INVALID_INDEX;
+            mt[mesh_id] = desc;
+        }
+
+        auto it = std::lower_bound(impl_->free_static_mesh_slots.begin(), impl_->free_static_mesh_slots.end(), mesh_id);
+        if (it == impl_->free_static_mesh_slots.end() || *it != mesh_id) {
+            impl_->free_static_mesh_slots.insert(it, mesh_id);
+        }
+        return true;
     }
 }
 
@@ -4267,6 +4694,10 @@ uint32_t T1MetalRenderer::register_material(const T1PbrMaterial& mat_in, std::st
     std::memset(&pdst[id], 0, sizeof(T1CustomUserParamsGpu));
     std::memcpy(pdst[id].user_params, mat.custom_params, sizeof(mat.custom_params));
     return id;
+}
+
+uint32_t T1MetalRenderer::material_count() const noexcept {
+    return impl_ ? static_cast<uint32_t>(impl_->materials.size()) : 0u;
 }
 
 void T1MetalRenderer::update_material(uint32_t mat_id, const T1PbrMaterial& mat_in) {
@@ -4790,7 +5221,7 @@ fragment T1C11GbufOut t1_custom_mat_frag(
     vin.front_facing  = front_facing;
 
     uint tex_idx = (mat.custom_tex_index != T1_INVALID_INDEX && mat.custom_tex_index < T1_MAX_TEXTURES)
-                   ? mat.custom_tex_index : 0u;
+                   ? mat.custom_tex_index : T1_MAX_TEXTURES;
     T1CustomSurface s = eval_custom_surface(vin, ubo, customParams[in.mat_idx], uBindlessTex[tex_idx].tex, custom_samp);
 
     if (kCustomAlphaMask && s.alpha < mat.emissive_alpha.a) {
@@ -4871,7 +5302,7 @@ fragment float4 t1_custom_mat_trans_alpha_frag(
     vin.front_facing  = front_facing;
 
     uint tex_idx = (mat.custom_tex_index != T1_INVALID_INDEX && mat.custom_tex_index < T1_MAX_TEXTURES)
-                   ? mat.custom_tex_index : 0u;
+                   ? mat.custom_tex_index : T1_MAX_TEXTURES;
     T1CustomSurface s = eval_custom_surface(vin, ubo, customParams[in.mat_idx], uBindlessTex[tex_idx].tex, custom_samp);
     float alpha = clamp(s.alpha, 0.0f, 1.0f);
     if (alpha <= 1e-4f) discard_fragment();
@@ -4917,7 +5348,7 @@ fragment T1WboitOut t1_custom_mat_trans_wboit_frag(
     vin.front_facing  = front_facing;
 
     uint tex_idx = (mat.custom_tex_index != T1_INVALID_INDEX && mat.custom_tex_index < T1_MAX_TEXTURES)
-                   ? mat.custom_tex_index : 0u;
+                   ? mat.custom_tex_index : T1_MAX_TEXTURES;
     T1CustomSurface s = eval_custom_surface(vin, ubo, customParams[in.mat_idx], uBindlessTex[tex_idx].tex, custom_samp);
     float alpha = clamp(s.alpha, 0.0f, 1.0f);
     if (alpha <= 1e-4f) discard_fragment();
@@ -5485,6 +5916,27 @@ void T1MetalRenderer::set_strict_submission(bool enabled) {
     impl_->cfg.strict_submission = enabled;
 }
 
+void T1MetalRenderer::set_inspect_enabled(bool enabled) {
+    if (impl_) impl_->inspect_enabled_flag = enabled;
+}
+
+bool T1MetalRenderer::inspect_enabled() const noexcept {
+    return impl_ ? impl_->inspect_enabled_flag : false;
+}
+
+bool T1MetalRenderer::inspect_ready() const noexcept {
+    return impl_ && impl_->initialized && impl_->pipe_ui_overlay_inspect_c11 != nil;
+}
+
+uint32_t T1MetalRenderer::validation_error_count() const noexcept {
+    if (!impl_) return 0u;
+    return impl_->async->validation_errors.load(std::memory_order_relaxed);
+}
+
+bool T1MetalRenderer::validation_active() const noexcept {
+    return impl_ ? impl_->validation_active_flag : false;
+}
+
 bool T1MetalRenderer::attach_metal_layer(void* ca_metal_layer, bool display_sync_enabled, std::string& out_error) {
     @autoreleasepool {
         if (!impl_->initialized || !ca_metal_layer) {
@@ -5540,20 +5992,22 @@ bool T1MetalRenderer::resize(uint32_t new_width, uint32_t new_height, std::strin
 bool T1MetalRenderer::render_frame(const T1MetalFrameRecorder& rec,
                                    bool request_readback,
                                    T1FrameStats& out_stats,
-                                   T1ReadbackData* out_readback) {
-    return impl_->run_c11_frame(rec, request_readback, false, out_stats, out_readback);
+                                   T1ReadbackData* out_readback,
+                                   InspectCapture* out_inspect) {
+    return impl_->run_c11_frame(rec, request_readback, false, out_stats, out_readback, out_inspect);
 }
 
 bool T1MetalRenderer::present_frame(const T1MetalFrameRecorder& rec,
                                     T1FrameStats& out_stats) {
-    return impl_->run_c11_frame(rec, false, true, out_stats, nullptr);
+    return impl_->run_c11_frame(rec, false, true, out_stats, nullptr, nullptr);
 }
 
 bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                                           bool request_readback,
                                           bool present_wsi,
                                           T1FrameStats& out_stats,
-                                          T1ReadbackData* out_readback) {
+                                          T1ReadbackData* out_readback,
+                                          InspectCapture* out_inspect) {
     auto& impl = *this;
     @autoreleasepool {
         if (!impl.initialized) return false;
@@ -5630,8 +6084,11 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
         }
         out_stats.resource_error_count = impl.resource_error_count;
 
+        const bool inspect_active = (out_inspect != nullptr) && request_readback && !present_wsi;
         const bool run_taa = (impl.aa_mode == T1AaMode::Taa);
         if (run_taa) impl.ensure_taa_targets();
+        if (inspect_active) impl.ensure_inspect_targets();
+        std::vector<CausalDrawRecord> accepted_draw_table_3d;
 
         struct TranslucentItem {
             uint32_t slot    = 0u;
@@ -5731,7 +6188,7 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             uint32_t accepted = 0u;
             for (uint32_t i = 0u; i < ri_list.size() && accepted < impl.cfg.max_instances; ++i) {
                 const auto& ri = ri_list[i];
-                if (ri.mesh_id >= impl.meshes.size()) {
+                if (ri.mesh_id >= impl.meshes.size() || !impl.meshes[ri.mesh_id].alive || impl.meshes[ri.mesh_id].index_count == 0u) {
                     ++ledger.dropped_invalid_mesh;
                     ledger.record_first_error(SubmissionDropReason::InvalidMesh, i, ri.instance_id, ri.mesh_id, static_cast<uint32_t>(impl.meshes.size()));
                     continue;
@@ -5757,6 +6214,23 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                 gm.set_tint(1.0f, 1.0f, 1.0f, 1.0f);
                 maybe_route_translucent(accepted, ri.mesh_id, ri.material_id, dst_x[accepted], gm);
                 dst_m[accepted] = gm;
+                if (inspect_active) {
+                    CausalDrawRecord cre{};
+                    if (i < rec.draw_table_3d().size()) {
+                        cre = rec.draw_table_3d()[i];
+                    } else {
+                        cre.pass_name   = "gbuffer_3d";
+                        cre.entity_id   = ri.instance_id;
+                        cre.mesh_id     = ri.mesh_id;
+                        cre.material_id = ri.material_id;
+                    }
+                    cre.draw_index = accepted;
+                    cre.object_id  = gm.object_id;
+                    if (cre.material_id == T1_INVALID_INDEX && ri.mesh_id < impl.meshes.size()) {
+                        cre.material_id = impl.meshes[ri.mesh_id].default_mat_id;
+                    }
+                    accepted_draw_table_3d.push_back(std::move(cre));
+                }
                 total_tris += impl.meshes[ri.mesh_id].index_count / 3u;
                 ++accepted;
             }
@@ -5943,7 +6417,14 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                                       rec.local_shadows_enabled(), *ls_tbl_dst, local_shadow_overflow);
         const uint32_t active_local_views = ls_tbl_dst->header[0];
 
-        id<MTLCommandBuffer> cb = [impl.queue commandBuffer];
+        id<MTLCommandBuffer> cb = nil;
+        if (impl.cfg.enable_validation) {
+            MTLCommandBufferDescriptor* cbd = [[MTLCommandBufferDescriptor alloc] init];
+            cbd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+            cb = [impl.queue commandBufferWithDescriptor:cbd];
+        } else {
+            cb = [impl.queue commandBuffer];
+        }
         cb.label = present_wsi ? @"Reify_Metal_C11_WSI" : @"Reify_Metal_C11_Offscreen";
 
         const bool ts_ok = impl.ts_counters_supported && (fb.ts_buf != nil);
@@ -6100,7 +6581,8 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             auto* meta_dst = static_cast<T1SkinMorphMetaGpu*>([fb.skin_morph_meta contents]);
             auto* w_dst    = static_cast<float*>([fb.morph_weights contents]);
             uint32_t w_cursor = 0u;
-            const auto& mw_map = rec.morph_weights_map();
+            const auto& mw_map  = rec.morph_weights_map();
+            const auto& pmw_map = rec.prev_morph_weights_map();
             for (uint32_t s = 0u; s < skin_count && s < impl.cfg.max_meshes; ++s) {
                 const auto& sms = impl.skin_meshes[s];
                 T1SkinMorphMetaGpu mm{};
@@ -6121,13 +6603,27 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                         cur_w[m] = wv;
                     }
                     w_cursor += sms.morph_target_count;
-                    auto pit = impl.prev_morph_weights_by_mesh.find(sms.mesh_id);
-                    if (pit != impl.prev_morph_weights_by_mesh.end() &&
-                        pit->second.size() == sms.morph_target_count &&
+                    auto ep_it = pmw_map.find(sms.mesh_id);
+                    if (ep_it != pmw_map.end() && !ep_it->second.empty() &&
                         w_cursor + sms.morph_target_count <= impl.max_morph_weights_per_frame) {
                         mm.prev_weight_offset = w_cursor;
-                        std::memcpy(w_dst + w_cursor, pit->second.data(), sms.morph_target_count * sizeof(float));
+                        for (uint32_t m = 0u; m < sms.morph_target_count; ++m) {
+                            float pwv = (m < sms.default_morph_weights.size()) ? sms.default_morph_weights[m] : 0.0f;
+                            if (m < ep_it->second.size()) {
+                                pwv = std::isfinite(ep_it->second[m]) ? ep_it->second[m] : 0.0f;
+                            }
+                            w_dst[w_cursor + m] = pwv;
+                        }
                         w_cursor += sms.morph_target_count;
+                    } else {
+                        auto pit = impl.prev_morph_weights_by_mesh.find(sms.mesh_id);
+                        if (pit != impl.prev_morph_weights_by_mesh.end() &&
+                            pit->second.size() == sms.morph_target_count &&
+                            w_cursor + sms.morph_target_count <= impl.max_morph_weights_per_frame) {
+                            mm.prev_weight_offset = w_cursor;
+                            std::memcpy(w_dst + w_cursor, pit->second.data(), sms.morph_target_count * sizeof(float));
+                            w_cursor += sms.morph_target_count;
+                        }
                     }
                     impl.prev_morph_weights_by_mesh[sms.mesh_id] = std::move(cur_w);
                 }
@@ -6272,9 +6768,10 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             rpd.colorAttachments[4].texture = impl.rt_shadow_mask;  rpd.colorAttachments[4].loadAction = MTLLoadActionClear; rpd.colorAttachments[4].clearColor = MTLClearColorMake(0,0,0,0); rpd.colorAttachments[4].storeAction = MTLStoreActionStore;
             rpd.colorAttachments[5].texture = use_hdr_pipeline ? impl.rt_hdr_color : impl.rt_color_out;
             rpd.colorAttachments[5].loadAction = MTLLoadActionDontCare; rpd.colorAttachments[5].storeAction = MTLStoreActionStore;
-            rpd.colorAttachments[6].texture = run_sscs ? impl.rt_octn_flags : impl.rt_octn_flags_memless;
+            const bool store_octn = run_sscs || inspect_active;
+            rpd.colorAttachments[6].texture = store_octn ? impl.rt_octn_flags : impl.rt_octn_flags_memless;
             rpd.colorAttachments[6].loadAction = MTLLoadActionClear; rpd.colorAttachments[6].clearColor = MTLClearColorMake(0,0,0,0);
-            rpd.colorAttachments[6].storeAction = run_sscs ? MTLStoreActionStore : MTLStoreActionDontCare;
+            rpd.colorAttachments[6].storeAction = store_octn ? MTLStoreActionStore : MTLStoreActionDontCare;
             rpd.colorAttachments[7].texture = run_taa ? impl.rt_motion_taa : impl.rt_motion_memless;
             rpd.colorAttachments[7].loadAction = MTLLoadActionClear; rpd.colorAttachments[7].clearColor = MTLClearColorMake(0,0,0,0);
             rpd.colorAttachments[7].storeAction = run_taa ? MTLStoreActionStore : MTLStoreActionDontCare;
@@ -6297,7 +6794,8 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                 const uint32_t cslot_mask = impl.active_custom_mat_slot_mask;
                 id<MTLRenderPipelineState> base_pso = impl.get_or_create_raster_c11_pso(
                     impl.has_alpha_mask_mat, cslot_mask != 0u, use_hdr_pipeline,
-                    impl.has_double_sided_mat, impl.has_surf_program_mat, impl.has_micro_detail_mat);
+                    impl.has_double_sided_mat, impl.has_surf_program_mat, impl.has_micro_detail_mat,
+                    inspect_active);
                 if (!base_pso) {
                     [re endEncoding];
                     return false;
@@ -6366,7 +6864,7 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             [re setFragmentTexture:impl.rt_local_shadow_atlas atIndex:1];
             [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            if (!has_post_pass && ui_count > 0u) {
+            if (!has_post_pass && !inspect_active && ui_count > 0u) {
                 [re setRenderPipelineState:impl.pipe_ui_tbdr];
                 [re setFragmentBuffer:fb.ubo offset:0 atIndex:0];
                 [re setFragmentBuffer:fb.ui_cmds offset:0 atIndex:1];
@@ -6650,13 +7148,17 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             [xre endEncoding];
         }
 
-        // Pass 4 (When any post/translucent/AA pass ran): 2-Level 16x16 Tile-Binned UI Overlay Compute
-        if (has_post_pass && ui_count > 0u) {
-            id<MTLComputeCommandEncoder> ce = make_timed_ce(kTsUi, @"Pass4_2LevelTiled_UI");
-            [ce setComputePipelineState:impl.pipe_ui_overlay_c11];
+        // Pass 4 (When any post/translucent/AA pass ran, or when InspectCapture is active): 2-Level 16x16 Tile-Binned UI Overlay Compute
+        if ((has_post_pass || inspect_active) && ui_count > 0u) {
+            id<MTLComputeCommandEncoder> ce = make_timed_ce(kTsUi, inspect_active ? @"Pass4_2LevelTiled_UI_Inspect" : @"Pass4_2LevelTiled_UI");
+            [ce setComputePipelineState:(inspect_active ? impl.pipe_ui_overlay_inspect_c11 : impl.pipe_ui_overlay_c11)];
             [ce setBuffer:fb.ubo offset:0 atIndex:0]; [ce setBuffer:fb.ui_cmds offset:0 atIndex:1]; [ce setBuffer:impl.ui_tile_buf offset:0 atIndex:2];
             [ce setTextures:impl.ui_textures.data() withRange:NSMakeRange(0, T1_MAX_UI_TEXTURES)];
             [ce setTexture:impl.rt_color_out atIndex:16];
+            if (inspect_active) {
+                [ce setTexture:impl.rt_inspect_ui_id atIndex:17];
+                [ce setTexture:impl.rt_inspect_ui_hits atIndex:18];
+            }
             [ce dispatchThreadgroups:MTLSizeMake((impl.cfg.width + 7u) / 8u, (impl.cfg.height + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [ce endEncoding];
         }
@@ -6685,6 +7187,7 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             [cb presentDrawable:drawable];
         } else if (request_readback) {
             impl.ensure_readback_buffers(impl.cfg.width, impl.cfg.height);
+            if (inspect_active) impl.ensure_inspect_readback_buffers(impl.cfg.width, impl.cfg.height);
             const NSUInteger row_b = static_cast<NSUInteger>(impl.cfg.width) * 4u, img_b = row_b * impl.cfg.height;
             MTLBlitPassDescriptor* bpd = [MTLBlitPassDescriptor blitPassDescriptor];
             if (ts_ok) {
@@ -6701,6 +7204,13 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             [blit copyFromTexture:impl.rt_object_id   sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_object_id   destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
             [blit copyFromTexture:impl.rt_depth       sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_depth       destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
             [blit copyFromTexture:impl.rt_shadow_mask sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_shadow_mask destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
+            if (inspect_active) {
+                [blit copyFromTexture:impl.rt_octn_flags sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_octn_flags destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
+                if (ui_count > 0u) {
+                    [blit copyFromTexture:impl.rt_inspect_ui_id   sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_inspect_ui_id   destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
+                    [blit copyFromTexture:impl.rt_inspect_ui_hits sourceSlice:0 sourceLevel:0 sourceOrigin:org sourceSize:sz toBuffer:impl.rb_inspect_ui_hits destinationOffset:0 destinationBytesPerRow:row_b destinationBytesPerImage:img_b];
+                }
+            }
             [blit endEncoding];
         }
 
@@ -6771,6 +7281,9 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                 std::lock_guard<std::mutex> lk(async_ref->timing_mtx);
                 async_ref->completed_gpu_ms.push_back(gms);
             }
+            if (completedCb.status == MTLCommandBufferStatusError || completedCb.error != nil) {
+                async_ref->validation_errors.fetch_add(1u, std::memory_order_relaxed);
+            }
             if (is_wsi) {
                 if (completedCb.status == MTLCommandBufferStatusCompleted) async_ref->wsi_frames_presented.fetch_add(1u, std::memory_order_relaxed);
                 else async_ref->wsi_frames_dropped.fetch_add(1u, std::memory_order_relaxed);
@@ -6831,7 +7344,109 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
         const auto* o_ptr = static_cast<const uint32_t*>([impl.rb_object_id contents]);
         const auto* d_ptr = static_cast<const float*>([impl.rb_depth contents]);
         const auto* s_ptr = static_cast<const float*>([impl.rb_shadow_mask contents]);
-        std::vector<uint32_t> clean_oid(o_ptr, o_ptr + n_px);
+        std::vector<uint32_t> clean_oid(n_px, 0u);
+        if (inspect_active) {
+            if (rec.has_scene_delta() && accepted_draw_table_3d.empty()) {
+                accepted_draw_table_3d.reserve(instance_count);
+                for (uint32_t i = 0u; i < instance_count && i < impl.soa_metas_cache.size(); ++i) {
+                    const auto& gm = impl.soa_metas_cache[i];
+                    CausalDrawRecord cre{};
+                    cre.pass_name   = "gbuffer_3d";
+                    cre.draw_index  = i;
+                    cre.object_id   = gm.object_id;
+                    cre.entity_id   = gm.object_id;
+                    cre.mesh_id     = gm.mesh_id;
+                    cre.material_id = (gm.material_override != T1_INVALID_INDEX)
+                        ? gm.material_override
+                        : ((gm.mesh_id < impl.meshes.size()) ? impl.meshes[gm.mesh_id].default_mat_id : 0u);
+                    accepted_draw_table_3d.push_back(std::move(cre));
+                }
+            }
+            for (size_t p = 0u; p < n_px; ++p) {
+                const uint32_t raw = o_ptr[p];
+                if (raw != 0u) {
+                    const uint32_t di = (raw & 0x7FFFFFFFu) - 1u;
+                    clean_oid[p] = (di < accepted_draw_table_3d.size()) ? accepted_draw_table_3d[di].object_id : raw;
+                }
+            }
+            out_inspect->active_tier   = QualityTier::T1;
+            out_inspect->width         = impl.cfg.width;
+            out_inspect->height        = impl.cfg.height;
+            out_inspect->output_width  = impl.cfg.width;
+            out_inspect->output_height = impl.cfg.height;
+            out_inspect->ndc_y_up      = true;
+            std::memcpy(out_inspect->inv_view_proj, unjit_inv_vp, sizeof(float) * 16);
+            std::memcpy(out_inspect->cam_pos,       cam.position, sizeof(float) * 3);
+            out_inspect->z_near = cam.z_near;
+            out_inspect->z_far  = cam.z_far;
+            out_inspect->rgb_rgba8.assign(c_ptr, c_ptr + n_px * 4u);
+            out_inspect->scene_packed_id.assign(o_ptr, o_ptr + n_px);
+            out_inspect->trans_packed_id.clear();
+            out_inspect->depth_revz.assign(d_ptr, d_ptr + n_px);
+
+            out_inspect->shadow_contact_rgba16f.resize(n_px * 4u);
+            const uint16_t zero_f16 = f32_to_f16_bits(0.0f);
+            const uint16_t one_f16  = f32_to_f16_bits(1.0f);
+            for (size_t p = 0u; p < n_px; ++p) {
+                const uint16_t sh_f16 = f32_to_f16_bits(s_ptr[p]);
+                out_inspect->shadow_contact_rgba16f[p * 4u + 0u] = sh_f16;
+                out_inspect->shadow_contact_rgba16f[p * 4u + 1u] = zero_f16;
+                out_inspect->shadow_contact_rgba16f[p * 4u + 2u] = sh_f16;
+                out_inspect->shadow_contact_rgba16f[p * 4u + 3u] = (o_ptr[p] != 0u) ? one_f16 : zero_f16;
+            }
+
+            const auto* oct_ptr = static_cast<const uint32_t*>([impl.rb_octn_flags contents]);
+            out_inspect->normal_rough_rgba16f.resize(n_px * 4u);
+            const uint16_t rough_half = f32_to_f16_bits(0.5f);
+            for (size_t p = 0u; p < n_px; ++p) {
+                float nrm[3] = {0.0f, 1.0f, 0.0f};
+                if (o_ptr[p] != 0u) {
+                    unpack_octn_cpu(oct_ptr[p], nrm);
+                }
+                out_inspect->normal_rough_rgba16f[p * 4u + 0u] = f32_to_f16_bits(nrm[0]);
+                out_inspect->normal_rough_rgba16f[p * 4u + 1u] = f32_to_f16_bits(nrm[1]);
+                out_inspect->normal_rough_rgba16f[p * 4u + 2u] = f32_to_f16_bits(nrm[2]);
+                out_inspect->normal_rough_rgba16f[p * 4u + 3u] = rough_half;
+            }
+
+            out_inspect->overdraw_count.resize(n_px, 0u);
+            if (ui_count > 0u) {
+                const auto* ui_id_ptr   = static_cast<const uint32_t*>([impl.rb_inspect_ui_id contents]);
+                const auto* ui_hits_ptr = static_cast<const uint32_t*>([impl.rb_inspect_ui_hits contents]);
+                out_inspect->ui_packed_id.assign(ui_id_ptr, ui_id_ptr + n_px);
+                for (size_t p = 0u; p < n_px; ++p) {
+                    out_inspect->overdraw_count[p] = ((o_ptr[p] != 0u) ? 1u : 0u) + ui_hits_ptr[p];
+                }
+            } else {
+                out_inspect->ui_packed_id.assign(n_px, 0u);
+                for (size_t p = 0u; p < n_px; ++p) {
+                    out_inspect->overdraw_count[p] = (o_ptr[p] != 0u) ? 1u : 0u;
+                }
+            }
+
+            out_inspect->draw_table_3d = std::move(accepted_draw_table_3d);
+            if (rec.ui_span() && rec.ui_span_count() > 0u) {
+                out_inspect->draw_table_ui.clear();
+                out_inspect->draw_table_ui.reserve(ui_count);
+                for (uint32_t u = 0u; u < ui_count; ++u) {
+                    CausalDrawRecord urec{};
+                    urec.pass_name   = "ui_overlay";
+                    urec.draw_index  = u;
+                    urec.mesh_id     = T1_INVALID_INDEX;
+                    urec.material_id = rec.ui_span()[u].texture_id;
+                    urec.object_id   = u + 1u;
+                    out_inspect->draw_table_ui.push_back(std::move(urec));
+                }
+            } else {
+                out_inspect->draw_table_ui = rec.draw_table_ui();
+                if (out_inspect->draw_table_ui.size() > ui_count) {
+                    out_inspect->draw_table_ui.resize(ui_count);
+                }
+            }
+            out_inspect->finalize_from_gpu_buffers();
+        } else {
+            clean_oid.assign(o_ptr, o_ptr + n_px);
+        }
         if (impl.compute_sha256_on_readback) {
             out_stats.frame_sha256     = metal_sha256_hex(c_ptr, n_px * 4u);
             out_stats.object_id_sha256 = metal_sha256_hex(clean_oid.data(), n_px * sizeof(uint32_t));
@@ -6973,6 +7588,9 @@ T1MetalDeviceInfo T1MetalRenderer::device_info() const {
     info.gpu_indirect_instancing_active    = impl_->initialized;
     const char* dbg = std::getenv("MTL_DEBUG_LAYER");
     info.mtl_debug_layer_env               = (dbg && dbg[0] == '1');
+    info.validation_requested              = impl_->validation_requested_flag;
+    info.validation_active                 = impl_->validation_active_flag;
+    info.validation_error_count            = impl_->async->validation_errors.load(std::memory_order_relaxed);
     return info;
 }
 
@@ -7013,7 +7631,9 @@ T1MetalMemoryBreakdown T1MetalRenderer::memory_breakdown() const {
     }
 
     mb.readback_bytes = buf_sz(impl_->rb_color) + buf_sz(impl_->rb_object_id) +
-                        buf_sz(impl_->rb_depth) + buf_sz(impl_->rb_shadow_mask);
+                        buf_sz(impl_->rb_depth) + buf_sz(impl_->rb_shadow_mask) +
+                        buf_sz(impl_->rb_octn_flags) + buf_sz(impl_->rb_inspect_ui_id) +
+                        buf_sz(impl_->rb_inspect_ui_hits);
     mb.engine_buffers_bytes = mb.geometry_bytes + mb.dynamic_frame_bytes + mb.readback_bytes;
 
     mb.csm_shadow_bytes = tex_sz(impl_->rt_csm_depth) + tex_sz(impl_->rt_local_shadow_atlas);
@@ -7021,6 +7641,7 @@ T1MetalMemoryBreakdown T1MetalRenderer::memory_breakdown() const {
                           tex_sz(impl_->rt_albedo_metal) + tex_sz(impl_->rt_normal_rough) +
                           tex_sz(impl_->rt_emissive_ao) + tex_sz(impl_->rt_color_out) +
                           tex_sz(impl_->rt_shadow_mask) + tex_sz(impl_->rt_octn_flags_memless) + tex_sz(impl_->rt_octn_flags) +
+                          tex_sz(impl_->rt_inspect_ui_id) + tex_sz(impl_->rt_inspect_ui_hits) +
                           tex_sz(impl_->rt_motion_memless) + tex_sz(impl_->rt_motion_taa) +
                           tex_sz(impl_->rt_post_scratch) +
                           tex_sz(impl_->rt_hdr_color) + tex_sz(impl_->rt_wboit_accum) +

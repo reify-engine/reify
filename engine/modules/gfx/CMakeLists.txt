@@ -8,6 +8,8 @@ if(APPLE)
 
   add_library(ae_gfx STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/t1_metal.mm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/inspect_causal.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/why_invisible.cpp"
   )
   set_target_properties(ae_gfx PROPERTIES
     OBJCXX_STANDARD 20
@@ -51,6 +53,9 @@ if(APPLE)
     endif()
     if(AE_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/tests/gfx/CMakeLists.txt")
       include("${CMAKE_SOURCE_DIR}/tests/gfx/CMakeLists.txt")
+    endif()
+    if(AE_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/tests/gfx_geo/metal_tests.cmake")
+      include("${CMAKE_SOURCE_DIR}/tests/gfx_geo/metal_tests.cmake")
     endif()
   endfunction()
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_gfx_register_apple_r4b)

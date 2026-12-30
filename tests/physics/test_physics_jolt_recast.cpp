@@ -99,17 +99,19 @@ int main() {
     // -------------------------------------------------------------------------
     // 3. Astra P0-05 Atomic Failure Preservation Matrix
     // -------------------------------------------------------------------------
-    // Case A: saved_chars=1 -> target_chars=0 (Astra exact repro!)
+    // Case A: saved_chars=1 -> target_chars=0 (strict rejects atomically; default U3 rebuilds 0-bit identically!)
     PhysicsWorld pw_0char;
     (void)pw_0char.init({});
     pw_0char.build_perimeter_walls(12.0f, 4.0f);
     pw_0char.optimize_broad_phase();
     pw_0char.step(1.0f / 60.0f);
     const u64 h_0char_before = pw_0char.compute_layer_a_hash();
-    const bool reject_0char = (!pw_0char.restore_snapshot(snap_1char)) &&
-                              (pw_0char.compute_layer_a_hash() == h_0char_before);
+    const bool reject_0char = (!pw_0char.restore_snapshot(snap_1char, nullptr, false)) &&
+                              (pw_0char.compute_layer_a_hash() == h_0char_before) &&
+                              pw_0char.restore_snapshot(snap_1char) &&
+                              (pw_0char.compute_layer_a_hash() == hash_after_dv);
 
-    // Case B: saved_chars=1 -> target_chars=2
+    // Case B: saved_chars=1 -> target_chars=2 (strict rejects atomically; default U3 rebuilds 0-bit identically!)
     PhysicsWorld pw_2char;
     (void)pw_2char.init({});
     pw_2char.build_perimeter_walls(12.0f, 4.0f);
@@ -118,8 +120,10 @@ int main() {
     pw_2char.optimize_broad_phase();
     pw_2char.step(1.0f / 60.0f);
     const u64 h_2char_before = pw_2char.compute_layer_a_hash();
-    const bool reject_2char = (!pw_2char.restore_snapshot(snap_1char)) &&
-                              (pw_2char.compute_layer_a_hash() == h_2char_before);
+    const bool reject_2char = (!pw_2char.restore_snapshot(snap_1char, nullptr, false)) &&
+                              (pw_2char.compute_layer_a_hash() == h_2char_before) &&
+                              pw_2char.restore_snapshot(snap_1char) &&
+                              (pw_2char.compute_layer_a_hash() == hash_after_dv);
 
     // Case C: body topology mismatch (extra dynamic box in target world)
     PhysicsWorld pw_topo;
@@ -130,8 +134,10 @@ int main() {
     pw_topo.optimize_broad_phase();
     pw_topo.step(1.0f / 60.0f);
     const u64 h_topo_before = pw_topo.compute_layer_a_hash();
-    const bool reject_topo = (!pw_topo.restore_snapshot(snap_1char)) &&
-                             (pw_topo.compute_layer_a_hash() == h_topo_before);
+    const bool reject_topo = (!pw_topo.restore_snapshot(snap_1char, nullptr, false)) &&
+                             (pw_topo.compute_layer_a_hash() == h_topo_before) &&
+                             pw_topo.restore_snapshot(snap_1char) &&
+                             (pw_topo.compute_layer_a_hash() == hash_after_dv);
 
     // Case D: truncated snapshot (-1 byte) on matching world -> atomic preservation
     pw_src.step(1.0f / 60.0f);
@@ -165,15 +171,20 @@ int main() {
     PhysicsSnapshot snap_shape{};
     if (!pw_shape_src.save_snapshot(snap_shape)) all_ok = false;
 
+    const u64 h_shape_src = pw_shape_src.compute_layer_a_hash();
     auto verify_zero_bit_mutation = [&](PhysicsWorld& target) -> bool {
         PhysicsSnapshot before_snap{}, after_snap{};
         if (!target.save_snapshot(before_snap)) return false;
         const u64 h_before = target.compute_layer_a_hash();
-        const bool restored = target.restore_snapshot(snap_shape);
-        if (restored) return false;
+        // Strict mode must reject topology mismatch with 0-bit mutation
+        const bool strict_restored = target.restore_snapshot(snap_shape, nullptr, false);
+        if (strict_restored) return false;
         if (!target.save_snapshot(after_snap)) return false;
         const u64 h_after = target.compute_layer_a_hash();
-        return (h_before == h_after) && (before_snap.bytes == after_snap.bytes);
+        if ((h_before != h_after) || (before_snap.bytes != after_snap.bytes)) return false;
+        // Default U3 mode must deterministically rebuild topology & restore 0-bit identical Layer A hash!
+        if (!target.restore_snapshot(snap_shape)) return false;
+        return target.compute_layer_a_hash() == h_shape_src;
     };
 
     // Case G: Same body ID order, Box -> Sphere

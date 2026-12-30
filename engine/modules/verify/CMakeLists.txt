@@ -82,8 +82,11 @@ add_library(reify_cli_obj OBJECT
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/deadline_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/obligations_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/jit_multiverse_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/consensus_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/prove_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/query_causal_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/continuum_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/chrono_crowd_cli.cpp"
 )
 target_include_directories(reify_cli_obj PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -103,6 +106,7 @@ set_source_files_properties(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/deadline_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/obligations_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/jit_multiverse_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/consensus_cli.cpp"
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
 set(_ae_v02_det_opts
@@ -120,6 +124,8 @@ set_source_files_properties(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/verify/spacetime_ledger.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/prove_cli.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/query_causal_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/continuum_cli.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/chrono_crowd_cli.cpp"
   PROPERTIES COMPILE_OPTIONS "${_ae_v02_det_opts}"
 )
 target_compile_definitions(reify_cli_obj PRIVATE
@@ -132,7 +138,7 @@ if(TARGET ae_sim)
 endif()
 target_compile_features(reify_cli_obj PRIVATE cxx_std_23)
 
-# Official Reify v0.2.0 deterministic headless CLI (`reify`)
+# Official Reify v1.0 deterministic headless CLI (`reify`)
 add_executable(reify $<TARGET_OBJECTS:reify_cli_obj>)
 target_link_libraries(reify PRIVATE ae_verify)
 add_dependencies(reify ae_plugin_worker)
@@ -522,7 +528,7 @@ if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO
   endfunction()
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_c24_composite_endurance_test)
 
-  # Lane 4B Purity Remediation Regression Suite
+  # CLI & Verification Determinism Regression Suite
   function(_ae_register_purity_lane4b_test)
     if(TARGET ae_verify AND TARGET reify AND TARGET game_v3_full AND TARGET game_c13_why_causal)
       add_executable(ae_purity_lane4b_test "${AE_REPO_ROOT}/tests/verify/ae_purity_lane4b_test.cpp")

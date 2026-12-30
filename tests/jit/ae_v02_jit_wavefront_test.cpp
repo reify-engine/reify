@@ -963,6 +963,120 @@ void testMultiverseCli(const char* reify_exe) {
     fs::remove_all(tmp_dir, ec);
 }
 
+// =============================================================================
+// Test 6: Early RET Parity, Large-Loop ARM64 Branch Range & >1 MiB Dirty Bitmap
+// =============================================================================
+void testJitSoundnessRegressions() {
+    std::printf("[Test 6] Early RET 0-bit parity, ARM64 CBNZ long-branch & >1 MiB dirty-page bitmap...\n");
+
+    // 6a. Early RET mid-stream: native x86_64/ARM64 MUST jump to epilogue and NEVER execute trailing stores!
+    {
+        AeIrProgram prog{};
+        prog.state_bytes = 16u;
+        prog.slack_slots = 1u;
+        prog.consts      = {1.0f, 2.0f};
+        prog.code        = {
+            {AeIrOp::CONST_F32,   0u, 0u, 0u, 0u}, // r0 = 1.0f
+            {AeIrOp::STORE_STATE, 0u, 0u, 0u, 0u}, // state[0] = 1.0f
+            {AeIrOp::RET,         0u, 0u, 0u, 0u}, // EARLY RET -> must skip the following 2.0f store!
+            {AeIrOp::CONST_F32,   1u, 0u, 0u, 1u}, // r1 = 2.0f
+            {AeIrOp::STORE_STATE, 0u, 1u, 0u, 0u}, // state[0] = 2.0f (UNREACHABLE!)
+            {AeIrOp::RET,         0u, 0u, 0u, 0u},
+        };
+        const VerifyProof vp = verifyProgram(prog);
+        CHECK(vp.ok(), "Early-RET program must verify OK");
+
+        CompiledBatch batch;
+        CHECK(batch.compile({prog}), "Early-RET program must compile OK");
+
+        for (ExecBackend bk : {ExecBackend::Interpreter, ExecBackend::NativeScalar}) {
+            alignas(32) f32 st[4]{};
+            alignas(32) f32 sl[1]{1e30f};
+            batch[0].runScalar(st, sl, 1u, bk);
+            CHECK(st[0] == 1.0f, "Early RET scalar execution must return 1.0f (not fall through to 2.0f)");
+        }
+        for (ExecBackend bk : {ExecBackend::PortableSimd, ExecBackend::NativeWave}) {
+            const u32 W = batch[0].wavefront_width;
+            std::vector<f32> st_aosoa(4u * W, 0.0f);
+            std::vector<f32> sl_aosoa(1u * W, 1e30f);
+            batch[0].runWavefront(st_aosoa.data(), sl_aosoa.data(), 1u, bk);
+            for (u32 lane = 0u; lane < W; ++lane) {
+                CHECK(st_aosoa[lane] == 1.0f, "Early RET wavefront must return 1.0f across all lanes");
+            }
+        }
+
+        // Verify ARM64 emitter emits an unconditional B branch for the non-terminal RET
+        for (bool wide : {false, true}) {
+            std::vector<u8> buf(estimateArm64CodeBytes(prog), 0u);
+            const usize sz = emitArm64(prog, buf.data(), buf.size(), wide);
+            CHECK(sz >= 24u && (sz % 4u) == 0u, "ARM64 early-RET code size valid");
+            bool saw_uncond_b = false;
+            for (usize i = 0u; i + 4u <= sz; i += 4u) {
+                const u32 w = static_cast<u32>(buf[i]) |
+                              (static_cast<u32>(buf[i + 1u]) << 8u) |
+                              (static_cast<u32>(buf[i + 2u]) << 16u) |
+                              (static_cast<u32>(buf[i + 3u]) << 24u);
+                if ((w & 0xFC000000u) == 0x14000000u) saw_uncond_b = true;
+            }
+            CHECK(saw_uncond_b, "ARM64 emitter must emit unconditional B to epilogue for early RET");
+        }
+    }
+
+    // 6b. ARM64 CBNZ > 262,144 words long-branch fallback (CBZ +2; B rel26)
+    {
+        AeIrProgram big_loop{};
+        big_loop.state_bytes = 32u;
+        big_loop.slack_slots = 1u;
+        big_loop.consts      = {1.0f};
+        big_loop.code.reserve(70010u);
+        big_loop.code.push_back({AeIrOp::CONST_F32, 0u, 0u, 0u, 0u});
+        big_loop.code.push_back({AeIrOp::FOR_BEGIN, 0u, 0u, 0u, 2u | (0u << 16u)});
+        // Each CANON_FP emits >= 4 ARM64 words (scalar & NEON) -> 70,000 ops > 280,000 words (> 262,144 imm19 limit!)
+        for (u32 k = 0u; k < 70000u; ++k) {
+            big_loop.code.push_back({AeIrOp::CANON_FP, 0u, 0u, 0u, 0u});
+        }
+        big_loop.code.push_back({AeIrOp::FOR_END,     0u, 0u, 0u, 0u});
+        big_loop.code.push_back({AeIrOp::STORE_STATE, 0u, 0u, 0u, 0u});
+        big_loop.code.push_back({AeIrOp::RET,         0u, 0u, 0u, 0u});
+
+        for (bool wide : {false, true}) {
+            const usize cap = estimateArm64CodeBytes(big_loop);
+            std::vector<u8> buf(cap, 0u);
+            const usize sz = emitArm64(big_loop, buf.data(), buf.size(), wide);
+            CHECK(sz > 262144u * 4u && (sz % 4u) == 0u, "ARM64 long loop must emit > 262,144 words cleanly");
+            // Check for CBZ w9, +2 (0x34000049) immediately followed by negative B rel26 (0x17xxxxxx)
+            bool saw_cbz_plus2_then_neg_b = false;
+            for (usize i = 0u; i + 8u <= sz; i += 4u) {
+                const u32 w0 = static_cast<u32>(buf[i]) | (static_cast<u32>(buf[i + 1u]) << 8u) |
+                               (static_cast<u32>(buf[i + 2u]) << 16u) | (static_cast<u32>(buf[i + 3u]) << 24u);
+                const u32 w1 = static_cast<u32>(buf[i + 4u]) | (static_cast<u32>(buf[i + 5u]) << 8u) |
+                               (static_cast<u32>(buf[i + 6u]) << 16u) | (static_cast<u32>(buf[i + 7u]) << 24u);
+                if (w0 == 0x34000049u && (w1 & 0xFE000000u) == 0x16000000u) {
+                    saw_cbz_plus2_then_neg_b = true;
+                    break;
+                }
+            }
+            CHECK(saw_cbz_plus2_then_neg_b,
+                  "ARM64 loop > 262,144 words must use CBZ w9, +2 + B rel26 (never truncate CBNZ imm19)");
+        }
+    }
+
+    // 6c. > 1 MiB dirty-page bitmap tracking (pages >= 256 up to 64 MiB)
+    {
+        constexpr u32 kReadPage  = 300u;   // 1.2 MiB (> 256-page old cap)
+        constexpr u32 kWritePage = 16000u; // 62.5 MiB (near 64 MiB ceiling)
+        KernelBuilder kb(64u * 1024u * 1024u, 1u);
+        auto v = kb.load_f32(kReadPage * 4096u);
+        kb.store_f32(kWritePage * 4096u, v + kb.const_f32(3.0f));
+        const AeIrProgram prog = kb.build();
+        const VerifyProof vp   = verifyProgram(prog);
+        CHECK(vp.ok(), "> 1 MiB state kernel must verify OK");
+        CHECK(vp.isReadPageTouched(kReadPage),  "Page 300 (> 1 MiB) must be tracked in read dirty bitmap");
+        CHECK(vp.isWritePageDirty(kWritePage),  "Page 16000 (~62.5 MiB) must be tracked in write dirty bitmap");
+        CHECK(!vp.isWritePageDirty(kReadPage),  "Read-only page 300 must not be marked write-dirty");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -970,6 +1084,7 @@ int main(int argc, char** argv) {
     testSpecialFpBoundariesAndMxcsr();
     testMultiverse1024x8();
     testArm64AndX86EncodingInvariants();
+    testJitSoundnessRegressions();
     if (argc >= 2) {
         testMultiverseCli(argv[1]);
     }

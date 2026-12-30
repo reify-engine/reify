@@ -385,6 +385,23 @@ ContinuousProofResult proveContinuousBox(const ContinuousProofRequest& req) {
         }
     }
 
+    // Reject NaN / non-finite / inverted / empty constraint bounds so NaN thresholds can NEVER prove safe.
+    for (usize k = 0; k < n_out; ++k) {
+        const auto& c = req.constraints[k];
+        const bool bad_sense  = (!c.has_lo && !c.has_hi);
+        const bool bad_lo     = (c.has_lo && !is_finite_f64(c.lo));
+        const bool bad_hi     = (c.has_hi && !is_finite_f64(c.hi));
+        const bool bad_order  = (c.has_lo && c.has_hi && c.lo > c.hi);
+        const bool bad_weight = is_nan_f64(c.smear_weight);
+        if (bad_sense || bad_lo || bad_hi || bad_order || bad_weight) {
+            res.verdict                   = ProofVerdict::UNDETERMINED;
+            res.certified_volume_ratio    = 0.0;
+            res.undetermined_volume_ratio = 1.0;
+            res.worst_candidate_box       = req.root_box;
+            return res;
+        }
+    }
+
     // Track normalized volume over non-degenerate axes so zero-width axes (point parameters) still compute valid ratios.
     std::vector<f64> root_widths(dim, 0.0);
     for (usize i = 0; i < dim; ++i) {
@@ -404,6 +421,21 @@ ContinuousProofResult proveContinuousBox(const ContinuousProofRequest& req) {
 
     std::vector<ae::core::u8> hash_stream;
     hash_stream.reserve(512u);
+
+    // Bind root box bounds and every constraint sense + threshold into proof_hash_64.
+    appendLeU32(hash_stream, static_cast<u32>(dim));
+    for (usize i = 0; i < dim; ++i) {
+        appendLeF64(hash_stream, req.root_box.lo[i]);
+        appendLeF64(hash_stream, req.root_box.hi[i]);
+    }
+    appendLeU32(hash_stream, static_cast<u32>(n_out));
+    for (usize k = 0; k < n_out; ++k) {
+        const auto& c = req.constraints[k];
+        const u32 sense = (c.has_lo ? 1u : 0u) | (c.has_hi ? 2u : 0u);
+        appendLeU32(hash_stream, sense);
+        if (c.has_lo) appendLeF64(hash_stream, c.lo);
+        if (c.has_hi) appendLeF64(hash_stream, c.hi);
+    }
 
     std::vector<f64>      mid(dim, 0.0);
     std::vector<f64>      pt_out(n_out, 0.0);

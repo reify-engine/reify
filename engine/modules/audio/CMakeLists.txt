@@ -87,7 +87,7 @@ elseif(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_c21_acoustics_fdn_test)
 endif()
 
-# Register platform wheel + RealtimeMixer live voice control verification suite
+# Register v0.1.1 platform wheel + RealtimeMixer live voice control verification suite
 # (deferred registration handles any AE_ENABLED_MODULES order without touching root CMakeLists.txt).
 function(_ae_register_v011_platform_audio_test)
   if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO_ROOT
@@ -110,7 +110,7 @@ elseif(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_v011_platform_audio_test)
 endif()
 
-# Register platform trackpad wheel + RealtimeMixer C3 smoother/LPF/reverb/laws/offset suite
+# Register v0.1.2 platform trackpad wheel + RealtimeMixer C3 smoother/LPF/reverb/laws/offset suite
 # (deferred registration handles any AE_ENABLED_MODULES order without touching root CMakeLists.txt).
 function(_ae_register_v012_platform_audio_test)
   if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO_ROOT
@@ -133,7 +133,7 @@ elseif(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL _ae_register_v012_platform_audio_test)
 endif()
 
-# Register Lane 2 Purity Remediation regression test (Physics + Anim + Audio/Device + World)
+# Register deterministic regression test (Physics + Anim + Audio/Device + World)
 function(_ae_register_purity_lane2_test)
   if(AE_BUILD_TESTS AND DEFINED AE_REPO_ROOT AND CMAKE_SOURCE_DIR STREQUAL AE_REPO_ROOT
      AND TARGET ae_audio AND TARGET ae_audio_device AND TARGET ae_physics AND TARGET ae_anim AND TARGET ae_world

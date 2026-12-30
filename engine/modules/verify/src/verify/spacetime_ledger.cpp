@@ -503,8 +503,10 @@ LedgerStorageStats SpacetimeLedger::storageStats() const noexcept {
     }
     st.index_bytes = idx_b;
 
-    const u64 compressed_total = st.rle_delta_bytes + st.escape_bytes + st.checkpoint_bytes + st.index_bytes;
-    st.compression_ratio       = (compressed_total > 0ULL)
+    const u64 compressed_total   = st.rle_delta_bytes + st.escape_bytes + st.checkpoint_bytes + st.index_bytes;
+    st.compressed_stream_bytes   = compressed_total;
+    st.total_resident_ram_bytes  = compressed_total + st.prefix_sum_bytes;
+    st.compression_ratio         = (compressed_total > 0ULL)
         ? (static_cast<f64>(st.raw_aos_bytes) / static_cast<f64>(compressed_total))
         : 1.0;
     return st;
@@ -517,12 +519,32 @@ CausalQueryResult SpacetimeLedger::queryCausal(const CausalQuerySpec& spec) cons
     CausalQueryResult res{};
     const PredicateStrip* p_src = findPredicate(spec.onset_predicate);
     const PredicateStrip* p_dst = findPredicate(spec.target_predicate);
-    if (!p_src || !p_dst || spec.within_ticks == 0u || ticks_ == 0u) {
+    if (!p_src) {
+        res.ok = false;
+        res.error_message = "unknown onset predicate: " + spec.onset_predicate;
+        return res;
+    }
+    if (!p_dst) {
+        res.ok = false;
+        res.error_message = "unknown target predicate: " + spec.target_predicate;
+        return res;
+    }
+    if (spec.min_lag > spec.within_ticks) {
+        res.ok = false;
+        res.error_message = "min_lag exceeds within_ticks";
+        return res;
+    }
+    if (ticks_ == 0u || (spec.min_lag > 0u && spec.within_ticks == 0u)) {
         return res;
     }
 
+    const u64        lmask = lastWordMask(ticks_);
     std::vector<u64> onset_buf(words_per_u_, 0ULL);
     std::vector<u64> win_buf(words_per_u_, 0ULL);
+    std::vector<u64> shifted_dst;
+    if (spec.min_lag > 1u) {
+        shifted_dst.resize(words_per_u_, 0ULL);
+    }
 
     for (u32 sw = 0; sw < skip_words_; ++sw) {
         // Layer 0 universe skip-mask intersection: skips 64 universes per CPU instruction!
@@ -536,7 +558,27 @@ CausalQueryResult SpacetimeLedger::queryCausal(const CausalQuerySpec& spec) cons
             const u64* src_w = &p_src->bits[static_cast<usize>(u) * words_per_u_];
             const u64* dst_w = &p_dst->bits[static_cast<usize>(u) * words_per_u_];
 
-            temporalEventuallyWindowBits(dst_w, ticks_, spec.within_ticks, win_buf.data());
+            if (spec.min_lag == 0u) {
+                if (spec.within_ticks > 0u) {
+                    temporalEventuallyWindowBits(dst_w, ticks_, spec.within_ticks, win_buf.data());
+                } else {
+                    std::fill(win_buf.begin(), win_buf.end(), 0ULL);
+                }
+                for (u32 w = 0; w < words_per_u_; ++w) {
+                    const u64 dw = (w + 1u == words_per_u_) ? (dst_w[w] & lmask) : dst_w[w];
+                    win_buf[w] |= dw;
+                }
+            } else if (spec.min_lag == 1u) {
+                temporalEventuallyWindowBits(dst_w, ticks_, spec.within_ticks, win_buf.data());
+            } else {
+                // min_lag >= 2: evaluate [min_lag, within_ticks] by shifting dst right by (min_lag - 1)
+                // then applying Eventually[1 .. within_ticks - min_lag + 1].
+                shiftRightBitset(dst_w, words_per_u_, spec.min_lag - 1u, shifted_dst.data());
+                shifted_dst[words_per_u_ - 1u] &= lmask;
+                temporalEventuallyWindowBits(shifted_dst.data(), ticks_,
+                                             spec.within_ticks - spec.min_lag + 1u, win_buf.data());
+            }
+
             const u64* eff_src = src_w;
             if (spec.edge_only) {
                 temporalOnsetBits(src_w, ticks_, onset_buf.data());
@@ -549,15 +591,17 @@ CausalQueryResult SpacetimeLedger::queryCausal(const CausalQuerySpec& spec) cons
                     const u32 b = static_cast<u32>(std::countr_zero(hits));
                     hits &= (hits - 1ULL);
                     const u32 t0 = (w << 6u) + b;
-                    if (t0 + 1u >= ticks_) continue;
+                    if (t0 >= ticks_ || spec.min_lag > ticks_ - 1u - t0) continue;
 
-                    // Find earliest target tick t1 in [t0 + 1, min(t0 + within_ticks, ticks - 1)]
+                    // Find earliest target tick t1 in [t0 + min_lag, min(t0 + within_ticks, ticks - 1)]
                     const u32 t_lim = (spec.within_ticks >= ticks_ - 1u - t0) ? (ticks_ - 1u) : (t0 + spec.within_ticks);
-                    u32       t1    = t0 + 1u;
+                    u32       t1    = t0 + spec.min_lag;
                     for (; t1 <= t_lim; ++t1) {
                         if ((dst_w[t1 >> 6u] & (1ULL << (t1 & 63u))) != 0ULL) break;
                     }
-                    res.hits.push_back(CausalHit{u, t0, t1});
+                    if (t1 <= t_lim) {
+                        res.hits.push_back(CausalHit{u, t0, t1});
+                    }
                 }
             }
         }
@@ -623,9 +667,24 @@ SensitivityReport SpacetimeLedger::computeSensitivityO1(const std::vector<Causal
     std::vector<f64> sum_x2(columns_, 0.0);
     std::vector<f64> sum_xy(columns_, 0.0);
     std::vector<f64> sum_rate(columns_, 0.0);
+    // Welford online centered moments + exact quantized window-sum extrema prevent catastrophic
+    // variance cancellation and stop constant/static columns from hijacking Tier-2 rank!
+    std::vector<f64> welford_mean(columns_, 0.0);
+    std::vector<f64> welford_m2(columns_, 0.0);
+    std::vector<i64> hit_sumq_min(columns_, std::numeric_limits<i64>::max());
+    std::vector<i64> hit_sumq_max(columns_, std::numeric_limits<i64>::min());
+    std::vector<u8>  is_hit_u(universes_, 0u);
+    std::vector<u32> valid_t0_counts(ticks_, 0u);
     f64              sum_y  = 0.0;
     f64              sum_y2 = 0.0;
     u64              n      = 0ULL;
+
+    // Partition hit vs non-hit universes across ALL hits BEFORE filtering by onset >= window_ticks,
+    // so early-hit universes (onset < window_ticks) are NEVER leaked into the non-hit control baseline.
+    for (const auto& h : hits) {
+        if (h.universe >= universes_ || h.t0_onset >= ticks_ || h.t1_target >= ticks_) continue;
+        is_hit_u[h.universe] = 1u;
+    }
 
     for (const auto& h : hits) {
         if (h.universe >= universes_ || h.t0_onset >= ticks_ || h.t1_target >= ticks_) continue;
@@ -633,19 +692,88 @@ SensitivityReport SpacetimeLedger::computeSensitivityO1(const std::vector<Causal
         const u32 t_start = h.t0_onset - window_ticks;
         const u32 t_end   = h.t0_onset;
 
+        ++valid_t0_counts[h.t0_onset];
+
         f64 y = pointVal_O1(target_col, h.universe, h.t1_target);
         if (negate_target) y = -y;
         sum_y  += y;
         sum_y2 += y * y;
         ++n;
+        const f64 inv_cur = 1.0 / static_cast<f64>(n);
 
         for (u32 c = 0; c < columns_; ++c) {
+            const i64 sq = windowSumQ_O1(c, h.universe, t_start, t_end);
+            if (sq < hit_sumq_min[c]) hit_sumq_min[c] = sq;
+            if (sq > hit_sumq_max[c]) hit_sumq_max[c] = sq;
             const f64 m = windowMean_O1(c, h.universe, t_start, t_end);
             const f64 r = windowDeltaRate_O1(c, h.universe, t_start, t_end);
             sum_x[c]    += m;
             sum_x2[c]   += m * m;
             sum_xy[c]   += m * y;
             sum_rate[c] += r;
+            const f64 delta = m - welford_mean[c];
+            welford_mean[c] += delta * inv_cur;
+            welford_m2[c]   += delta * (m - welford_mean[c]);
+        }
+    }
+
+    // Build deterministic matched-tick non-hit counterfactual reference (deconfounds shared seed/time noise).
+    std::vector<u32> non_hit_all;
+    non_hit_all.reserve(universes_);
+    for (u32 u = 0; u < universes_; ++u) {
+        if (!is_hit_u[u]) non_hit_all.push_back(u);
+    }
+    std::vector<u32> ref_us;
+    if (!non_hit_all.empty()) {
+        constexpr usize kMaxRefUniverses = 256u;
+        if (non_hit_all.size() <= kMaxRefUniverses) {
+            ref_us = non_hit_all;
+        } else {
+            ref_us.reserve(kMaxRefUniverses);
+            for (usize k = 0; k < kMaxRefUniverses; ++k) {
+                ref_us.push_back(non_hit_all[(k * non_hit_all.size()) / kMaxRefUniverses]);
+            }
+        }
+    }
+    const bool has_counterfactual = (!ref_us.empty() && n >= 1ULL);
+    rep.has_counterfactual_baseline = has_counterfactual;
+    rep.non_hit_control_count       = static_cast<u32>(non_hit_all.size());
+    std::vector<f64> cf_ref_mean(columns_, 0.0);
+    std::vector<f64> cf_ref_var(columns_, 0.0);
+    std::vector<i64> ref_sumq_min(columns_, std::numeric_limits<i64>::max());
+    std::vector<i64> ref_sumq_max(columns_, std::numeric_limits<i64>::min());
+    if (has_counterfactual) {
+        const f64 inv_ref = 1.0 / static_cast<f64>(ref_us.size());
+        const f64 inv_n   = 1.0 / static_cast<f64>(n);
+        std::vector<f64> ref_vals(ref_us.size(), 0.0);
+        for (u32 t0 = window_ticks; t0 < ticks_; ++t0) {
+            const u32 wt = valid_t0_counts[t0];
+            if (wt == 0u) continue;
+            const u32 t_start = t0 - window_ticks;
+            const u32 t_end   = t0;
+            const f64 wfrac   = static_cast<f64>(wt) * inv_n;
+            for (u32 c = 0; c < columns_; ++c) {
+                f64 s1 = 0.0;
+                for (usize ri = 0u; ri < ref_us.size(); ++ri) {
+                    const u32 u = ref_us[ri];
+                    const i64 sq = windowSumQ_O1(c, u, t_start, t_end);
+                    if (sq < ref_sumq_min[c]) ref_sumq_min[c] = sq;
+                    if (sq > ref_sumq_max[c]) ref_sumq_max[c] = sq;
+                    const f64 m = windowMean_O1(c, u, t_start, t_end);
+                    ref_vals[ri] = m;
+                    s1 += m;
+                }
+                const f64 mu = s1 * inv_ref;
+                // Two-pass centered variance avoids catastrophic cancellation on large-offset columns.
+                f64 s2_centered = 0.0;
+                for (usize ri = 0u; ri < ref_us.size(); ++ri) {
+                    const f64 d = ref_vals[ri] - mu;
+                    s2_centered += d * d;
+                }
+                const f64 var = s2_centered * inv_ref;
+                cf_ref_mean[c] += wfrac * mu;
+                cf_ref_var[c]  += wfrac * var;
+            }
         }
     }
 
@@ -663,20 +791,81 @@ SensitivityReport SpacetimeLedger::computeSensitivityO1(const std::vector<Causal
             cs.mean_pre_window = ae::core::canonical_zero_f64(sum_x[c] / fn);
             cs.mean_delta_rate = ae::core::canonical_zero_f64(sum_rate[c] / fn);
         }
-        if (n >= 2ULL) {
+        if (n >= 2ULL && hit_sumq_min[c] != hit_sumq_max[c]) {
             const f64 num   = fn * sum_xy[c] - sum_x[c] * sum_y;
-            const f64 var_x = fn * sum_x2[c] - sum_x[c] * sum_x[c];
-            const f64 prod  = var_x * var_y;
+            const f64 var_x = std::max(0.0, fn * welford_m2[c]);
+            const f64 prod  = var_x * std::max(0.0, var_y);
             const f64 denom = (prod > 0.0) ? det_sqrt_f64(prod) : 0.0;
             if (denom > 1.0e-12) {
                 cs.pearson_corr = ae::core::canonical_zero_f64(std::clamp(num / denom, -1.0, 1.0));
             }
         }
+        if (has_counterfactual) {
+            const bool strictly_constant =
+                (hit_sumq_min[c] == hit_sumq_max[c]) &&
+                (ref_sumq_min[c] == ref_sumq_max[c]) &&
+                (hit_sumq_min[c] == ref_sumq_min[c]);
+            if (strictly_constant) {
+                cs.has_counterfactual_delta  = true;
+                cs.counterfactual_mean_delta = 0.0;
+                cs.has_counterfactual_z      = false;
+                cs.counterfactual_z          = 0.0;
+                cs.counterfactual_z_reason   = "constant_column";
+            } else {
+                const f64 hit_mu     = welford_mean[c];
+                const f64 hit_var    = std::max(0.0, welford_m2[c] / fn);
+                const f64 pooled_var = 0.5 * (hit_var + cf_ref_var[c]);
+                const f64 diff       = hit_mu - cf_ref_mean[c];
+                const f64 scale      = std::max(1.0, std::max(det_abs_f64(hit_mu), det_abs_f64(cf_ref_mean[c])));
+                const f64 eps_diff   = 1.0e-9 * scale;
+                const f64 sigma      = (pooled_var > 0.0) ? det_sqrt_f64(pooled_var) : 0.0;
+                cs.has_counterfactual_delta  = true;
+                cs.counterfactual_mean_delta = (det_abs_f64(diff) <= eps_diff) ? 0.0 : ae::core::canonical_zero_f64(diff);
+                if (sigma > 1.0e-12) {
+                    cs.has_counterfactual_z = true;
+                    cs.counterfactual_z     = ae::core::canonical_zero_f64(cs.counterfactual_mean_delta / sigma);
+                } else {
+                    cs.has_counterfactual_z    = false;
+                    cs.counterfactual_z        = 0.0;
+                    cs.counterfactual_z_reason = "zero_within_group_variance";
+                }
+            }
+        } else {
+            cs.has_counterfactual_z    = false;
+            cs.counterfactual_z        = 0.0;
+            cs.counterfactual_z_reason = "no_non_hit_control";
+        }
         rep.per_column[c] = cs;
     }
 
     rep.ranked = rep.per_column;
-    std::sort(rep.ranked.begin(), rep.ranked.end(), [](const ColumnSensitivity& a, const ColumnSensitivity& b) {
+    std::sort(rep.ranked.begin(), rep.ranked.end(), [has_counterfactual](const ColumnSensitivity& a, const ColumnSensitivity& b) {
+        if (has_counterfactual) {
+            const auto rankTier = [](const ColumnSensitivity& x) -> int {
+                if (!x.has_counterfactual_z && x.has_counterfactual_delta && det_abs_f64(x.counterfactual_mean_delta) > 1.0e-12) {
+                    return 2; // Exact zero-within-group-variance separation (infinite standardized shift)
+                }
+                if (x.has_counterfactual_z && det_abs_f64(x.counterfactual_z) > 1.0e-12) {
+                    return 1; // Finite standardized counterfactual z
+                }
+                return 0;
+            };
+            const int ta = rankTier(a);
+            const int tb = rankTier(b);
+            if (ta != tb) return ta > tb;
+            if (ta == 2) {
+                const f64 da = det_abs_f64(a.counterfactual_mean_delta);
+                const f64 db = det_abs_f64(b.counterfactual_mean_delta);
+                if (da != db) return da > db;
+            } else if (ta == 1) {
+                const f64 za = det_abs_f64(a.counterfactual_z);
+                const f64 zb = det_abs_f64(b.counterfactual_z);
+                if (za != zb) return za > zb;
+                const f64 da = det_abs_f64(a.counterfactual_mean_delta);
+                const f64 db = det_abs_f64(b.counterfactual_mean_delta);
+                if (da != db) return da > db;
+            }
+        }
         const f64 aa = det_abs_f64(a.pearson_corr);
         const f64 ba = det_abs_f64(b.pearson_corr);
         if (aa != ba) return aa > ba;
@@ -684,13 +873,17 @@ SensitivityReport SpacetimeLedger::computeSensitivityO1(const std::vector<Causal
     });
 
     std::vector<u8> hbuf;
-    hbuf.reserve(columns_ * 32u + 16u);
+    hbuf.reserve(columns_ * 56u + 24u);
     appendLeU64(hbuf, rep.samples_used);
     appendLeU32(hbuf, rep.window_ticks);
     appendLeU32(hbuf, rep.target_col);
+    appendLeU32(hbuf, rep.non_hit_control_count);
     for (const auto& cs : rep.per_column) {
         appendLeU32(hbuf, cs.col_index);
+        appendLeU32(hbuf, (cs.has_counterfactual_z ? 1u : 0u) | (cs.has_counterfactual_delta ? 2u : 0u));
         appendLeF64(hbuf, cs.pearson_corr);
+        appendLeF64(hbuf, cs.counterfactual_z);
+        appendLeF64(hbuf, cs.counterfactual_mean_delta);
         appendLeF64(hbuf, cs.mean_pre_window);
         appendLeF64(hbuf, cs.mean_delta_rate);
     }
@@ -1034,7 +1227,7 @@ bool SpacetimeLedger::loadBinary(const std::string& path) {
 }
 
 // ============================================================================
-// Deterministic Track 1 Demo Multiverse Generator
+// Deterministic Synthetic Multiverse Generator
 // ============================================================================
 SpacetimeLedger SpacetimeLedger::buildDemoMultiverse(u32 universes, u32 ticks, u64 seed) {
     constexpr u32 kCols = 8u;

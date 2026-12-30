@@ -1,6 +1,6 @@
 # AE Engine Contract (`ae` CLI · C23/C++23 ABI v1 · `ae-gate v1`)
 
-> **AI-Neutrality Guarantee**: This engine has zero awareness of Claude, GPT, Gemini, or any LLM vendor, prompt format, or agent framework. Any AI agent or automation script controls the engine strictly through `--help`, machine-readable JSON Schemas (`ae schema`), explicit C23/C++23 binary layouts (`include/ae/abi.h`), and deterministic exit codes.
+> **AI-Neutrality Guarantee**: This engine has zero awareness of any specific LLM vendor, prompt format, or agent framework. Any AI agent or automation script controls the engine strictly through `--help`, machine-readable JSON Schemas (`ae schema`), explicit C23/C++23 binary layouts (`include/ae/abi.h`), and deterministic exit codes.
 
 ---
 

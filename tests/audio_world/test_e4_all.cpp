@@ -10,7 +10,6 @@
 
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -121,7 +120,7 @@ int main() {
 #else
         constexpr bool kUnderSanitizer = false;
 #endif
-        if (!kUnderSanitizer && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
+        if (!kUnderSanitizer) {
             check(rt.passedUnder200Us, "32-voice + Procedural Music block CPU < 200 us (median=" +
                                            std::to_string(rt.blockMedianUs) + " us)");
         } else {

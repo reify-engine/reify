@@ -1,3 +1,4 @@
+#include <shaderc/shaderc.hpp>
 #include "ae/shade/hot_reload.hpp"
 #include <algorithm>
 #include <chrono>
@@ -194,8 +195,18 @@ SpirvStaticMetrics analyze_spirv(const uint32_t* words, size_t word_count) {
     return m;
 }
 
+struct ShaderHotReloader::Impl {
+    shaderc::Compiler compiler;
+};
+
 ShaderHotReloader::ShaderHotReloader(std::string include_dir, ShaderCompileConfig cfg)
-    : include_dir_(std::move(include_dir)), config_(std::move(cfg)) {}
+    : include_dir_(std::move(include_dir)),
+      config_(std::move(cfg)),
+      impl_(std::make_unique<Impl>()) {}
+
+ShaderHotReloader::~ShaderHotReloader() = default;
+ShaderHotReloader::ShaderHotReloader(ShaderHotReloader&&) noexcept = default;
+ShaderHotReloader& ShaderHotReloader::operator=(ShaderHotReloader&&) noexcept = default;
 
 void ShaderHotReloader::preload_include(const std::string& filename, const std::string& content) {
     include_cache_[normalize_rel_path(filename)] = content;
@@ -297,7 +308,7 @@ bool ShaderHotReloader::gather_transitive_includes(
 
 CompileResult ShaderHotReloader::compile_glsl(const std::string& virtual_name,
                                               const std::string& glsl_source,
-                                              shaderc_shader_kind kind,
+                                              uint32_t kind,
                                               bool bypass_cache) {
     CompileResult r{};
     auto t0 = std::chrono::steady_clock::now();
@@ -360,7 +371,8 @@ CompileResult ShaderHotReloader::compile_glsl(const std::string& virtual_name,
     }
     opts.SetIncluder(std::make_unique<CanonicalIncluder>(include_dir_, include_cache_));
 
-    auto spv = compiler_.CompileGlslToSpv(glsl_source, kind, entry_canon.c_str(), opts);
+    auto spv = impl_->compiler.CompileGlslToSpv(
+        glsl_source, static_cast<shaderc_shader_kind>(kind), entry_canon.c_str(), opts);
     r.compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     if (spv.GetCompilationStatus() != shaderc_compilation_status_success) {

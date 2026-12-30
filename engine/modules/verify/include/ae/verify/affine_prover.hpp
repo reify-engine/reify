@@ -515,7 +515,35 @@ template <usize MaxSymbols>
     res.r = err;
     const f64 e_exec = exec_round_err_bound(res.range());
     if (e_exec != 0.0) res.r = (res.r == 0.0) ? e_exec : ulp_up(res.r + e_exec, 1ULL);
-    return res.is_finite() ? res : AffineForm<MaxSymbols>::unbounded();
+    if (!res.is_finite()) return AffineForm<MaxSymbols>::unbounded();
+
+    // Enforce mathematical non-negativity invariant: x^2 >= 0 for all real x.
+    // Whenever the linearized affine lower bound dips below 0.0, tighten to an exact sound
+    // non-negative enclosure [sq_lo, sq_hi] with range().lo >= 0.0 so downstream sqrt(x^2) stays finite.
+    const Interval r_lin = res.range();
+    if (!r_lin.is_finite()) return AffineForm<MaxSymbols>::unbounded();
+    if (r_lin.lo < 0.0) {
+        const Interval xrng = x.range();
+        if (!xrng.is_finite()) return AffineForm<MaxSymbols>::unbounded();
+        const f64 ax_lo   = det_abs_f64(xrng.lo);
+        const f64 ax_hi   = det_abs_f64(xrng.hi);
+        const f64 max_abs = std::max(ax_lo, ax_hi);
+        const f64 min_abs = xrng.contains_zero() ? 0.0 : std::min(ax_lo, ax_hi);
+        const f64 sq_lo   = (min_abs == 0.0) ? 0.0 : std::max(0.0, ulp_down(min_abs * min_abs, 1ULL));
+        const f64 sq_hi   = (max_abs == 0.0) ? 0.0 : ulp_up(max_abs * max_abs, 2ULL);
+        if (!is_finite_f64(sq_hi)) return AffineForm<MaxSymbols>::unbounded();
+
+        AffineForm<MaxSymbols> nn{};
+        if (sq_hi == 0.0) {
+            return AffineForm<MaxSymbols>::constant(0.0);
+        }
+        const f64 rad_new = ulp_up(0.5 * (sq_hi - sq_lo), 1ULL);
+        const f64 c_new   = (sq_lo == 0.0) ? rad_new : ulp_up(sq_lo + rad_new, 1ULL);
+        nn.c = ae::core::canonical_zero_f64(c_new);
+        nn.r = rad_new;
+        return nn.is_finite() ? nn : AffineForm<MaxSymbols>::unbounded();
+    }
+    return res;
 }
 
 // Sound Reciprocal 1/x with strict 0-inclusion safety guard.
@@ -849,7 +877,7 @@ struct BuiltinModelInfo {
 [[nodiscard]] std::vector<std::string> listBuiltinProverModels();
 [[nodiscard]] bool                     buildBuiltinProverModel(const std::string& name, BuiltinModelInfo& out);
 
-// Direct helper for the Track 3 Jump-Landing-Recovery model (safe or custom bug_bump_strength).
+// Direct helper for the built-in jump-landing-recovery continuous model.
 [[nodiscard]] ContinuousProofRequest makeJumpLandingProofRequest(const JumpLandingDesign& design,
                                                                  u32 max_boxes = 8192u);
 

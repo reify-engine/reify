@@ -8,6 +8,7 @@
 #include "ae/json.hpp"
 #include "ae/verify.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -151,6 +152,73 @@ void applyDomainOverride(const std::string& spec, ProverBox& box) {
     box.hi = std::move(hi);
 }
 
+// Deterministic RFC 8259 JSON serializer emitting binary64 floats with full round-trip precision (%.17g).
+void dumpJsonPreciseImpl(const Json& v, int indent, int depth, std::ostringstream& os) {
+    auto writeIndent = [&](int d) {
+        if (indent >= 0) {
+            for (int i = 0; i < d * indent; ++i) os << ' ';
+        }
+    };
+    if (v.isNull()) { os << "null"; return; }
+    if (v.isBool()) { os << (v.asBool() ? "true" : "false"); return; }
+    if (v.isUInt()) { os << v.asU64(); return; }
+    if (v.isInt())  { os << v.asInt(); return; }
+    if (v.isDouble()) {
+        const double d = v.asDouble();
+        if (!is_finite_f64(d)) {
+            os << "null";
+            return;
+        }
+        const double clean = (d == 0.0) ? 0.0 : d;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.17g", clean);
+        os << buf;
+        return;
+    }
+    if (v.isString()) {
+        os << v.dump(-1);
+        return;
+    }
+    if (v.isArray()) {
+        const auto& arr = v.asArray();
+        if (arr.empty()) { os << "[]"; return; }
+        os << '[';
+        if (indent >= 0) os << '\n';
+        for (usize i = 0; i < arr.size(); ++i) {
+            writeIndent(depth + 1);
+            dumpJsonPreciseImpl(arr[i], indent, depth + 1, os);
+            if (i + 1 < arr.size()) os << ',';
+            if (indent >= 0) os << '\n';
+        }
+        writeIndent(depth);
+        os << ']';
+        return;
+    }
+    if (v.isObject()) {
+        const auto& obj = v.asObject();
+        if (obj.empty()) { os << "{}"; return; }
+        os << '{';
+        if (indent >= 0) os << '\n';
+        usize idx = 0;
+        for (const auto& [k, val] : obj) {
+            writeIndent(depth + 1);
+            os << Json(k).dump(-1) << (indent >= 0 ? ": " : ":");
+            dumpJsonPreciseImpl(val, indent, depth + 1, os);
+            if (++idx < obj.size()) os << ',';
+            if (indent >= 0) os << '\n';
+        }
+        writeIndent(depth);
+        os << '}';
+        return;
+    }
+}
+
+std::string dumpJsonPrecise(const Json& v, int indent = 2) {
+    std::ostringstream os;
+    dumpJsonPreciseImpl(v, indent, 0, os);
+    return os.str();
+}
+
 void printProveUsage() {
     std::cout
         << "Usage: reify prove (--model <name> | --spec <file.json>) [--max-boxes <n>]\n"
@@ -222,6 +290,9 @@ int handleProveCommand(const CliCommandContext& ctx) {
         resolved_model_name = spec.has("name") ? spec.at("name").asString() : std::string("custom_spec");
 
         if (spec.has("model")) {
+            if (spec.has("parameters") || spec.has("constraints") || spec.has("expr")) {
+                throw std::runtime_error("prove: spec cannot combine 'model' with custom 'parameters', 'constraints', or 'expr'");
+            }
             BuiltinModelInfo info{};
             if (!buildBuiltinProverModel(spec.at("model").asString(), info)) {
                 throw std::runtime_error("prove: unknown spec model: " + spec.at("model").asString());
@@ -238,8 +309,13 @@ int handleProveCommand(const CliCommandContext& ctx) {
                     throw std::runtime_error("prove: spec 'domain' length mismatches model dimension");
                 }
                 for (usize i = 0; i < darr.size(); ++i) {
-                    req.root_box.lo[i] = darr[i].at("lo").asDouble();
-                    req.root_box.hi[i] = darr[i].at("hi").asDouble();
+                    const f64 lo = darr[i].at("lo").asDouble();
+                    const f64 hi = darr[i].at("hi").asDouble();
+                    if (!is_finite_f64(lo) || !is_finite_f64(hi) || lo > hi) {
+                        throw std::runtime_error("prove: invalid or non-finite domain bound in spec");
+                    }
+                    req.root_box.lo[i] = lo;
+                    req.root_box.hi[i] = hi;
                 }
             }
         } else {
@@ -257,10 +333,15 @@ int handleProveCommand(const CliCommandContext& ctx) {
                 if (var_map.count(pname) > 0u) {
                     throw std::runtime_error("prove: duplicate parameter name: " + pname);
                 }
+                const f64 lo = params[i].at("lo").asDouble();
+                const f64 hi = params[i].at("hi").asDouble();
+                if (!is_finite_f64(lo) || !is_finite_f64(hi) || lo > hi) {
+                    throw std::runtime_error("prove: invalid or non-finite parameter bound for '" + pname + "'");
+                }
                 var_map[pname] = static_cast<u32>(i);
                 param_names.push_back(pname);
-                req.root_box.lo.push_back(params[i].at("lo").asDouble());
-                req.root_box.hi.push_back(params[i].at("hi").asDouble());
+                req.root_box.lo.push_back(lo);
+                req.root_box.hi.push_back(hi);
             }
 
             if (!spec.has("constraints") || !spec.at("constraints").isArray()) {
@@ -275,9 +356,29 @@ int handleProveCommand(const CliCommandContext& ctx) {
             for (const auto& cj : carr) {
                 OutputConstraint oc{};
                 oc.name = cj.at("name").asString();
-                if (cj.has("lo")) { oc.has_lo = true; oc.lo = cj.at("lo").asDouble(); }
-                if (cj.has("hi")) { oc.has_hi = true; oc.hi = cj.at("hi").asDouble(); }
-                if (cj.has("smear_weight")) oc.smear_weight = cj.at("smear_weight").asDouble();
+                if (cj.has("lo")) {
+                    oc.has_lo = true;
+                    oc.lo = cj.at("lo").asDouble();
+                    if (!is_finite_f64(oc.lo)) {
+                        throw std::runtime_error("prove: non-finite 'lo' bound on constraint '" + oc.name + "'");
+                    }
+                }
+                if (cj.has("hi")) {
+                    oc.has_hi = true;
+                    oc.hi = cj.at("hi").asDouble();
+                    if (!is_finite_f64(oc.hi)) {
+                        throw std::runtime_error("prove: non-finite 'hi' bound on constraint '" + oc.name + "'");
+                    }
+                }
+                if (oc.has_lo && oc.has_hi && oc.lo > oc.hi) {
+                    throw std::runtime_error("prove: inverted lo > hi bound on constraint '" + oc.name + "'");
+                }
+                if (cj.has("smear_weight")) {
+                    oc.smear_weight = cj.at("smear_weight").asDouble();
+                    if (!is_finite_f64(oc.smear_weight) || oc.smear_weight <= 0.0) {
+                        throw std::runtime_error("prove: invalid smear_weight on constraint '" + oc.name + "'");
+                    }
+                }
                 if (!oc.has_lo && !oc.has_hi) {
                     throw std::runtime_error("prove: constraint '" + oc.name + "' must specify 'lo' and/or 'hi'");
                 }
@@ -397,7 +498,7 @@ int handleProveCommand(const CliCommandContext& ctx) {
 
     doc["proof_hash_64"] = ae::hexU64(res.proof_hash_64);
 
-    const std::string dumped = doc.dump(2) + "\n";
+    const std::string dumped = dumpJsonPrecise(doc, 2) + "\n";
     if (!out_path.empty()) {
         fs::path p(out_path);
         if (p.has_parent_path() && !p.parent_path().empty()) {
@@ -410,7 +511,9 @@ int handleProveCommand(const CliCommandContext& ctx) {
         if (!f) throw std::runtime_error("prove: failed writing --out file: " + out_path);
     }
     std::cout << dumped;
-    return 0;
+    if (res.verdict == ProofVerdict::PROVED) return 0;
+    if (res.verdict == ProofVerdict::VIOLATED) return 1;
+    return 2;
 }
 
 const CliCommandRegistrar kRegProve(

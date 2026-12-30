@@ -1,8 +1,8 @@
 # Unified Agent-Engine (Reify) Root CMakeLists.txt
 # Zero-bloat selective module factory (cmake/ae_factory.cmake) + single pinned third-party registry (cmake/ae_third_party.cmake).
-# Strict dependency rule: engine/ and root CMakeLists.txt NEVER hardcode or reverse-reference games/.
+# Strict dependency rule (AGENTS.md): engine/ and root CMakeLists.txt NEVER hardcode or reverse-reference games/.
 cmake_minimum_required(VERSION 3.24)
-project(Reify VERSION 0.2.0 LANGUAGES C CXX)
+project(Reify VERSION 0.3.0 LANGUAGES C CXX)
 
 if(APPLE)
   enable_language(OBJCXX)
@@ -22,6 +22,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+option(AE_BUILD_LEGACY_LAB "Build legacy main lab_* engine modules" OFF)
 option(AE_BUILD_RT_GFX_ONLY "Build only engine/rt_gfx static library and SPIR-V shaders" OFF)
 option(AE_ENABLE_RT_GFX "Enable engine/rt_gfx Vulkan 1.4 RTGI core alongside unified modules" OFF)
 option(AE_BUILD_TESTS "Build deterministic tests for active/requested modules only" ON)
@@ -70,13 +71,13 @@ if("${REIFY_GIT_COMMIT_FULL}" STREQUAL "")
 endif()
 message(STATUS "[reify] Embedded Git commit: ${REIFY_GIT_COMMIT} (${REIFY_GIT_COMMIT_FULL})")
 
-# Astra R0-QA P1-3 guard: placed before any add_subdirectory() so cmake --install aborts with 0 files installed
-# on sanitizer-instrumented trees (Clang 18 ASan/UBSan embeds raw host paths in .rodata and requires sanitizer runtimes).
+# Sanitizer SDK install guard: placed before any add_subdirectory() so cmake --install aborts with 0 files installed
+# on sanitizer-instrumented trees (Clang ASan/UBSan embeds raw host paths in .rodata and requires sanitizer runtimes).
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   string(TOUPPER "${CMAKE_BUILD_TYPE}" _reify_bt_upper)
   set(_reify_all_flags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_C_FLAGS_${_reify_bt_upper}} ${CMAKE_CXX_FLAGS_${_reify_bt_upper}}")
   if(_reify_all_flags MATCHES "-fsanitize=" AND NOT REIFY_ALLOW_SANITIZED_SDK_INSTALL)
-    install(CODE "message(FATAL_ERROR \"[reify-sdk] Refusing to install sanitizer-instrumented build as a distributable SDK (P1-3 guard: Clang ASan/UBSan embeds raw host paths in .rodata and requires sanitizer runtime). Build a clean Release/RelWithDebInfo tree for SDK distribution, or pass -DREIFY_ALLOW_SANITIZED_SDK_INSTALL=ON.\")")
+    install(CODE "message(FATAL_ERROR \"[reify-sdk] Refusing to install sanitizer-instrumented build as a distributable SDK (Clang ASan/UBSan embeds raw host paths in .rodata and requires sanitizer runtime). Build a clean Release/RelWithDebInfo tree for SDK distribution, or pass -DREIFY_ALLOW_SANITIZED_SDK_INSTALL=ON.\")")
   endif()
 endif()
 
@@ -178,6 +179,40 @@ endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ae_factory.cmake")
 
+# Optional legacy main engine build path (only when explicitly requested; zero games/ references)
+if(AE_BUILD_LEGACY_LAB)
+  if(MSVC)
+    add_compile_options(/utf-8 /EHsc /W3)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
+  else()
+    add_compile_options(-ffp-contract=off $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wno-missing-field-initializers>)
+  endif()
+  function(ae_module name)
+    cmake_parse_arguments(M "" "" "SRC;LIB" ${ARGN})
+    add_executable(${name} ${M_SRC})
+    target_link_libraries(${name} PRIVATE ${M_LIB})
+    if(MINGW)
+      target_link_options(${name} PRIVATE -static)
+    elseif(UNIX AND NOT APPLE)
+      set_target_properties(${name} PROPERTIES ENABLE_EXPORTS ON)
+    endif()
+  endfunction()
+  add_subdirectory(engine/core)
+  foreach(group "engine/*" "tests/*")
+    file(GLOB found CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${group}/CMakeLists.txt")
+    list(SORT found)
+    foreach(file ${found})
+      get_filename_component(dir ${file} DIRECTORY)
+      if(NOT dir STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/engine/core"
+         AND NOT dir STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/engine/rt_gfx"
+         AND NOT dir STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/engine/modules")
+        add_subdirectory(${dir})
+      endif()
+    endforeach()
+  endforeach()
+  return()
+endif()
+
 # Unified selective build path
 foreach(_gdir IN LISTS AE_GAME_DIRS)
   if(EXISTS "${_gdir}/CMakeLists.txt")
@@ -228,15 +263,24 @@ if(TARGET reify AND TARGET reify_cli_obj
   endif()
 endif()
 
-# Wire real-render 6-channel GPU inspect + causal reverse query (`reify inspect --game`) when ae_gfx is active.
+# Wire real-render GPU inspect + 3D play (`reify inspect --game`, `reify play --assets`, `reify vision-sheet`)
+# on BOTH Linux/Vulkan (`AE_CLI_HAS_GFX_INSPECT`) AND macOS/Metal (`AE_CLI_HAS_METAL_GFX`) when `ae_gfx` is active.
 # NOTE: Include directories are passed directly without inheriting build-tree AE_SHADER_SPV_DIR into bin/reify
 # so the installed CLI remains 100% relocatable with 0 embedded host paths.
-if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_gfx AND NOT APPLE)
-  target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
-  target_include_directories(reify_cli_obj PRIVATE
-    "${AE_MODULES_ROOT}/gfx/include"
-    ${Vulkan_INCLUDE_DIRS}
-  )
+if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_gfx)
+  target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_GFX=1)
+  if(APPLE)
+    target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_METAL_GFX=1)
+    target_include_directories(reify_cli_obj PRIVATE
+      "${AE_MODULES_ROOT}/gfx/include"
+    )
+  else()
+    target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
+    target_include_directories(reify_cli_obj PRIVATE
+      "${AE_MODULES_ROOT}/gfx/include"
+      ${Vulkan_INCLUDE_DIRS}
+    )
+  endif()
   target_link_libraries(reify PRIVATE ae_gfx)
   if(TARGET ae)
     target_link_libraries(ae PRIVATE ae_gfx)
@@ -275,6 +319,30 @@ if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_jit)
   endif()
 endif()
 
+# Wire Morton 8x8x8 continuum substrate (`reify continuum`) into CLI when ae_continuum is active
+if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_continuum)
+  target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_CONTINUUM=1)
+  target_include_directories(reify_cli_obj PRIVATE
+    "${AE_MODULES_ROOT}/continuum/include"
+  )
+  target_link_libraries(reify PRIVATE ae_continuum)
+  if(TARGET ae)
+    target_link_libraries(ae PRIVATE ae_continuum)
+  endif()
+endif()
+
+# Wire stateless Merkle-Witness consensus arbiter & automatic rollback netcode (`reify consensus`) when ae_consensus is active
+if(TARGET reify AND TARGET reify_cli_obj AND TARGET ae_consensus)
+  target_compile_definitions(reify_cli_obj PRIVATE AE_CLI_HAS_CONSENSUS=1)
+  target_include_directories(reify_cli_obj PRIVATE
+    "${AE_MODULES_ROOT}/consensus/include"
+  )
+  target_link_libraries(reify PRIVATE ae_consensus)
+  if(TARGET ae)
+    target_link_libraries(ae PRIVATE ae_consensus)
+  endif()
+endif()
+
 # Stage officially bundled OFL-1.1 Hangul font into build tree for relative `../share/reify/fonts/` lookup
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/assets/fonts/NanumGothic.ttf")
   configure_file(
@@ -304,7 +372,7 @@ if(AE_BUILD_TESTS)
     endif()
     target_include_directories(test_abi_v2_cpp23_layout PRIVATE "${AE_MODULES_ROOT}/core/include")
 
-    # Public tests/toy/toy.cpp built as a shared rules plugin for ABI v2 adapter verification
+    # Unmodified main tests/toy/toy.cpp built as a shared rules plugin for ABI v2 adapter verification
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/toy/toy.cpp")
       add_library(toy_rules SHARED "${CMAKE_CURRENT_SOURCE_DIR}/tests/toy/toy.cpp")
       target_include_directories(toy_rules PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine")
@@ -407,7 +475,7 @@ if(AE_BUILD_TESTS)
     target_link_libraries(w2_tests PRIVATE ae_audio ae_world Threads::Threads)
     target_compile_options(w2_tests PRIVATE -O3 -ffp-contract=off -fno-fast-math -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME w2_tests COMMAND w2_tests)
-    # P2-2: ColdPread <1.0ms hitch budget requires disk I/O isolation from parallel CTest jobs
+    # ColdPread <1.0ms hitch budget requires disk I/O isolation from parallel CTest jobs
     set_tests_properties(w2_tests PROPERTIES RUN_SERIAL TRUE)
 
     add_executable(w2_bench "${CMAKE_CURRENT_SOURCE_DIR}/tests/audio_world/main_e4_bench.cpp")
@@ -590,6 +658,48 @@ if(AE_BUILD_TESTS)
     endif()
   endif()
 
+  if(TARGET ae_continuum)
+    add_executable(ae_v03_continuum_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/continuum/ae_v03_continuum_test.cpp")
+    ae_apply_det_flags(ae_v03_continuum_test)
+    if(NOT MSVC)
+      target_compile_options(ae_v03_continuum_test PRIVATE -Werror -Wno-unused-parameter)
+    endif()
+    target_link_libraries(ae_v03_continuum_test PRIVATE ae_continuum ae_core)
+    set_target_properties(ae_v03_continuum_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    if(TARGET reify)
+      target_compile_definitions(ae_v03_continuum_test PRIVATE AE_CONTINUUM_TEST_HAS_CLI=1)
+      add_dependencies(ae_v03_continuum_test reify)
+      add_test(NAME ae_v03_continuum_test
+        COMMAND ae_v03_continuum_test "$<TARGET_FILE:reify>"
+      )
+    else()
+      add_test(NAME ae_v03_continuum_test COMMAND ae_v03_continuum_test)
+    endif()
+  endif()
+
+  if(TARGET ae_consensus)
+    add_executable(ae_v03_consensus_net_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/consensus/ae_v03_consensus_net_test.cpp")
+    ae_apply_det_flags(ae_v03_consensus_net_test)
+    if(NOT MSVC)
+      target_compile_options(ae_v03_consensus_net_test PRIVATE -Werror -Wno-unused-parameter)
+    endif()
+    target_link_libraries(ae_v03_consensus_net_test PRIVATE ae_consensus ae_core)
+    set_target_properties(ae_v03_consensus_net_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    if(TARGET reify)
+      target_compile_definitions(ae_v03_consensus_net_test PRIVATE AE_CONSENSUS_TEST_HAS_CLI=1)
+      add_dependencies(ae_v03_consensus_net_test reify)
+      add_test(NAME ae_v03_consensus_net_test
+        COMMAND ae_v03_consensus_net_test "$<TARGET_FILE:reify>"
+      )
+    else()
+      add_test(NAME ae_v03_consensus_net_test COMMAND ae_v03_consensus_net_test)
+    endif()
+  endif()
+
   if(TARGET ae_ui)
     add_executable(ae_ui_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/test_ui_hangul.cpp")
     ae_apply_det_flags(ae_ui_tests)
@@ -700,6 +810,140 @@ if(AE_BUILD_TESTS)
           "$<TARGET_FILE:game_c03_realtime>"
       )
 
+      if(TARGET ae_physics AND TARGET ae_anim AND TARGET ae_continuum AND TARGET ae_consensus)
+        add_library(game_v03_practical MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/plugins/game_v03_practical.cpp")
+        ae_apply_det_flags(game_v03_practical)
+        if(NOT MSVC)
+          target_compile_options(game_v03_practical PRIVATE -Werror)
+        endif()
+        target_link_libraries(game_v03_practical PRIVATE ae_core)
+        set_target_properties(game_v03_practical PROPERTIES
+          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+          PREFIX "lib"
+        )
+
+        find_package(PNG REQUIRED)
+        add_executable(ae_v03_practical_game_integration_test
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_practical_game_integration_test.cpp")
+        ae_apply_det_flags(ae_v03_practical_game_integration_test)
+        if(NOT MSVC)
+          target_compile_options(ae_v03_practical_game_integration_test PRIVATE -Werror)
+        endif()
+        target_link_libraries(ae_v03_practical_game_integration_test PRIVATE
+          ae_verify ae_session ae_audio_device ae_physics ae_anim ae_sim ae_continuum ae_consensus PNG::PNG)
+        if(TARGET ae_gfx)
+          target_link_libraries(ae_v03_practical_game_integration_test PRIVATE ae_gfx)
+        endif()
+        add_dependencies(ae_v03_practical_game_integration_test reify game_v03_practical)
+        set_target_properties(ae_v03_practical_game_integration_test PROPERTIES
+          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        )
+        add_test(NAME ae_v03_practical_game_integration_test
+          COMMAND ae_v03_practical_game_integration_test
+            "$<TARGET_FILE:reify>"
+            "$<TARGET_FILE:game_v03_practical>"
+        )
+
+        add_library(game_v03_astra37_probe MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/plugins/game_v03_astra37_probe.cpp")
+        ae_apply_det_flags(game_v03_astra37_probe)
+        if(NOT MSVC)
+          target_compile_options(game_v03_astra37_probe PRIVATE -Werror)
+        endif()
+        target_link_libraries(game_v03_astra37_probe PRIVATE ae_core)
+        set_target_properties(game_v03_astra37_probe PROPERTIES
+          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+          PREFIX "lib"
+        )
+
+        add_library(game_v03_30hz_probe MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/plugins/game_v03_30hz_probe.cpp")
+        ae_apply_det_flags(game_v03_30hz_probe)
+        if(NOT MSVC)
+          target_compile_options(game_v03_30hz_probe PRIVATE -Werror)
+        endif()
+        target_link_libraries(game_v03_30hz_probe PRIVATE ae_core)
+        set_target_properties(game_v03_30hz_probe PROPERTIES
+          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+          PREFIX "lib"
+        )
+
+        add_executable(ae_v03_astra37_remediation_test
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_astra37_remediation_test.cpp")
+        ae_apply_det_flags(ae_v03_astra37_remediation_test)
+        if(NOT MSVC)
+          target_compile_options(ae_v03_astra37_remediation_test PRIVATE -Werror)
+        endif()
+        target_link_libraries(ae_v03_astra37_remediation_test PRIVATE
+          ae_verify ae_session ae_audio_device ae_physics ae_anim ae_sim ae_platform ae_ui ae_continuum ae_consensus)
+        if(TARGET ae_gfx)
+          target_link_libraries(ae_v03_astra37_remediation_test PRIVATE ae_gfx)
+          if(NOT APPLE)
+            target_compile_definitions(ae_v03_astra37_remediation_test PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
+          endif()
+        endif()
+        add_dependencies(ae_v03_astra37_remediation_test reify game_v03_practical game_v03_astra37_probe game_v03_30hz_probe)
+        set_target_properties(ae_v03_astra37_remediation_test PROPERTIES
+          RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        )
+        add_test(NAME ae_v03_astra37_remediation_test
+          COMMAND ae_v03_astra37_remediation_test
+            "$<TARGET_FILE:reify>"
+            "$<TARGET_FILE:game_v03_practical>"
+            "$<TARGET_FILE:game_v03_astra37_probe>"
+            "$<TARGET_FILE:game_v03_30hz_probe>"
+        )
+
+        # Build & test examples/v3_playable_3d reference sample plugin end-to-end
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d/game.cpp")
+          add_library(v3_playable_3d MODULE "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d/game.cpp")
+          ae_apply_det_flags(v3_playable_3d)
+          if(NOT MSVC)
+            target_compile_options(v3_playable_3d PRIVATE -Wall -Wextra -Werror)
+          endif()
+          target_link_libraries(v3_playable_3d PRIVATE ae_core ae_sim ae_physics ae_continuum)
+          set_target_properties(v3_playable_3d PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+            PREFIX "lib"
+          )
+
+          add_executable(ae_v03_playable_example_sdk_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_playable_example_sdk_test.cpp")
+          ae_apply_det_flags(ae_v03_playable_example_sdk_test)
+          if(NOT MSVC)
+            target_compile_options(ae_v03_playable_example_sdk_test PRIVATE -Wall -Wextra -Werror)
+          endif()
+          target_link_libraries(ae_v03_playable_example_sdk_test PRIVATE ae_verify ae_session ae_core)
+          add_dependencies(ae_v03_playable_example_sdk_test reify v3_playable_3d)
+          set_target_properties(ae_v03_playable_example_sdk_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+          )
+          add_test(NAME ae_v03_playable_example_sdk_test
+            COMMAND ae_v03_playable_example_sdk_test
+              "$<TARGET_FILE:reify>"
+              "$<TARGET_FILE:v3_playable_3d>"
+              "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d"
+          )
+
+          add_executable(ae_v03_cli_audio_input_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_cli_audio_input_test.cpp")
+          ae_apply_det_flags(ae_v03_cli_audio_input_test)
+          if(NOT MSVC)
+            target_compile_options(ae_v03_cli_audio_input_test PRIVATE -Wall -Wextra -Werror)
+          endif()
+          target_link_libraries(ae_v03_cli_audio_input_test PRIVATE ae_verify ae_session ae_audio_device ae_platform ae_core)
+          add_dependencies(ae_v03_cli_audio_input_test reify v3_playable_3d game_v03_astra37_probe)
+          set_target_properties(ae_v03_cli_audio_input_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+          )
+          add_test(NAME ae_v03_cli_audio_input_test
+            COMMAND ae_v03_cli_audio_input_test
+              "$<TARGET_FILE:reify>"
+              "$<TARGET_FILE:v3_playable_3d>"
+              "$<TARGET_FILE:game_v03_astra37_probe>"
+              "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d"
+          )
+        endif()
+      endif()
+
       if(TARGET ae_world)
         add_executable(ae_c04_leak_seal_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_c04_leak_seal_test.cpp")
         ae_apply_det_flags(ae_c04_leak_seal_test)
@@ -799,8 +1043,22 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       endif()
       get_property(_srcdir GLOBAL PROPERTY "AE_MOD_SRCDIR_${_mod}")
       if(_srcdir AND EXISTS "${_srcdir}/include")
+        set(_reify_hdr_excludes
+          PATTERN "combat_feel.hpp" EXCLUDE
+          PATTERN "legacy_rules_abi.h" EXCLUDE
+          PATTERN "rules_v2_adapter.hpp" EXCLUDE
+          PATTERN "cli_parse.hpp" EXCLUDE
+          PATTERN "cli_registry.hpp" EXCLUDE
+          PATTERN "sdk_build_fingerprint.hpp" EXCLUDE
+          PATTERN "scaffolder.hpp" EXCLUDE
+          PATTERN "fd_io.hpp" EXCLUDE
+        )
+        if(_mod STREQUAL "anim")
+          list(APPEND _reify_hdr_excludes PATTERN "runtime.hpp" EXCLUDE)
+        endif()
         install(DIRECTORY "${_srcdir}/include/"
           DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+          ${_reify_hdr_excludes}
         )
       endif()
     endif()
@@ -951,22 +1209,44 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Reify"
   )
 
-  # Install officially bundled OFL-1.1 Hangul font (`<SDK_PREFIX>/share/reify/fonts/NanumGothic.ttf`)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/assets/fonts/NanumGothic.ttf")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/engine/assets/fonts/NanumGothic.ttf"
-      DESTINATION "${CMAKE_INSTALL_DATADIR}/reify/fonts"
-    )
-  endif()
+  # Install open-source license and third-party notice files into SDK root and share/doc/reify
+  install(
+    FILES
+      "${CMAKE_SOURCE_DIR}/LICENSE"
+      "${CMAKE_SOURCE_DIR}/LICENSE-APACHE"
+      "${CMAKE_SOURCE_DIR}/LICENSE-MIT"
+      "${CMAKE_SOURCE_DIR}/COPYRIGHT"
+      "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    DESTINATION "."
+    OPTIONAL
+  )
+  install(
+    FILES
+      "${CMAKE_SOURCE_DIR}/LICENSE"
+      "${CMAKE_SOURCE_DIR}/LICENSE-APACHE"
+      "${CMAKE_SOURCE_DIR}/LICENSE-MIT"
+      "${CMAKE_SOURCE_DIR}/COPYRIGHT"
+      "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/reify"
+    OPTIONAL
+  )
 
-  # Install self-contained macOS interactive Metal SDK example (`<SDK_PREFIX>/share/reify/examples/macos_metal_minimal`)
+  # Install self-contained SDK examples (`<SDK_PREFIX>/share/reify/examples/*`)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/macos_metal_minimal")
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/examples/macos_metal_minimal"
       DESTINATION "${CMAKE_INSTALL_DATADIR}/reify/examples"
     )
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d")
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d"
+      DESTINATION "${CMAKE_INSTALL_DATADIR}/reify/examples"
+      PATTERN "build" EXCLUDE
+      PATTERN "build-*" EXCLUDE
+    )
+  endif()
 
   # Generate platform-specific SUPPORTED_MODULES.json & SUPPORTED_MODULES.md (0 host paths)
-  set(_all_known_mods core sim physics gfx geo anim scene audio world verify ui platform session audio_device rt_gfx vfx jit)
+  set(_all_known_mods core sim physics gfx geo anim scene audio world verify ui platform session audio_device rt_gfx vfx jit continuum consensus)
   set(_sm_entries_json "")
   set(_sm_md_rows "")
   set(_sm_idx 0)
@@ -978,7 +1258,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       set(_km_inst "false")
       set(_km_inst_md "no")
     endif()
-    if(_km STREQUAL "audio_device" OR _km STREQUAL "rt_gfx" OR _km STREQUAL "vfx" OR _km STREQUAL "jit")
+    if(_km STREQUAL "audio_device" OR _km STREQUAL "rt_gfx" OR _km STREQUAL "vfx" OR _km STREQUAL "jit" OR _km STREQUAL "continuum" OR _km STREQUAL "consensus")
       set(_km_tier "optional")
     else()
       set(_km_tier "canonical")
@@ -1067,7 +1347,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   )
 
   # Install authoritative AI-only SDK docs & unmeasured boundaries (0 host paths)
-  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.2.0.md)
+  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.3.0.md)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}")
       install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}"
         DESTINATION "docs"
@@ -1115,9 +1395,4 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/REIFY_SDK_VERSION.json"
     DESTINATION "."
   )
-endif()
-
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  install(FILES LICENSE-APACHE LICENSE-MIT COPYRIGHT THIRD_PARTY_NOTICES.md PROVENANCE.tsv
-          DESTINATION share/reify/licenses)
 endif()

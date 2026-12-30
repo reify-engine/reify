@@ -19,6 +19,8 @@ struct AeActionBinding {
     int64_t     releaseValues[4]  = {0, 0, 0, 0};
     bool        emitOnRelease     = false;
     bool        allowDuringIme    = false;
+    uint32_t    axisGroupId       = 0u; // Non-zero: recompute live (v[0],v[1]) across all held bindings in group
+    int64_t     keyCodeTag        = 0;  // Non-zero: stable per-key tag written into v[2] on press & release
 };
 
 struct AeAxisBinding {
@@ -83,6 +85,7 @@ public:
 private:
     std::vector<AeActionBinding> buttons_;
     std::vector<AeAxisBinding>   axes_;
+    mutable std::vector<std::string> heldButtons_;
     bool     hasTextCommit_        = false;
     uint32_t textCommitAction_     = 0u;
     uint32_t textCommitSource_     = 0u;

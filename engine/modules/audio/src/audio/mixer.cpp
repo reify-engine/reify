@@ -1623,7 +1623,9 @@ void RealtimeMixer::processLimiterBlock(float* ioL, float* ioR) {
     }
 }
 
-void RealtimeMixer::renderBlock(float* outL, float* outR) {
+void RealtimeMixer::renderBlock(float* outL, float* outR,
+                                const float* externalPreLimiterL,
+                                const float* externalPreLimiterR) {
     // 0. Clear per-block causal attribution at block start (no stale carryover across silent blocks)
     lastBlockCauseEventId_ = 0;
     lastBlockTick_         = 0;
@@ -1966,9 +1968,13 @@ void RealtimeMixer::renderBlock(float* outL, float* outR) {
         float mR = blkMusicR_[i] * musicGain_ * duckGain_;
         float sL = blkSfxDryL_[i] * sfxGain_ + blkAuxDryL_[i];
         float sR = blkSfxDryR_[i] * sfxGain_ + blkAuxDryR_[i];
+        float eL = (externalPreLimiterL && ae::core::is_finite_f32(externalPreLimiterL[i]))
+                       ? externalPreLimiterL[i] : 0.0f;
+        float eR = (externalPreLimiterR && ae::core::is_finite_f32(externalPreLimiterR[i]))
+                       ? externalPreLimiterR[i] : 0.0f;
 
-        outL[i] = (mL + sL + blkWetL_[i] * 0.44f) * masterGain_;
-        outR[i] = (mR + sR + blkWetR_[i] * 0.44f) * masterGain_;
+        outL[i] = (mL + sL + eL + blkWetL_[i] * 0.44f) * masterGain_;
+        outR[i] = (mR + sR + eR + blkWetR_[i] * 0.44f) * masterGain_;
     }
 
     // Capture time-aligned master-bus RMS/peak for traces emitted in this block BEFORE the

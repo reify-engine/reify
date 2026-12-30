@@ -1,10 +1,19 @@
 #include "ae/world/world_gen.hpp"
+#include "ae/core/det_math.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <queue>
 
 namespace ae::world {
+
+namespace {
+inline float detTan(float x) noexcept {
+    float s = 0.0f, c = 1.0f;
+    ae::core::det_sincos(x, s, c);
+    return (c == 0.0f) ? 0.0f : (s / c);
+}
+} // namespace
 
 const char* zoneArchetypeName(ZoneArchetype a) {
     switch (a) {
@@ -161,8 +170,8 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
     const float halfS = 0.5f * S;
     const float scaleRatio = S / 100.0f;
     const float cellM = S / static_cast<float>(ZoneData::kGridRes - 1);
-    const float maxTanSlope = std::tan(cfg.maxWalkableSlopeDeg * kDegToRad);
-    const float refTanSlope = std::tan(32.0f * kDegToRad);
+    const float maxTanSlope = detTan(cfg.maxWalkableSlopeDeg * kDegToRad);
+    const float refTanSlope = detTan(32.0f * kDegToRad);
     const float slopeHeightScale = std::min(1.0f, maxTanSlope / std::max(1e-4f, refTanSlope));
     uint32_t nextEntityId = 1;
     int propPlacementShortfalls = 0;
@@ -236,7 +245,7 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
 
             // Thermal slope smoothing guarantee using positive target slope strictly below maxWalkableSlopeDeg
             const float smoothSlopeDeg = std::max(0.1f, cfg.maxWalkableSlopeDeg * 0.89f);
-            const float maxStepDh = cellM * std::tan(smoothSlopeDeg * kDegToRad);
+            const float maxStepDh = cellM * detTan(smoothSlopeDeg * kDegToRad);
             for (int iter = 0; iter < 12; ++iter) {
                 for (int iz = 1; iz < R - 1; ++iz) {
                     for (int ix = 1; ix < R - 1; ++ix) {
@@ -413,8 +422,8 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
                         } else {
                             float ang = rng.range(0.0f, 2.0f * kPi);
                             float r = rng.range(0.03f * S, 0.135f * S);
-                            lx = halfS + std::cos(ang) * r;
-                            lz = halfS + std::sin(ang) * r;
+                            lx = halfS + ae::core::det_cos(ang) * r;
+                            lz = halfS + ae::core::det_sin(ang) * r;
                         }
                         if (isSpawnPlacementValid(lx, lz, true)) {
                             ok = true;
@@ -487,7 +496,7 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
                 float maxGrad = 0.0f;
                 if (ix + 1 < R) maxGrad = std::max(maxGrad, std::abs(z.heights[iz * R + ix + 1] - hc) / cellM);
                 if (iz + 1 < R) maxGrad = std::max(maxGrad, std::abs(z.heights[(iz + 1) * R + ix] - hc) / cellM);
-                float deg = std::atan(maxGrad) / kDegToRad;
+                float deg = ae::core::det_atan2(maxGrad, 1.0f) / kDegToRad;
                 qa.maxObservedWalkableSlopeDeg = std::max(qa.maxObservedWalkableSlopeDeg, deg);
                 if (maxGrad > maxTanSlope + 1e-4f) ++qa.slopeViolations;
             }
@@ -592,8 +601,8 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
                     // (i) 47-deg isometric/top-down action camera ray
                     Vec3 camTop{
                         target.x,
-                        target.y + camDistTop * std::sin(pitch47),
-                        target.z + camDistTop * std::cos(pitch47)
+                        target.y + camDistTop * ae::core::det_sin(pitch47),
+                        target.z + camDistTop * ae::core::det_cos(pitch47)
                     };
                     Vec3 dirTop = target - camTop;
                     float lenTop = length3(dirTop);
@@ -613,9 +622,9 @@ GeneratedWorld generateAndVerifyWorld100(const WorldGenConfig& cfg) {
                     for (int yIdx = 0; yIdx < 8; ++yIdx) {
                         float yaw = static_cast<float>(yIdx) * (2.0f * kPi / 8.0f);
                         Vec3 camOrb{
-                            target.x + std::cos(yaw) * camDistOrbit,
+                            target.x + ae::core::det_cos(yaw) * camDistOrbit,
                             target.y + 3.2f,
-                            target.z + std::sin(yaw) * camDistOrbit
+                            target.z + ae::core::det_sin(yaw) * camDistOrbit
                         };
                         Vec3 dirOrb = target - camOrb;
                         float lenOrb = length3(dirOrb);

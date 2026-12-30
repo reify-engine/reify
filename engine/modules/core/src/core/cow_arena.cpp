@@ -462,11 +462,17 @@ CowRadixArena::L2Node* CowRadixArena::l2Node(u32 l2_id) const noexcept {
 }
 
 CowRadixArena::SnapshotRecord* CowRadixArena::snapRecord(SnapshotId snap_id) const noexcept {
-    const u32 ci = snap_id >> kChunkShift;
+    if (snap_id == kCowInvalidId) return nullptr;
+    const u32 gen = snapGenTag(snap_id);
+    if (gen == 0u || gen > kSnapGenMax) return nullptr;
+    const u32 slot = snapSlotIndex(snap_id);
+    const u32 ci   = slot >> kChunkShift;
     if (ci >= kMaxSnapChunks) return nullptr;
     SnapshotRecord* chunk = snap_chunks_[ci].load(std::memory_order_acquire);
     if (!chunk) return nullptr;
-    return chunk + (snap_id & kChunkMask);
+    SnapshotRecord* rec = chunk + (slot & kChunkMask);
+    if (rec->generation.load(std::memory_order_acquire) != gen) return nullptr;
+    return rec;
 }
 
 void CowRadixArena::allocatePageIdsLocked(u32 count, u32* out_ids) {
@@ -522,21 +528,26 @@ void CowRadixArena::allocateL2IdsLocked(u32 count, u32* out_ids) {
 }
 
 SnapshotId CowRadixArena::allocateSnapshotIdLocked() {
+    u32 slot = 0u;
     if (!snap_freelist_.empty()) {
-        const SnapshotId id = snap_freelist_.back();
+        slot = snap_freelist_.back();
         snap_freelist_.pop_back();
-        return id;
+    } else {
+        const u32 ci = snap_next_fresh_ >> kChunkShift;
+        if (ci >= kMaxSnapChunks) {
+            throw std::bad_alloc();
+        }
+        if (ci >= snap_chunks_allocated_) {
+            auto* mem = new SnapshotRecord[kChunkEntries];
+            snap_chunks_[ci].store(mem, std::memory_order_release);
+            snap_chunks_allocated_ = ci + 1u;
+        }
+        slot = snap_next_fresh_++;
     }
-    const u32 ci = snap_next_fresh_ >> kChunkShift;
-    if (ci >= kMaxSnapChunks) {
-        throw std::bad_alloc();
-    }
-    if (ci >= snap_chunks_allocated_) {
-        auto* mem = new SnapshotRecord[kChunkEntries];
-        snap_chunks_[ci].store(mem, std::memory_order_release);
-        snap_chunks_allocated_ = ci + 1u;
-    }
-    return snap_next_fresh_++;
+    SnapshotRecord* chunk = snap_chunks_[slot >> kChunkShift].load(std::memory_order_relaxed);
+    SnapshotRecord* rec   = chunk + (slot & kChunkMask);
+    const u32 gen         = rec->generation.load(std::memory_order_relaxed);
+    return makeSnapshotId(slot, gen);
 }
 
 void CowRadixArena::allocateBatch(u32 page_count,
@@ -1500,6 +1511,12 @@ void CowRadixArena::decrefSnapshot(SnapshotId snap_id) {
             break;
         }
         const SnapshotId parent_id = rec->parent_id;
+        const u32        slot      = snapSlotIndex(cur);
+        // Advance generation and clear owned metadata BEFORE returning slot to snap_freelist_.
+        const u32 old_gen = rec->generation.load(std::memory_order_relaxed);
+        rec->generation.store(nextSnapGen(old_gen), std::memory_order_release);
+        rec->base_leaf_hashes.reset();
+        rec->base_page_fps.reset();
         {
             std::lock_guard<std::mutex> lk(alloc_mutex_);
             for (u32 i = 0u; i < rec->inline_owned_pages_cnt; ++i) {
@@ -1514,14 +1531,12 @@ void CowRadixArena::decrefSnapshot(SnapshotId snap_id) {
             for (u32 lid : rec->heap_owned_l2) {
                 freeL2IdLocked(lid);
             }
-            snap_freelist_.push_back(cur);
+            rec->inline_owned_pages_cnt = 0u;
+            rec->inline_owned_l2_cnt    = 0u;
+            rec->heap_owned_pages.clear();
+            rec->heap_owned_l2.clear();
+            snap_freelist_.push_back(slot);
         }
-        rec->inline_owned_pages_cnt = 0u;
-        rec->inline_owned_l2_cnt    = 0u;
-        rec->heap_owned_pages.clear();
-        rec->heap_owned_l2.clear();
-        rec->base_leaf_hashes.reset();
-        rec->base_page_fps.reset();
         cur = parent_id;
     }
 }

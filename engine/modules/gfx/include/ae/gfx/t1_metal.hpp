@@ -19,6 +19,7 @@
 //     or on-demand synchronous InspectCapture readback.
 
 #include "ae/abi_v3.h"
+#include "ae/gfx/inspect_causal.hpp"
 #include "ae/gfx/scene.hpp"
 #include "ae/gfx/t1_types.hpp"
 
@@ -49,9 +50,12 @@ struct T1MetalConfig {
     uint32_t max_materials             = 512u;
     uint32_t max_ui_cmds               = 4096u;
     uint32_t frames_in_flight          = 3u;
-    bool     enable_memoryless_gbuffer = true;
-    bool     strict_submission         = false;
-    T1AaMode aa_mode                   = T1AaMode::None;
+    bool        enable_memoryless_gbuffer = true;
+    bool        strict_submission         = false;
+    QualityTier requested_tier            = QualityTier::T1;
+    bool        enable_validation         = false;
+    bool        enable_inspect            = false;
+    T1AaMode    aa_mode                   = T1AaMode::None;
 };
 
 struct T1MetalDeviceInfo {
@@ -64,6 +68,9 @@ struct T1MetalDeviceInfo {
     bool        memoryless_gbuffer_active         = false;
     bool        gpu_indirect_instancing_active    = false;
     bool        mtl_debug_layer_env               = false;
+    bool        validation_requested              = false;
+    bool        validation_active                 = false;
+    uint32_t    validation_error_count            = 0u;
 };
 
 struct T1MetalAsyncTelemetry {
@@ -127,8 +134,11 @@ struct T1MetalMeshAllocation {
     uint32_t mesh_id          = 0u;
     uint32_t vertex_offset    = 0u;
     uint32_t vertex_count     = 0u;
+    uint32_t vertex_capacity  = 0u;
     uint32_t index_offset     = 0u;
     uint32_t index_count      = 0u;
+    uint32_t index_capacity   = 0u;
+    bool     alive            = true;
     bool     is_skinned       = false;
     uint32_t skin_slot        = T1_INVALID_INDEX;
     uint32_t default_mat_id   = 0u;
@@ -152,8 +162,27 @@ public:
 
     uint32_t push_skin_pose(const T1DualQuat* curr_bones, const T1DualQuat* prev_bones, uint32_t bone_count);
     void     set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count);
+    void     set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count, const float* prev_weights);
     void     set_skinned_morph_weights(uint32_t mesh_id, std::span<const float> weights);
     void     push_ui_cmd(const T1UiDrawCmdGpu& cmd);
+    void     clear_ui_cmds() noexcept { ui_cmds_.clear(); draw_table_ui_.clear(); }
+
+    // Causal provenance tracking for pixel-to-draw reverse inspection
+    void set_causal_context(uint64_t cause_event_id, uint64_t cause_tick, uint32_t default_entity_id = 0u) noexcept {
+        active_cause_event_id_ = cause_event_id;
+        active_cause_tick_     = cause_tick;
+        active_entity_id_      = default_entity_id;
+    }
+    void bind_ui_elem_causal(uint32_t elem_id, uint32_t entity_id,
+                             uint64_t cause_event_id, uint64_t cause_tick) {
+        ui_elem_causal_[elem_id] = CausalMeta{entity_id, cause_event_id, cause_tick, "ui_overlay"};
+    }
+    void bind_ui_cmd_causal_slot(uint32_t ui_cmd_index, uint32_t entity_id,
+                                 uint64_t cause_event_id, uint64_t cause_tick) {
+        ui_cmd_causal_slot_[ui_cmd_index] = CausalMeta{entity_id, cause_event_id, cause_tick, "ui_overlay"};
+    }
+    [[nodiscard]] const std::vector<CausalDrawRecord>& draw_table_3d() const noexcept { return draw_table_3d_; }
+    [[nodiscard]] const std::vector<CausalDrawRecord>& draw_table_ui() const noexcept { return draw_table_ui_; }
 
     // Zero-copy high-density submission (50k+ SoA instances, 2k lights, 4k UI cmds, 32k bones)
     void set_scene_delta_batch(const AeSceneDeltaBatch& batch) noexcept {
@@ -193,6 +222,7 @@ public:
 
     [[nodiscard]] const AeFrameCameraV3&                  camera() const noexcept { return camera_; }
     [[nodiscard]] const std::vector<AeFrameInstance3DV3>& instances() const noexcept { return instances_; }
+    [[nodiscard]] std::vector<AeFrameInstance3DV3>&       mutable_instances() noexcept { return instances_; }
     [[nodiscard]] const std::vector<AeFrameLightV3>&      lights() const noexcept { return lights_; }
     [[nodiscard]] const std::vector<uint8_t>&             light_cast_shadows() const noexcept { return light_cast_shadows_; }
     [[nodiscard]] const std::vector<T1LightExtDesc>&      light_exts() const noexcept { return light_exts_; }
@@ -200,6 +230,9 @@ public:
     [[nodiscard]] const std::vector<T1DualQuat>&          prev_bones() const noexcept { return prev_bones_; }
     [[nodiscard]] const std::unordered_map<uint32_t, std::vector<float>>& morph_weights_map() const noexcept {
         return morph_weights_by_mesh_;
+    }
+    [[nodiscard]] const std::unordered_map<uint32_t, std::vector<float>>& prev_morph_weights_map() const noexcept {
+        return prev_morph_weights_by_mesh_;
     }
     [[nodiscard]] const std::vector<T1UiDrawCmdGpu>&      ui_cmds() const noexcept { return ui_cmds_; }
     [[nodiscard]] const std::vector<AeAudioEventV3>&      audio_events() const noexcept { return audio_events_; }
@@ -238,6 +271,7 @@ private:
     std::vector<T1DualQuat>          curr_bones_;
     std::vector<T1DualQuat>          prev_bones_;
     std::unordered_map<uint32_t, std::vector<float>> morph_weights_by_mesh_;
+    std::unordered_map<uint32_t, std::vector<float>> prev_morph_weights_by_mesh_;
     std::vector<T1UiDrawCmdGpu>      ui_cmds_;
     std::vector<AeAudioEventV3>      audio_events_;
     AeSceneDeltaBatch                scene_delta_{};
@@ -258,6 +292,13 @@ private:
     bool                             sscs_enabled_              = true;
     T1CameraProjection               projection_{};
     uint32_t                         shade_mode_                = T1_SHADE_MODE_PBR;
+    uint64_t                         active_cause_event_id_     = 0u;
+    uint64_t                         active_cause_tick_         = 0u;
+    uint32_t                         active_entity_id_          = 0u;
+    std::vector<CausalDrawRecord>    draw_table_3d_;
+    std::vector<CausalDrawRecord>    draw_table_ui_;
+    std::unordered_map<uint32_t, CausalMeta> ui_elem_causal_;
+    std::unordered_map<uint32_t, CausalMeta> ui_cmd_causal_slot_;
 };
 
 class T1MetalRenderer {
@@ -275,6 +316,12 @@ public:
     uint32_t register_static_mesh(const ReifyVertex* verts, uint32_t vert_count,
                                   const uint32_t* indices, uint32_t index_count,
                                   std::string* out_error = nullptr);
+    [[nodiscard]] bool update_static_mesh(uint32_t mesh_id,
+                                          const ReifyVertex* verts, uint32_t vert_count,
+                                          const uint32_t* indices, uint32_t index_count,
+                                          std::string* out_error = nullptr);
+    [[nodiscard]] bool unregister_static_mesh(uint32_t mesh_id,
+                                              std::string* out_error = nullptr);
     uint32_t register_skinned_mesh(const T1SkinBindVertex* bind_verts, uint32_t vert_count,
                                    const uint32_t* indices, uint32_t index_count,
                                    uint32_t bone_count,
@@ -324,6 +371,7 @@ public:
     [[nodiscard]] uint32_t           resource_error_count() const noexcept;
     [[nodiscard]] uint32_t           max_bindless_textures() const noexcept;
     [[nodiscard]] uint32_t           material_texture_count() const noexcept;
+    [[nodiscard]] uint32_t           material_count() const noexcept;
 
     // Anti-aliasing mode (None / Fxaa / Taa) and temporal history control
     void                   set_aa_mode(T1AaMode mode);
@@ -332,6 +380,11 @@ public:
 
     void set_compute_sha256_on_readback(bool enabled);
     void set_strict_submission(bool enabled);
+    void set_inspect_enabled(bool enabled);
+    [[nodiscard]] bool     inspect_enabled() const noexcept;
+    [[nodiscard]] bool     inspect_ready() const noexcept;
+    [[nodiscard]] uint32_t validation_error_count() const noexcept;
+    [[nodiscard]] bool     validation_active() const noexcept;
 
     // Real macOS CAMetalLayer WSI binding & live dynamic resize
     [[nodiscard]] bool attach_metal_layer(void* ca_metal_layer, bool display_sync_enabled, std::string& out_error);
@@ -346,7 +399,8 @@ public:
         const T1MetalFrameRecorder& rec,
         bool request_readback,
         T1FrameStats& out_stats,
-        T1ReadbackData* out_readback = nullptr);
+        T1ReadbackData* out_readback = nullptr,
+        InspectCapture* out_inspect = nullptr);
 
     // Execute one full Metal T1 frame and present asynchronously to attached CAMetalLayer
     // via [layer nextDrawable] + [cb presentDrawable:drawable] (0 waitUntilCompleted calls!).
