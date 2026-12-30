@@ -10,6 +10,7 @@ add_library(ae_audio STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/room_acoustics.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/acoustics.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/acoustics_sheet.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/wav_loader.cpp"
 )
 target_include_directories(ae_audio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(ae_audio PUBLIC ae_core Threads::Threads)

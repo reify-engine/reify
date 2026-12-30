@@ -20,6 +20,14 @@ enum class WheelDevice : uint8_t {
     Trackpad = 1  // Continuous precision trackpad / multi-touch scroll
 };
 
+// Deterministic 4-state cursor capture state machine for relative mouse mode.
+enum class RelativeMouseState : uint8_t {
+    Unlocked             = 0,
+    Locked               = 1,
+    PausedByEscape       = 2,
+    SuspendedByFocusLoss = 3
+};
+
 struct Happen {
     enum Kind : uint8_t {
         Button = 0,
@@ -110,8 +118,14 @@ public:
     void   whileDragging(std::function<void()> draw);
 
     // Relative pointer mode (SDL_SetWindowRelativeMouseMode) for unbounded 3D/free-look cameras.
-    bool setRelativeMouseMode(bool enabled);
-    bool relativeMouseMode() const;
+    // setRelativeMouseMode() wraps the 4-state capture machine (without flushing initial motion on
+    // legacy callers); setRelativeMouseRequested() enables full first-frame warp-spike flushing.
+    bool               setRelativeMouseMode(bool enabled);
+    bool               relativeMouseMode() const;
+    bool               setRelativeMouseRequested(bool requested, bool flushWarpSpikeOnLock = true);
+    bool               relativeMouseRequested() const;
+    RelativeMouseState relativeMouseState() const;
+    void               setRelativeMouseUnlockKey(std::string_view keyName);
 
     // UTF-8 / Korean IME control (SDL_StartTextInput / SDL_StopTextInput / SDL_SetTextInputArea)
     bool startTextInput(int x, int y, int w, int h, int cursor = 0);

@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -687,6 +688,414 @@ int main(int argc, char** argv) {
         EXPECT(inspCpuRun.stdoutText.find("\"reify.diagnostics/1\"") != std::string::npos);
     }
 #endif
+
+    // =========================================================================
+    // TEST 6: Declarative ae.action_map.v1 JSON, Rebind Held-Action Safety,
+    //         Binding-Independent .aei3 Tape Bytes & 4-State Relative Mouse Machine
+    // =========================================================================
+    {
+        using namespace ae::platform;
+
+        const std::string kMapJsonA = R"JSON({
+            "schema": "ae.action_map.v1",
+            "defaults": {
+                "gamepad_radial_deadzone": 0.15,
+                "gamepad_outer_threshold": 0.95,
+                "mouse_sensitivity_x": 0.5,
+                "mouse_sensitivity_y": 0.5,
+                "mouse_invert_y": true,
+                "unlock_key": "Escape"
+            },
+            "actions": [
+                {
+                    "name": "move_2d",
+                    "action_id": 1,
+                    "source_id": 0,
+                    "kind": "axis2d",
+                    "scale": 1000,
+                    "bindings": [
+                        { "device": "keyboard_dpad", "up": "W", "down": "S", "left": "A", "right": "D", "normalize_diag": true },
+                        { "device": "gamepad_stick", "stick": "left", "deadzone_mode": "scaled_radial", "deadzone_inner": 0.2, "deadzone_outer": 0.9 }
+                    ]
+                },
+                {
+                    "name": "look_delta",
+                    "action_id": 2,
+                    "source_id": 0,
+                    "kind": "delta2d",
+                    "scale": 1000,
+                    "bindings": [
+                        { "device": "mouse_relative", "axes": ["mouse_dx", "mouse_dy"], "require_locked": true, "sensitivity_x": 0.5, "sensitivity_y": 0.5, "invert_y": true }
+                    ]
+                },
+                {
+                    "name": "jump",
+                    "action_id": 7,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "keyboard", "key": "Space" },
+                        { "device": "gamepad_button", "button": "South" }
+                    ]
+                },
+                {
+                    "name": "sprint_dash",
+                    "action_id": 10,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "keyboard_chord", "modifiers": ["Shift"], "key": "Space" },
+                        { "device": "mouse_button", "button": "Right" }
+                    ]
+                },
+                {
+                    "name": "fire",
+                    "action_id": 11,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "mouse_button", "button": "Left" }
+                    ]
+                }
+            ]
+        })JSON";
+
+        // Completely different physical keybindings for the exact same logical actions.
+        const std::string kMapJsonB = R"JSON({
+            "schema": "ae.action_map.v1",
+            "defaults": {
+                "gamepad_radial_deadzone": 0.15,
+                "gamepad_outer_threshold": 0.95,
+                "unlock_key": "Escape"
+            },
+            "actions": [
+                {
+                    "name": "move_2d",
+                    "action_id": 1,
+                    "source_id": 0,
+                    "kind": "axis2d",
+                    "scale": 1000,
+                    "bindings": [
+                        { "device": "keyboard_dpad", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "normalize_diag": true }
+                    ]
+                },
+                {
+                    "name": "jump",
+                    "action_id": 7,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "keyboard", "key": "Enter" }
+                    ]
+                },
+                {
+                    "name": "sprint_dash",
+                    "action_id": 10,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "keyboard_chord", "modifiers": ["Ctrl"], "key": "Q" }
+                    ]
+                },
+                {
+                    "name": "fire",
+                    "action_id": 11,
+                    "source_id": 0,
+                    "kind": "digital",
+                    "bindings": [
+                        { "device": "gamepad_button", "button": "East" }
+                    ]
+                }
+            ]
+        })JSON";
+
+        AeActionMap mapA;
+        std::string err;
+        EXPECT(mapA.loadFromJson(kMapJsonA, &err));
+        EXPECT(err.empty());
+
+        // Roundtrip toJson() -> loadFromJson()
+        const std::string serialized = mapA.toJson();
+        AeActionMap mapRoundtrip;
+        EXPECT(mapRoundtrip.loadFromJson(serialized, &err));
+        EXPECT(err.empty());
+        EXPECT(mapRoundtrip.buttonBindings().size() == mapA.buttonBindings().size());
+        EXPECT(mapRoundtrip.axisBindings().size() == mapA.axisBindings().size());
+        EXPECT(mapRoundtrip.relativeMouseBindings().size() == mapA.relativeMouseBindings().size());
+
+        // Fail-closed validation checks (and verify atomic preservation of mapA on failure)
+        const size_t savedButtons = mapA.buttonBindings().size();
+        EXPECT(!mapA.loadFromJson(R"({"schema":"ae.action_map.v99","actions":[]})", &err) && !err.empty());
+        EXPECT(!mapA.loadFromJson(R"({"schema":"ae.action_map.v1","actions":[{"name":"x","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"UnknownFooKey"}]}]})", &err) && !err.empty());
+        EXPECT(!mapA.loadFromJson(R"({"schema":"ae.action_map.v1","actions":[{"name":"x","action_id":1,"kind":"axis2d","bindings":[{"device":"gamepad_stick","stick":"left","deadzone_inner":-0.1}]}]})", &err) && !err.empty());
+        EXPECT(!mapA.loadFromJson(R"({"schema":"ae.action_map.v1","actions":[{"name":"x","action_id":1,"kind":"axis2d","bindings":[{"device":"gamepad_stick","stick":"left","deadzone_inner":1.0}]}]})", &err) && !err.empty());
+        EXPECT(!mapA.loadFromJson(R"({"schema":"ae.action_map.v1","actions":[{"name":"a","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]},{"name":"b","action_id":2,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})", &err) && !err.empty());
+        EXPECT(mapA.buttonBindings().size() == savedButtons);
+
+        // Zero-libm scaled-radial deadzone verification (inner=0.2, outer=0.9, scale=1000)
+        {
+            std::vector<AeInputEventV3> evs;
+            std::vector<uint8_t> pl;
+            uint32_t cmd = 1u;
+            Happen stickIn{};
+            stickIn.kind = Happen::Stick; stickIn.name = "PadLeft"; stickIn.x = 0.1f; stickIn.y = 0.1f;
+            EXPECT(mapA.translate(stickIn, 1u, cmd, evs, pl) == 1u);
+            EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 0);
+
+            Happen stickMid{};
+            stickMid.kind = Happen::Stick; stickMid.name = "PadLeft"; stickMid.x = 0.55f; stickMid.y = 0.0f;
+            EXPECT(mapA.translate(stickMid, 2u, cmd, evs, pl) == 1u);
+            // (0.55 - 0.2) / (0.9 - 0.2) = 0.5 -> 500
+            EXPECT(evs.back().v[0] == 500 && evs.back().v[1] == 0);
+
+            Happen stickOut{};
+            stickOut.kind = Happen::Stick; stickOut.name = "PadLeft"; stickOut.x = 0.95f; stickOut.y = 0.0f;
+            EXPECT(mapA.translate(stickOut, 3u, cmd, evs, pl) == 1u);
+            EXPECT(evs.back().v[0] == 1000 && evs.back().v[1] == 0);
+
+            // Non-finite (NaN / Inf) stick inputs and NaN deadzones fail safely to 0
+            Happen stickNan{};
+            stickNan.kind = Happen::Stick; stickNan.name = "PadLeft";
+            stickNan.x = std::numeric_limits<float>::quiet_NaN();
+            stickNan.y = std::numeric_limits<float>::infinity();
+            EXPECT(mapA.translate(stickNan, 4u, cmd, evs, pl) == 1u);
+            EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 0);
+
+            AeActionMap nanDzMap;
+            AeAxisBinding badDz{};
+            badDz.stickName      = "PadLeft";
+            badDz.actionId       = 99u;
+            badDz.scale          = 1000;
+            badDz.deadzoneInner  = std::numeric_limits<float>::quiet_NaN();
+            badDz.deadzoneOuter  = 1.0f;
+            badDz.radialDeadzone = true;
+            nanDzMap.bindAxis(badDz);
+            EXPECT(nanDzMap.translate(stickOut, 5u, cmd, evs, pl) == 1u);
+            EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 0);
+
+            Happen mouseNan{};
+            mouseNan.kind = Happen::Point; mouseNan.relativeMouse = true;
+            mouseNan.relX = std::numeric_limits<float>::quiet_NaN();
+            mouseNan.relY = -std::numeric_limits<float>::infinity();
+            EXPECT(mapA.translate(mouseNan, 6u, cmd, evs, pl) == 1u);
+            EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 0);
+        }
+
+        // 6B. two_bindings_same_event_bytes: identical logical action sequence under 2 completely different bindings
+        {
+            AeActionMap mA, mB;
+            EXPECT(mA.loadFromJson(kMapJsonA, &err));
+            EXPECT(mB.loadFromJson(kMapJsonB, &err));
+
+            std::vector<AeInputEventV3> evA, evB;
+            std::vector<uint8_t> plA, plB;
+            uint32_t cmdA = 1u, cmdB = 1u;
+
+            auto sendBtn = [](AeActionMap& m, const char* name, bool down, uint64_t tick,
+                              uint32_t& cmd, std::vector<AeInputEventV3>& evs, std::vector<uint8_t>& pl,
+                              float x = -1.0f, float y = -1.0f) {
+                Happen h{};
+                h.kind = Happen::Button;
+                h.name = name;
+                h.down = down;
+                h.x    = x;
+                h.y    = y;
+                m.translate(h, tick, cmd, evs, pl);
+            };
+
+            // Map A physical sequence: W down, D down (diag), W up, D up, Space down/up, Shift+Space down/up, MouseLeft down/up
+            sendBtn(mA, "W",         true,  1u, cmdA, evA, plA);
+            sendBtn(mA, "D",         true,  2u, cmdA, evA, plA);
+            sendBtn(mA, "W",         false, 3u, cmdA, evA, plA);
+            sendBtn(mA, "D",         false, 4u, cmdA, evA, plA);
+            sendBtn(mA, "Space",     true,  5u, cmdA, evA, plA);
+            sendBtn(mA, "Space",     false, 6u, cmdA, evA, plA);
+            sendBtn(mA, "Shift",     true,  7u, cmdA, evA, plA);
+            sendBtn(mA, "Space",     true,  7u, cmdA, evA, plA);
+            sendBtn(mA, "Space",     false, 8u, cmdA, evA, plA);
+            sendBtn(mA, "Shift",     false, 8u, cmdA, evA, plA);
+            sendBtn(mA, "MouseLeft", true,  9u, cmdA, evA, plA, 0.25f, 0.75f);
+            sendBtn(mA, "MouseLeft", false, 10u, cmdA, evA, plA, 0.25f, 0.75f);
+
+            // Map B physical sequence: Up down, Right down, Up up, Right up, Enter down/up, Ctrl+Q down/up, PadEast down/up
+            sendBtn(mB, "Up",      true,  1u, cmdB, evB, plB);
+            sendBtn(mB, "Right",   true,  2u, cmdB, evB, plB);
+            sendBtn(mB, "Up",      false, 3u, cmdB, evB, plB);
+            sendBtn(mB, "Right",   false, 4u, cmdB, evB, plB);
+            sendBtn(mB, "Enter",   true,  5u, cmdB, evB, plB);
+            sendBtn(mB, "Enter",   false, 6u, cmdB, evB, plB);
+            sendBtn(mB, "Ctrl",    true,  7u, cmdB, evB, plB);
+            sendBtn(mB, "Q",       true,  7u, cmdB, evB, plB);
+            sendBtn(mB, "Q",       false, 8u, cmdB, evB, plB);
+            sendBtn(mB, "Ctrl",    false, 8u, cmdB, evB, plB);
+            sendBtn(mB, "PadEast", true,  9u, cmdB, evB, plB);
+            sendBtn(mB, "PadEast", false, 10u, cmdB, evB, plB);
+
+            EXPECT(evA.size() == 10u && evA.size() == evB.size());
+            EXPECT(evA.size() == evB.size() &&
+                   std::memcmp(evA.data(), evB.data(), evA.size() * sizeof(AeInputEventV3)) == 0);
+            // Diagonal move W+D == Up+Right == (707, 707) using ae::core::det_sqrt(2)
+            EXPECT(evA[1].action == 1u && evA[1].v[0] == 707 && evA[1].v[1] == 707);
+            // Chord Shift+Space == Ctrl+Q == action 10 (not plain Space action 7!)
+            EXPECT(evA[6].action == 10u && evA[6].flags == 1u);
+            EXPECT(evA[7].action == 10u && evA[7].flags == 0u);
+
+            // Releasing the modifier BEFORE the main key must cleanly release the chord
+            // and emit 0 ghost release events when the main key is later released.
+            const size_t beforeModRel = evA.size();
+            sendBtn(mA, "Shift", true,  11u, cmdA, evA, plA);
+            sendBtn(mA, "Space", true,  11u, cmdA, evA, plA); // chord action 10 press
+            sendBtn(mA, "Shift", false, 12u, cmdA, evA, plA); // chord action 10 release
+            sendBtn(mA, "Space", false, 13u, cmdA, evA, plA); // no ghost action 7 release!
+            EXPECT(evA.size() == beforeModRel + 2u);
+            EXPECT(evA[beforeModRel].action == 10u && evA[beforeModRel].flags == 1u);
+            EXPECT(evA[beforeModRel + 1u].action == 10u && evA[beforeModRel + 1u].flags == 0u);
+        }
+
+        // 6C. rebinding_releases_held_actions: rebinding while actions are held synthesizes deterministic releases
+        {
+            AeActionMap mRebind;
+            EXPECT(mRebind.loadFromJson(kMapJsonA, &err));
+            std::vector<AeInputEventV3> evs;
+            std::vector<uint8_t> pl;
+            uint32_t cmd = 1u;
+
+            Happen h{};
+            h.kind = Happen::Button; h.down = true;
+            h.name = "W";     mRebind.translate(h, 1u, cmd, evs, pl);
+            h.name = "Shift"; mRebind.translate(h, 1u, cmd, evs, pl);
+            h.name = "Space"; mRebind.translate(h, 1u, cmd, evs, pl); // chord action 10 held!
+            EXPECT(mRebind.heldActionIds().size() == 2u); // actions 1 and 10 held
+
+            std::vector<AeInputEventV3> synthesizedReleases;
+            EXPECT(mRebind.rebindFromJson(kMapJsonB, 2u, cmd, synthesizedReleases, &err));
+            EXPECT(synthesizedReleases.size() == 2u);
+            EXPECT(synthesizedReleases[0].action == 1u && synthesizedReleases[0].v[0] == 0 && synthesizedReleases[0].v[1] == 0);
+            EXPECT(synthesizedReleases[1].action == 10u && synthesizedReleases[1].flags == 0u && synthesizedReleases[1].v[0] == 0);
+            EXPECT(mRebind.heldActionIds().empty());
+
+            // Also verify rebindButton releases currently held action
+            h.name = "Enter"; mRebind.translate(h, 3u, cmd, evs, pl); // action 7 held
+            EXPECT(mRebind.heldActionIds().size() == 1u && mRebind.heldActionIds()[0] == 7u);
+            synthesizedReleases.clear();
+            EXPECT(mRebind.rebindButton(7u, "K", 4u, cmd, synthesizedReleases, &err));
+            EXPECT(synthesizedReleases.size() == 1u && synthesizedReleases[0].action == 7u &&
+                   synthesizedReleases[0].flags == 0u);
+            EXPECT(mRebind.heldActionIds().empty());
+        }
+
+        // 6D. 4-State Relative-Mouse Cursor Lock State Machine (Unlocked/Locked/PausedByEscape/SuspendedByFocusLoss)
+        {
+            WindowRequest wreq{};
+            wreq.title    = "RelMouse-FSM";
+            wreq.width    = 800;
+            wreq.height   = 600;
+            wreq.headless = true;
+            Window win(wreq);
+            Happen h{};
+            while (win.next(h)) {} // Drain initial SDL window lifecycle events
+
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Unlocked);
+            EXPECT(!win.relativeMouseMode() && !win.relativeMouseRequested());
+
+            // Request relative mouse while focused -> Locked
+            EXPECT(win.setRelativeMouseRequested(true));
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Locked);
+            EXPECT(win.relativeMouseMode() && win.relativeMouseRequested());
+
+            // First-frame warp spike delta is flushed to (0, 0)
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 350.0f, -240.0f));
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 20.0f, -10.0f));
+            std::vector<Happen> drained;
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(drained.size() == 2u);
+            if (drained.size() == 2u) {
+                EXPECT(drained[0].relativeMouse && drained[0].relX == 0.0f && drained[0].relY == 0.0f);
+                EXPECT(drained[1].relativeMouse && drained[1].relX == 20.0f && drained[1].relY == -10.0f);
+
+                // Verify declarative mouse_relative sensitivity + invert_y translation on real delta
+                std::vector<AeInputEventV3> lookEvs;
+                std::vector<uint8_t> lookPl;
+                uint32_t lookCmd = 1u;
+                EXPECT(mapA.translate(drained[1], 1u, lookCmd, lookEvs, lookPl) == 1u);
+                // sensitivity_x=0.5, sensitivity_y=0.5, invert_y=true, scale=1000:
+                // dx = 20 * 0.5 = 10.0 -> 10000; dy = -10 * 0.5 * -1 = +5.0 -> 5000
+                EXPECT(lookEvs[0].action == 2u && lookEvs[0].v[0] == 10000 && lookEvs[0].v[1] == 5000);
+            }
+
+            // Pressing Escape transitions Locked -> PausedByEscape (releases capture & zeroes relative motion)
+            EXPECT(win.injectKey("Escape", true));
+            EXPECT(win.injectKey("Escape", false));
+            EXPECT(win.injectMouseMotion(410.0f, 310.0f, 88.0f, -44.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(win.relativeMouseState() == RelativeMouseState::PausedByEscape);
+            EXPECT(!win.relativeMouseMode());
+            bool sawZeroedPausedMotion = false;
+            for (const auto& ev : drained) {
+                if (ev.kind == Happen::Point) {
+                    sawZeroedPausedMotion = (!ev.relativeMouse && ev.relX == 0.0f && ev.relY == 0.0f);
+                }
+            }
+            EXPECT(sawZeroedPausedMotion);
+
+            // Clicking inside focused window transitions PausedByEscape -> Locked (consuming click + flushing warp spike)
+            EXPECT(win.injectMouseButton("MouseLeft", true, 400.0f, 300.0f));
+            EXPECT(win.injectMouseButton("MouseLeft", false, 400.0f, 300.0f));
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 999.0f, -999.0f));
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 6.0f, 4.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Locked);
+            EXPECT(win.relativeMouseMode());
+            // Re-lock click press & release consumed, leaving only the 2 motion events (1st flushed, 2nd exact)
+            EXPECT(drained.size() == 2u);
+            if (drained.size() == 2u) {
+                EXPECT(drained[0].kind == Happen::Point && drained[0].relX == 0.0f && drained[0].relY == 0.0f);
+                EXPECT(drained[1].kind == Happen::Point && drained[1].relX == 6.0f && drained[1].relY == 4.0f);
+            }
+
+            // Focus loss transitions Locked -> SuspendedByFocusLoss, releases capture, and synthesizes held key release
+            EXPECT(win.injectKey("W", true));
+            while (win.next(h)) {}
+            EXPECT(win.heldButtons().size() == 1u);
+
+            EXPECT(win.injectFocusLost());
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(win.relativeMouseState() == RelativeMouseState::SuspendedByFocusLoss);
+            EXPECT(!win.relativeMouseMode());
+            EXPECT(win.heldButtons().empty());
+            bool sawWRelease = false;
+            for (const auto& ev : drained) {
+                if (ev.kind == Happen::Button && ev.name == "W" && !ev.down) sawWRelease = true;
+            }
+            EXPECT(sawWRelease);
+
+            // Clicking while unfocused MUST NOT lock
+            EXPECT(win.injectMouseButton("MouseLeft", true, 400.0f, 300.0f));
+            EXPECT(win.injectMouseButton("MouseLeft", false, 400.0f, 300.0f));
+            while (win.next(h)) {}
+            EXPECT(win.relativeMouseState() == RelativeMouseState::SuspendedByFocusLoss);
+
+            // Focus gained restores focus WITHOUT auto-stealing cursor; subsequent focused click re-locks cleanly
+            EXPECT(win.injectFocusGained());
+            while (win.next(h)) {}
+            EXPECT(win.focused());
+            EXPECT(win.relativeMouseState() == RelativeMouseState::SuspendedByFocusLoss);
+
+            EXPECT(win.injectMouseButton("MouseLeft", true, 400.0f, 300.0f));
+            EXPECT(win.injectMouseButton("MouseLeft", false, 400.0f, 300.0f));
+            while (win.next(h)) {}
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Locked);
+            EXPECT(win.relativeMouseMode());
+
+            // Disabling request returns to Unlocked
+            EXPECT(win.setRelativeMouseRequested(false));
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Unlocked);
+            EXPECT(!win.relativeMouseMode() && !win.relativeMouseRequested());
+        }
+    }
 
     // Cleanup temp files
     fs::remove_all(tmpRoot, ec);

@@ -20,6 +20,7 @@
 #include "ae/audio/mixer.hpp"
 #include "ae/audio/physics_contact_bridge.hpp"
 #include "ae/audio/room_acoustics.hpp"
+#include "ae/audio/wav_loader.hpp"
 #include "ae/physics/nav_world.hpp"
 #include "ae/physics/physics_world.hpp"
 #include "ae/world/aepak.hpp"
@@ -782,6 +783,404 @@ void testWorldAndStreaming(ae::audio::Sha256& sha) {
     std::filesystem::remove_all(tmpDir);
 }
 
+// =============================================================================
+// 5. Zero-libm Strict RIFF WAV Decoder & Q2.30 48 kHz Polyphase Resampler
+// =============================================================================
+void testWavLoaderAndResampler(ae::audio::Sha256& sha) {
+    using namespace ae::audio;
+
+    auto buildTestWav = [](uint16_t formatTag, uint16_t channels, uint32_t sampleRate,
+                           uint16_t bits, const std::vector<double>& samplesNorm,
+                           bool useExtensible, bool includeExtraChunks) -> std::vector<uint8_t> {
+        const uint32_t bps      = bits / 8u;
+        const uint16_t align    = static_cast<uint16_t>(channels * bps);
+        const uint32_t byteRate = sampleRate * align;
+        const uint32_t fmtSize  = useExtensible ? 40u : 16u;
+        const uint32_t dataSize = static_cast<uint32_t>(samplesNorm.size() * bps);
+        const uint32_t dataPad  = dataSize & 1u;
+
+        // Extra non-audio chunks with odd sizes to verify RIFF skip & pad alignment:
+        // JUNK (3B + 1 pad), LIST (5B + 1 pad), bext (4B), cue  (7B + 1 pad), smpl (4B)
+        const uint32_t extraBefore = includeExtraChunks
+            ? ((8u + 3u + 1u) + (8u + 5u + 1u) + (8u + 4u))
+            : 0u;
+        const uint32_t extraAfter  = includeExtraChunks
+            ? ((8u + 7u + 1u) + (8u + 4u))
+            : 0u;
+        const uint32_t riffSize = 4u + (8u + fmtSize) + extraBefore + (8u + dataSize + dataPad) + extraAfter;
+
+        std::vector<uint8_t> b;
+        b.reserve(8u + riffSize);
+        auto pushU16 = [&](uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto pushU32 = [&](uint32_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+            b.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        };
+        auto pushFourCC = [&](const char* s) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(s[i]));
+        };
+        auto pushDummyChunk = [&](const char* id, uint32_t sz, uint8_t fill) {
+            pushFourCC(id);
+            pushU32(sz);
+            for (uint32_t i = 0u; i < sz; ++i) b.push_back(fill);
+            if ((sz & 1u) != 0u) b.push_back(0x00u);
+        };
+
+        pushFourCC("RIFF");
+        pushU32(riffSize);
+        pushFourCC("WAVE");
+        pushFourCC("fmt ");
+        pushU32(fmtSize);
+        pushU16(useExtensible ? 0xFFFEu : formatTag);
+        pushU16(channels);
+        pushU32(sampleRate);
+        pushU32(byteRate);
+        pushU16(align);
+        pushU16(bits);
+        if (useExtensible) {
+            pushU16(22u);
+            pushU16(bits);
+            pushU32(channels == 2u ? 3u : 4u);
+            const uint8_t guid[16] = {
+                static_cast<uint8_t>(formatTag), 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x10, 0x00,
+                0x80, 0x00, 0x00, 0xAA,
+                0x00, 0x38, 0x9B, 0x71
+            };
+            for (uint8_t g : guid) b.push_back(g);
+        }
+        if (includeExtraChunks) {
+            pushDummyChunk("JUNK", 3u, 0xAAu);
+            pushDummyChunk("LIST", 5u, 0xBBu);
+            pushDummyChunk("bext", 4u, 0xCCu);
+        }
+        pushFourCC("data");
+        pushU32(dataSize);
+        for (double x : samplesNorm) {
+            if (x > 1.0) x = 1.0;
+            if (x < -1.0) x = -1.0;
+            if (formatTag == 3u) {
+                const float f = static_cast<float>(x);
+                uint32_t u = 0u;
+                std::memcpy(&u, &f, sizeof(u));
+                pushU32(u);
+            } else if (bits == 8u) {
+                int32_t q = static_cast<int32_t>(x * 127.0 + (x >= 0.0 ? 0.5 : -0.5)) + 128;
+                if (q < 0) q = 0;
+                if (q > 255) q = 255;
+                b.push_back(static_cast<uint8_t>(q));
+            } else if (bits == 16u) {
+                int32_t q = static_cast<int32_t>(x * 32767.0 + (x >= 0.0 ? 0.5 : -0.5));
+                if (q < -32768) q = -32768;
+                if (q > 32767) q = 32767;
+                pushU16(static_cast<uint16_t>(static_cast<int16_t>(q)));
+            } else if (bits == 24u) {
+                int32_t q = static_cast<int32_t>(x * 8388607.0 + (x >= 0.0 ? 0.5 : -0.5));
+                if (q < -8388608) q = -8388608;
+                if (q > 8388607) q = 8388607;
+                const uint32_t u = static_cast<uint32_t>(q);
+                b.push_back(static_cast<uint8_t>(u & 0xFFu));
+                b.push_back(static_cast<uint8_t>((u >> 8u) & 0xFFu));
+                b.push_back(static_cast<uint8_t>((u >> 16u) & 0xFFu));
+            } else {
+                int64_t q = static_cast<int64_t>(x * 2147483647.0 + (x >= 0.0 ? 0.5 : -0.5));
+                if (q < -2147483648LL) q = -2147483648LL;
+                if (q > 2147483647LL) q = 2147483647LL;
+                pushU32(static_cast<uint32_t>(static_cast<int32_t>(q)));
+            }
+        }
+        if (dataPad != 0u) b.push_back(0x00u);
+        if (includeExtraChunks) {
+            pushDummyChunk("cue ", 7u, 0xDDu);
+            pushDummyChunk("smpl", 4u, 0xEEu);
+        }
+        return b;
+    };
+
+    // 5a. Format matrix: 8u/16s/24s/32s PCM, 32f IEEE, 0xFFFE PCM/Float, mono/stereo/4ch + JUNK/LIST/bext/cue/smpl
+    std::vector<double> stereoShort(441u * 2u);
+    for (size_t i = 0u; i < 441u; ++i) {
+        const double ph = kTwoPi * 1000.0 * static_cast<double>(i) / 44100.0;
+        stereoShort[2u * i + 0u] = 0.8 * detSinD(ph);
+        stereoShort[2u * i + 1u] = 0.6 * detCosD(ph);
+    }
+    struct FormatCase {
+        const char* name;
+        uint16_t    tag;
+        uint16_t    bits;
+        bool        ext;
+        bool        extraChunks;
+    };
+    const FormatCase cases[] = {
+        {"pcm8_stereo",   1u,  8u, false, false},
+        {"pcm16_stereo",  1u, 16u, false, true },
+        {"pcm24_stereo",  1u, 24u, false, true },
+        {"pcm32_stereo",  1u, 32u, false, false},
+        {"f32_stereo",    3u, 32u, false, true },
+        {"ext_pcm24",     1u, 24u, true,  true },
+        {"ext_f32",       3u, 32u, true,  false},
+    };
+    uint64_t formatMatrixHash = 14695981039346656037ULL;
+    for (const auto& fc : cases) {
+        const auto buf = buildTestWav(fc.tag, 2u, 44100u, fc.bits, stereoShort, fc.ext, fc.extraChunks);
+        DecodedWav dw{};
+        std::string diag;
+        const WavError err = decodeWav(buf, dw, {}, &diag);
+        check(err == WavError::Ok && dw.frameCount == 441u && dw.channels == 2u && dw.sampleRate == 44100u,
+              fc.name);
+        const uint64_t h = computePcmHash64(dw.pcmQ31);
+        formatMatrixHash ^= h;
+        formatMatrixHash *= 1099511628211ULL;
+    }
+    hashU64(sha, formatMatrixHash);
+
+    // Mono + 4-channel preservation & deterministic downmix/channel extraction
+    {
+        std::vector<double> monoTone(128u);
+        for (size_t i = 0u; i < 128u; ++i) monoTone[i] = 0.5 * detSinD(kTwoPi * 440.0 * static_cast<double>(i) / 48000.0);
+        const auto monoBuf = buildTestWav(1u, 1u, 48000u, 16u, monoTone, false, true);
+        DecodedWav monoDec{};
+        check(decodeWav(monoBuf, monoDec) == WavError::Ok && monoDec.channels == 1u && monoDec.frameCount == 128u,
+              "WAV mono 16-bit PCM decodes cleanly with non-audio chunks skipped");
+
+        std::vector<double> quadTone(64u * 4u, 0.0);
+        for (size_t i = 0u; i < 64u; ++i) {
+            quadTone[4u * i + 0u] = 0.4;
+            quadTone[4u * i + 1u] = -0.4;
+            quadTone[4u * i + 2u] = 0.2;
+            quadTone[4u * i + 3u] = 0.1;
+        }
+        const auto quadBuf = buildTestWav(1u, 4u, 48000u, 16u, quadTone, false, false);
+        DecodedWav quadPreserved{}, quadDownmixed{}, quadCh0{};
+        check(decodeWav(quadBuf, quadPreserved) == WavError::Ok && quadPreserved.channels == 4u,
+              "WAV 4-channel preserves explicit channel count");
+        WavDecodeOptions dmOpts{};
+        dmOpts.downmixToStereo = true;
+        check(decodeWav(quadBuf, quadDownmixed, dmOpts) == WavError::Ok && quadDownmixed.channels == 2u,
+              "WAV 4-channel deterministic downmix to stereo succeeds");
+        check(extractChannelQ31(quadPreserved, 0u, quadCh0) && quadCh0.channels == 1u && quadCh0.frameCount == 64u,
+              "WAV extractChannelQ31 extracts single channel cleanly");
+    }
+
+    // File path roundtrip (loadWavFile & loadWavFile48k)
+    {
+        const std::filesystem::path tmpWav =
+            std::filesystem::temp_directory_path() / "ae_purity_lane2_wav_roundtrip.wav";
+        const auto wavBytes = buildTestWav(1u, 2u, 44100u, 24u, stereoShort, false, true);
+        {
+            std::FILE* fp = std::fopen(tmpWav.string().c_str(), "wb");
+            check(fp != nullptr, "open temp WAV file for write");
+            if (fp) {
+                (void)std::fwrite(wavBytes.data(), 1u, wavBytes.size(), fp);
+                std::fclose(fp);
+            }
+        }
+        DecodedWav fileRaw{}, file48k{};
+        std::string diag;
+        check(loadWavFile(tmpWav.string(), fileRaw, {}, &diag) == WavError::Ok && fileRaw.sampleRate == 44100u,
+              "loadWavFile decodes 24-bit WAV from disk");
+        check(loadWavFile48k(tmpWav.string(), file48k, {}, &diag) == WavError::Ok &&
+                  file48k.sampleRate == 48000u && file48k.frameCount == 480u,
+              "loadWavFile48k decodes and resamples 44.1kHz -> 48kHz from disk");
+        std::filesystem::remove(tmpWav);
+        check(loadWavFile("/tmp/nonexistent_reify_wav_file_12345.wav", fileRaw) == WavError::WavFileIoFailed,
+              "loadWavFile fails closed on missing path");
+    }
+
+    // 5b. Targeted adversarial / malformed negative cases + 1,000-case deterministic PRNG fuzz suite
+    {
+        const auto refWav = buildTestWav(3u, 2u, 44100u, 32u, stereoShort, false, false);
+        DecodedWav sink{};
+        std::string diag;
+
+        check(decodeWav({}, sink, {}, &diag) == WavError::WavTruncated &&
+                  std::string(wavErrorCode(WavError::WavTruncated)) == "WAV_TRUNCATED",
+              "WAV empty input rejected as WAV_TRUNCATED");
+        check(decodeWav(std::vector<uint8_t>(11u, 0u), sink) == WavError::WavTruncated,
+              "WAV 11-byte header rejected as WAV_TRUNCATED");
+        { auto b = refWav; b[0] = 'X'; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "bad RIFF magic rejected"); }
+        { auto b = refWav; b[8] = 'X'; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "bad WAVE magic rejected"); }
+        {
+            auto b = refWav;
+            b[4] = 0xFFu; b[5] = 0xFFu; b[6] = 0xFFu; b[7] = 0xFFu;
+            check(decodeWav(b, sink) == WavError::WavTruncated, "RIFF u32 size overflow rejected");
+        }
+        {
+            auto b = refWav;
+            b[16] = 0xFFu; b[17] = 0xFFu; b[18] = 0xFFu; b[19] = 0x7Fu;
+            check(decodeWav(b, sink) == WavError::WavTruncated, "chunk size overflow rejected");
+        }
+        { auto b = refWav; b[12] = 'x'; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "missing fmt rejected"); }
+        { auto b = refWav; b[36] = 'x'; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "missing data rejected"); }
+        { auto b = refWav; b[22] = 0u; b[23] = 0u; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "0 channels rejected"); }
+        { auto b = refWav; b[22] = 16u; b[23] = 0u; check(decodeWav(b, sink) == WavError::WavUnsupportedFormat, "16 channels rejected"); }
+        {
+            auto b = refWav;
+            b[24] = 0u; b[25] = 0u; b[26] = 0u; b[27] = 0u;
+            check(decodeWav(b, sink) == WavError::WavMalformedHeader, "0 sample rate rejected");
+        }
+        { auto b = refWav; b[34] = 13u; b[35] = 0u; check(decodeWav(b, sink) == WavError::WavUnsupportedFormat, "13-bit depth rejected"); }
+        { auto b = refWav; b[32] = 0u; b[33] = 0u; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "mismatched blockAlign rejected"); }
+        {
+            auto b = refWav;
+            b.pop_back();
+            b[4]  = static_cast<uint8_t>(b[4] - 1u);
+            b[40] = static_cast<uint8_t>(b[40] - 1u);
+            check(decodeWav(b, sink) == WavError::WavMalformedHeader, "misaligned data chunk rejected");
+        }
+        {
+            auto b = refWav;
+            b[44] = 0x00u; b[45] = 0x00u; b[46] = 0xC0u; b[47] = 0x7Fu; // +qNaN
+            check(decodeWav(b, sink) == WavError::WavNonFiniteSample, "NaN IEEE-754 float sample rejected");
+        }
+        {
+            auto b = refWav;
+            b[44] = 0x00u; b[45] = 0x00u; b[46] = 0x80u; b[47] = 0x7Fu; // +Inf
+            check(decodeWav(b, sink) == WavError::WavNonFiniteSample, "+Inf IEEE-754 float sample rejected");
+        }
+        {
+            auto b = buildTestWav(1u, 1u, 44100u, 16u, {0.1, 0.2}, true, false);
+            b[44] = 0x99u; // corrupt SubFormat GUID
+            check(decodeWav(b, sink) == WavError::WavUnsupportedFormat, "corrupt 0xFFFE SubFormat GUID rejected");
+        }
+
+        // 1,000-case deterministic PRNG mutation & truncation fuzz test (zero crashes, zero UB/ASan/LSan)
+        uint64_t rng = 0x20261230B301ULL;
+        auto nextU64 = [&]() noexcept -> uint64_t {
+            rng ^= rng << 13u;
+            rng ^= rng >> 7u;
+            rng ^= rng << 17u;
+            return rng;
+        };
+        uint32_t fuzzRejected = 0u;
+        uint32_t fuzzAccepted = 0u;
+        for (uint32_t f = 0u; f < 1000u; ++f) {
+            std::vector<uint8_t> mut = refWav;
+            if ((f & 3u) == 0u) {
+                mut.resize(static_cast<size_t>(nextU64() % (mut.size() + 1u)));
+            } else if ((f & 3u) == 1u) {
+                // Corrupt header bytes directly
+                const size_t pos = static_cast<size_t>(nextU64() % std::min<size_t>(48u, mut.size()));
+                mut[pos] ^= static_cast<uint8_t>(1u + (nextU64() % 255u));
+            } else {
+                for (uint32_t m = 0u; m < 4u && !mut.empty(); ++m) {
+                    mut[static_cast<size_t>(nextU64() % mut.size())] ^=
+                        static_cast<uint8_t>(nextU64() & 0xFFu);
+                }
+            }
+            DecodedWav fOut{};
+            if (decodeWav(mut, fOut) == WavError::Ok) ++fuzzAccepted;
+            else ++fuzzRejected;
+        }
+        check(fuzzRejected + fuzzAccepted == 1000u && fuzzRejected > 200u,
+              "1,000-case malformed/fuzz WAV negative test completed cleanly");
+
+        // Reject 0 Hz, sub-8 kHz, and huge sample rates in PolyphaseResampler48k directly
+        PolyphaseResampler48k badRes;
+        std::vector<int32_t> badOut;
+        const int32_t dummyPcm[4] = {0, 0, 0, 0};
+        check(!badRes.init(0u) && !badRes.valid() && badRes.resampleQ31(dummyPcm, 2u, 2u, badOut) == 0u,
+              "PolyphaseResampler48k rejects 0 Hz sample rate");
+        check(!badRes.init(4000u) && !badRes.init(0xFFFFFFFFu) && !badRes.valid(),
+              "PolyphaseResampler48k rejects out-of-range and huge sample rates");
+    }
+
+    // 5c. Zero-libm 44.1 kHz -> 48 kHz 1 kHz & 10 kHz full-scale sine wave SNR (> 120 dB) + 0-bit hash
+    {
+        PolyphaseResampler48k resampler(44100u);
+        check(resampler.valid() && resampler.numeratorL() == 160u && resampler.denominatorM() == 147u &&
+                  !resampler.usesInterpolatedFallback(),
+              "PolyphaseResampler48k(44100) uses exact L=160/M=147 rational table");
+
+        constexpr size_t kInFrames = 44100u;
+        std::vector<double> sine441(kInFrames * 2u);
+        for (size_t i = 0u; i < kInFrames; ++i) {
+            const double t = static_cast<double>(i) / 44100.0;
+            sine441[2u * i + 0u] = 0.85 * detSinD(kTwoPi * 1000.0 * t);
+            sine441[2u * i + 1u] = 0.85 * detSinD(kTwoPi * 10000.0 * t);
+        }
+        const auto wav441 = buildTestWav(1u, 2u, 44100u, 24u, sine441, false, false);
+        DecodedWav out48k{};
+        check(loadWav48k(wav441, out48k) == WavError::Ok && out48k.sampleRate == 48000u &&
+                  out48k.frameCount == 48000u && out48k.channels == 2u,
+              "loadWav48k resamples 1s 44.1 kHz 24-bit WAV -> exact 48,000 frames");
+
+        double sigPow1k = 0.0, errPow1k = 0.0;
+        double sigPow10k = 0.0, errPow10k = 0.0;
+        for (size_t n = 64u; n + 64u < out48k.frameCount; ++n) {
+            const double t    = static_cast<double>(n) / 48000.0;
+            const double refL = 0.85 * detSinD(kTwoPi * 1000.0 * t);
+            const double refR = 0.85 * detSinD(kTwoPi * 10000.0 * t);
+            const double gotL = static_cast<double>(out48k.pcmQ31[2u * n + 0u]) / 2147483648.0;
+            const double gotR = static_cast<double>(out48k.pcmQ31[2u * n + 1u]) / 2147483648.0;
+            const double dL   = gotL - refL;
+            const double dR   = gotR - refR;
+            sigPow1k  += refL * refL;
+            errPow1k  += dL * dL;
+            sigPow10k += refR * refR;
+            errPow10k += dR * dR;
+        }
+        const double snr1kDb  = 10.0 * std::log10(sigPow1k / (errPow1k + 1e-30));
+        const double snr10kDb = 10.0 * std::log10(sigPow10k / (errPow10k + 1e-30));
+        const uint64_t tblHash = resampler.tableHash64();
+        const uint64_t pcmHash = computePcmHash64(out48k.pcmQ31);
+        std::printf("[purity-lane2][WAV-441-48K] table_hash=0x%016llx pcm_hash=0x%016llx snr_1k_db=%.2f snr_10k_db=%.2f\n",
+                    static_cast<unsigned long long>(tblHash),
+                    static_cast<unsigned long long>(pcmHash),
+                    snr1kDb, snr10kDb);
+        check(snr1kDb > 120.0, "44.1 kHz -> 48 kHz 1 kHz sine wave SNR > 120 dB");
+        check(snr10kDb > 110.0, "44.1 kHz -> 48 kHz 10 kHz sine wave SNR > 110 dB");
+        hashU64(sha, tblHash);
+        hashU64(sha, pcmHash);
+    }
+
+    // 5d. All standard sample rates + arbitrary interpolated fallback (44101 Hz -> 48000 Hz)
+    {
+        const uint32_t rates[] = {
+            8000u, 11025u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u, 88200u, 96000u, 44101u
+        };
+        uint64_t multiRateHash = 14695981039346656037ULL;
+        for (uint32_t rate : rates) {
+            const size_t inFrames = rate / 10u; // 0.1s clip
+            std::vector<double> tone(inFrames);
+            for (size_t i = 0u; i < inFrames; ++i) {
+                const double t = static_cast<double>(i) / static_cast<double>(rate);
+                tone[i] = 0.8 * detSinD(kTwoPi * 1000.0 * t);
+            }
+            const auto wav = buildTestWav(1u, 1u, rate, 24u, tone, false, false);
+            DecodedWav out48{};
+            const WavError err = loadWav48k(wav, out48);
+            const size_t expectedFrames = (inFrames * 48000u) / rate;
+            check(err == WavError::Ok && out48.sampleRate == 48000u && out48.frameCount == expectedFrames,
+                  "standard/arbitrary rate resamples to 48 kHz with exact frame count");
+
+            double sigPow = 0.0, errPow = 0.0;
+            const size_t margin = 128u;
+            for (size_t n = margin; n + margin < out48.frameCount; ++n) {
+                const double t   = static_cast<double>(n) / 48000.0;
+                const double ref = 0.8 * detSinD(kTwoPi * 1000.0 * t);
+                const double got = static_cast<double>(out48.pcmQ31[n]) / 2147483648.0;
+                const double d   = got - ref;
+                sigPow += ref * ref;
+                errPow += d * d;
+            }
+            const double snrDb = 10.0 * std::log10(sigPow / (errPow + 1e-30));
+            check(snrDb > 100.0, "1 kHz sine wave SNR > 100 dB across all supported input sample rates");
+            const uint64_t h = computePcmHash64(out48.pcmQ31);
+            multiRateHash ^= h;
+            multiRateHash *= 1099511628211ULL;
+        }
+        std::printf("[purity-lane2][WAV-ALL-RATES] multi_rate_hash=0x%016llx\n",
+                    static_cast<unsigned long long>(multiRateHash));
+        hashU64(sha, multiRateHash);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -790,6 +1189,7 @@ int main() {
     testAnimation(sha);
     testAudioAndAcoustics(sha);
     testWorldAndStreaming(sha);
+    testWavLoaderAndResampler(sha);
 
     const std::string detHex = sha.hexDigest();
     std::printf("[purity-lane2][SUMMARY] failures=%d det_sha256=%s\n", gFailures, detHex.c_str());

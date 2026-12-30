@@ -196,6 +196,11 @@ struct Window::Impl {
     bool                         focused = true;
     bool                         imeActive = false;
     bool                         relativeMouse = false;
+    bool                         relativeMouseRequested = false;
+    RelativeMouseState           relState = RelativeMouseState::Unlocked;
+    bool                         suppressNextRelMotion = false;
+    bool                         consumeRelockMouseUp = false;
+    std::string                  relUnlockKey = "Escape";
     std::vector<SDL_Gamepad*>    pads;
     float                        stick[2][2]{};
     std::function<void()>        draw;
@@ -269,6 +274,51 @@ struct Window::Impl {
         held.clear();
     }
 
+    bool applyOsRelativeCapture(bool enable) {
+        if (!w) {
+            relativeMouse = false;
+            return false;
+        }
+        bool ok = false;
+        if (SDL_SetWindowRelativeMouseMode(w, enable)) {
+            relativeMouse = SDL_GetWindowRelativeMouseMode(w);
+            ok = (relativeMouse == enable);
+        } else if (headless) {
+            relativeMouse = enable;
+            ok = true;
+        } else {
+            relativeMouse = SDL_GetWindowRelativeMouseMode(w);
+            ok = (relativeMouse == enable);
+        }
+        if (enable && relativeMouse) {
+            (void)SDL_GetRelativeMouseState(nullptr, nullptr);
+        }
+        return ok;
+    }
+
+    bool enterLocked(bool flushNextMotion) {
+        if (!applyOsRelativeCapture(true)) {
+            return false;
+        }
+        relState = RelativeMouseState::Locked;
+        suppressNextRelMotion = flushNextMotion;
+        return true;
+    }
+
+    void exitLockedTo(RelativeMouseState nextState) {
+        (void)applyOsRelativeCapture(false);
+        relState = nextState;
+        suppressNextRelMotion = false;
+    }
+
+    bool isInsideClientRect(float x, float y) const {
+        int a = 0, b = 0;
+        if (w) SDL_GetWindowSize(w, &a, &b);
+        if (a <= 0 || b <= 0) return false;
+        return (x >= 0.0f && y >= 0.0f &&
+                x < static_cast<float>(a) && y < static_cast<float>(b));
+    }
+
     bool isImeActive() const {
         return (w != nullptr) && SDL_TextInputActive(w) && imeActive;
     }
@@ -297,22 +347,42 @@ struct Window::Impl {
             case SDL_EVENT_KEY_DOWN:
             case SDL_EVENT_KEY_UP:
                 if (e.key.repeat || !(n = nameOf(kKeys, e.key.scancode))) return false;
-                h.kind      = Happen::Button;
-                h.name      = n;
-                h.down      = e.key.down;
-                h.x         = -1.0f;
-                h.y         = -1.0f;
-                h.imeActive = isImeActive();
+                if (e.key.down && relState == RelativeMouseState::Locked &&
+                    !relUnlockKey.empty() && relUnlockKey == n) {
+                    exitLockedTo(RelativeMouseState::PausedByEscape);
+                }
+                h.kind          = Happen::Button;
+                h.name          = n;
+                h.down          = e.key.down;
+                h.x             = -1.0f;
+                h.y             = -1.0f;
+                h.imeActive     = isImeActive();
+                h.relativeMouse = (relState == RelativeMouseState::Locked && relativeMouse);
                 trackButton(h.name, h.down);
                 return true;
 
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (!(n = nameOf(kMice, e.button.button))) return false;
-                h.kind      = Happen::Button;
-                h.name      = n;
-                h.down      = e.button.down;
-                h.imeActive = isImeActive();
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    if (e.button.down && focused && relativeMouseRequested &&
+                        (relState == RelativeMouseState::PausedByEscape ||
+                         relState == RelativeMouseState::SuspendedByFocusLoss) &&
+                        isInsideClientRect(e.button.x, e.button.y)) {
+                        if (enterLocked(/*flushNextMotion=*/true)) {
+                            consumeRelockMouseUp = true;
+                            return false;
+                        }
+                    } else if (!e.button.down && consumeRelockMouseUp) {
+                        consumeRelockMouseUp = false;
+                        return false;
+                    }
+                }
+                h.kind          = Happen::Button;
+                h.name          = n;
+                h.down          = e.button.down;
+                h.imeActive     = isImeActive();
+                h.relativeMouse = (relState == RelativeMouseState::Locked && relativeMouse);
                 place(e.button.x, e.button.y, h);
                 trackButton(h.name, h.down);
                 return true;
@@ -320,9 +390,26 @@ struct Window::Impl {
             case SDL_EVENT_MOUSE_MOTION:
                 h.kind          = Happen::Point;
                 h.imeActive     = isImeActive();
-                h.relX          = e.motion.xrel;
-                h.relY          = e.motion.yrel;
-                h.relativeMouse = relativeMouse;
+                if (relState == RelativeMouseState::Locked && relativeMouse) {
+                    if (suppressNextRelMotion) {
+                        suppressNextRelMotion = false;
+                        h.relX = 0.0f;
+                        h.relY = 0.0f;
+                    } else {
+                        h.relX = e.motion.xrel;
+                        h.relY = e.motion.yrel;
+                    }
+                    h.relativeMouse = true;
+                } else if (relState == RelativeMouseState::PausedByEscape ||
+                           relState == RelativeMouseState::SuspendedByFocusLoss) {
+                    h.relX          = 0.0f;
+                    h.relY          = 0.0f;
+                    h.relativeMouse = false;
+                } else {
+                    h.relX          = e.motion.xrel;
+                    h.relY          = e.motion.yrel;
+                    h.relativeMouse = false;
+                }
                 place(e.motion.x, e.motion.y, h);
                 return true;
 
@@ -436,6 +523,11 @@ struct Window::Impl {
                 return true;
 
             case SDL_EVENT_WINDOW_MINIMIZED:
+                if (relativeMouseRequested && relState != RelativeMouseState::SuspendedByFocusLoss) {
+                    exitLockedTo(RelativeMouseState::SuspendedByFocusLoss);
+                    releaseAllHeld(h.ns);
+                }
+                consumeRelockMouseUp = false;
                 h.kind = Happen::Hidden;
                 return true;
 
@@ -450,9 +542,14 @@ struct Window::Impl {
                 return true;
 
             case SDL_EVENT_WINDOW_FOCUS_LOST:
-                // Mandatory contract: immediately synthesize release events for EVERY currently held key/button.
+                // Mandatory contract: immediately release cursor capture and synthesize releases
+                // for EVERY currently held key/button.
                 focused = false;
                 h.windowFocused = false;
+                if (relativeMouseRequested) {
+                    exitLockedTo(RelativeMouseState::SuspendedByFocusLoss);
+                }
+                consumeRelockMouseUp = false;
                 releaseAllHeld(h.ns);
                 h.kind = Happen::Blur;
                 return true;
@@ -718,21 +815,43 @@ void Window::whileDragging(std::function<void()> draw) {
 }
 
 bool Window::setRelativeMouseMode(bool enabled) {
-    if (!m || !m->w) return false;
-    if (SDL_SetWindowRelativeMouseMode(m->w, enabled)) {
-        m->relativeMouse = SDL_GetWindowRelativeMouseMode(m->w);
-        return m->relativeMouse == enabled;
-    }
-    if (m->headless) {
-        m->relativeMouse = enabled;
-        return true;
-    }
-    return false;
+    return setRelativeMouseRequested(enabled, /*flushWarpSpikeOnLock=*/false);
 }
 
 bool Window::relativeMouseMode() const {
     if (!m) return false;
-    return m->relativeMouse;
+    return (m->relState == RelativeMouseState::Locked) && m->relativeMouse;
+}
+
+bool Window::setRelativeMouseRequested(bool requested, bool flushWarpSpikeOnLock) {
+    if (!m || !m->w) return false;
+    if (!requested) {
+        m->relativeMouseRequested = false;
+        m->consumeRelockMouseUp   = false;
+        m->exitLockedTo(RelativeMouseState::Unlocked);
+        return !m->relativeMouse;
+    }
+    m->relativeMouseRequested = true;
+    if (m->focused && !minimized()) {
+        return m->enterLocked(flushWarpSpikeOnLock);
+    }
+    m->exitLockedTo(RelativeMouseState::SuspendedByFocusLoss);
+    return true;
+}
+
+bool Window::relativeMouseRequested() const {
+    if (!m) return false;
+    return m->relativeMouseRequested;
+}
+
+RelativeMouseState Window::relativeMouseState() const {
+    if (!m) return RelativeMouseState::Unlocked;
+    return m->relState;
+}
+
+void Window::setRelativeMouseUnlockKey(std::string_view keyName) {
+    if (!m || keyName.empty()) return;
+    m->relUnlockKey = std::string(keyName);
 }
 
 bool Window::startTextInput(int x, int y, int w, int h, int cursor) {
