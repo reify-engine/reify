@@ -20,10 +20,11 @@ inline constexpr core::u16 kGameplayCharacter = 1; // Layer A CharacterVirtual
 inline constexpr core::u16 kGameplayDynamic   = 2; // Layer A deterministic rigid bodies
 inline constexpr core::u16 kGameplayKinematic = 3; // Layer A kinematic (impulse-immune) bodies
 inline constexpr core::u16 kVisualOnly        = 4; // Layer B visual-only bodies (excluded from Layer A)
-inline constexpr core::u16 kNumLayers         = 5;
+inline constexpr core::u16 kGameplaySensor    = 5; // Layer A sensor/trigger volumes (zero physical impulse)
+inline constexpr core::u16 kNumLayers         = 6;
 
 [[nodiscard]] inline constexpr bool is_layer_a(core::u16 layer) noexcept {
-    return layer <= kGameplayKinematic;
+    return layer <= kGameplayKinematic || layer == kGameplaySensor;
 }
 } // namespace ObjectLayers
 
@@ -47,6 +48,32 @@ struct CharHandle {
 };
 AE_ASSERT_DETERMINISTIC_POD(CharHandle);
 static_assert(sizeof(CharHandle) == 8, "CharHandle must have zero implicit padding");
+
+struct JointHandle {
+    core::u32 index      = 0xFFFFFFFFu;
+    core::u32 generation = 0u;
+    [[nodiscard]] constexpr bool valid() const noexcept { return index != 0xFFFFFFFFu; }
+};
+AE_ASSERT_DETERMINISTIC_POD(JointHandle);
+static_assert(sizeof(JointHandle) == 8, "JointHandle must have zero implicit padding");
+
+enum class SensorEventKind : core::u8 {
+    Enter = 0u,
+    Stay  = 1u,
+    Exit  = 2u,
+};
+
+struct SensorEvent {
+    BodyHandle      sensor{};
+    BodyHandle      other{};
+    core::u32       sensor_entity = 0u;
+    core::u32       other_entity  = 0u;
+    core::u64       sub_shape_key = 0u;
+    SensorEventKind kind          = SensorEventKind::Enter;
+    core::u8        _pad0[7]{};
+};
+AE_ASSERT_DETERMINISTIC_POD(SensorEvent);
+static_assert(sizeof(SensorEvent) == 40, "SensorEvent must have zero implicit padding");
 
 struct BodyTransform {
     core::Vec3 pos{};
@@ -162,6 +189,198 @@ struct BodyMaterialOptions {
 AE_ASSERT_DETERMINISTIC_POD(BodyMaterialOptions);
 static_assert(sizeof(BodyMaterialOptions) == 16, "BodyMaterialOptions must have zero implicit padding");
 
+enum class BodyShapeKind : core::u8 {
+    Box        = 1u,
+    Sphere     = 2u,
+    Capsule    = 3u,
+    ConvexHull = 4u,
+};
+
+enum class BodyMotionType : core::u8 {
+    Static    = 0u,
+    Kinematic = 1u,
+    Dynamic   = 2u,
+};
+
+struct BodyDesc {
+    core::Vec3          position{0.0f, 0.0f, 0.0f};
+    core::Quat          rotation{0.0f, 0.0f, 0.0f, 1.0f};
+    core::Vec3          linear_velocity{0.0f, 0.0f, 0.0f};
+    core::Vec3          angular_velocity{0.0f, 0.0f, 0.0f};
+    core::Vec3          half_extents{0.5f, 0.5f, 0.5f};
+    core::f32           radius           = 0.5f;
+    core::f32           half_height      = 0.5f;
+    core::f32           mass             = 1.0f;
+    core::f32           convex_radius    = 0.02f;
+    BodyMaterialOptions material         = BodyMaterialOptions::unified_default();
+    core::u64           user_id          = 0u;
+    core::u32           entity_id        = 0u;
+    core::u16           material_id      = 0u;
+    BodyShapeKind       shape_kind       = BodyShapeKind::Box;
+    BodyMotionType      motion_type      = BodyMotionType::Dynamic;
+    core::u8            is_sensor        = 0u;
+    core::u8            visual_layer_b   = 0u;
+    core::u8            _pad0[6]{};
+    const core::Vec3*   hull_points      = nullptr;
+    core::usize         hull_point_count = 0u;
+};
+
+enum class JointKind : core::u8 {
+    Fixed    = 1u,
+    Hinge    = 2u,
+    Slider   = 3u,
+    Distance = 4u,
+};
+
+enum class JointSpace : core::u8 {
+    WorldSpace     = 0u,
+    LocalToBodyCOM = 1u,
+};
+
+enum class JointMotorMode : core::u8 {
+    Off      = 0u,
+    Velocity = 1u,
+    Position = 2u,
+};
+
+enum class JointSpringMode : core::u8 {
+    FrequencyAndDamping = 0u,
+    StiffnessAndDamping = 1u,
+};
+
+struct JointSpringSettings {
+    JointSpringMode mode                   = JointSpringMode::FrequencyAndDamping;
+    core::u8        _pad0[3]{};
+    core::f32       frequency_or_stiffness = 0.0f;
+    core::f32       damping                = 0.0f;
+};
+AE_ASSERT_DETERMINISTIC_POD(JointSpringSettings);
+static_assert(sizeof(JointSpringSettings) == 12, "JointSpringSettings must have zero implicit padding");
+
+struct JointMotorSettings {
+    JointSpringSettings spring{JointSpringMode::FrequencyAndDamping, {}, 2.0f, 1.0f};
+    core::f32           min_force_limit  = -1e30f;
+    core::f32           max_force_limit  =  1e30f;
+    core::f32           min_torque_limit = -1e30f;
+    core::f32           max_torque_limit =  1e30f;
+    JointMotorMode      mode             = JointMotorMode::Off;
+    core::u8            _pad0[3]{};
+    core::f32           target_velocity  = 0.0f;
+    core::f32           target_position  = 0.0f;
+};
+AE_ASSERT_DETERMINISTIC_POD(JointMotorSettings);
+static_assert(sizeof(JointMotorSettings) == 40, "JointMotorSettings must have zero implicit padding");
+
+struct JointDesc {
+    JointKind           kind              = JointKind::Fixed;
+    JointSpace          space             = JointSpace::WorldSpace;
+    core::u8            auto_detect_point = 0u;
+    core::u8            has_limits        = 0u;
+    BodyHandle          body_a{};
+    BodyHandle          body_b{};
+    core::Vec3          anchor_a{0.0f, 0.0f, 0.0f};
+    core::Vec3          anchor_b{0.0f, 0.0f, 0.0f};
+    core::Vec3          axis_a{0.0f, 1.0f, 0.0f};
+    core::Vec3          normal_a{1.0f, 0.0f, 0.0f};
+    core::Vec3          axis_b{0.0f, 1.0f, 0.0f};
+    core::Vec3          normal_b{1.0f, 0.0f, 0.0f};
+    core::f32           limits_min        = 0.0f;
+    core::f32           limits_max        = 0.0f;
+    core::f32           max_friction      = 0.0f;
+    JointSpringSettings limits_spring{};
+    JointMotorSettings  motor{};
+
+    [[nodiscard]] static constexpr JointDesc make_fixed(
+        BodyHandle a, BodyHandle b,
+        core::Vec3 anchor_world = {0.0f, 0.0f, 0.0f},
+        bool auto_detect = true) noexcept {
+        JointDesc d{};
+        d.kind              = JointKind::Fixed;
+        d.space             = JointSpace::WorldSpace;
+        d.auto_detect_point = auto_detect ? 1u : 0u;
+        d.body_a            = a;
+        d.body_b            = b;
+        d.anchor_a          = anchor_world;
+        d.anchor_b          = anchor_world;
+        d.axis_a            = {1.0f, 0.0f, 0.0f};
+        d.normal_a          = {0.0f, 1.0f, 0.0f};
+        d.axis_b            = {1.0f, 0.0f, 0.0f};
+        d.normal_b          = {0.0f, 1.0f, 0.0f};
+        return d;
+    }
+
+    [[nodiscard]] static constexpr JointDesc make_hinge(
+        BodyHandle a, BodyHandle b,
+        core::Vec3 anchor_world,
+        core::Vec3 hinge_axis,
+        core::Vec3 normal_axis,
+        core::f32 limits_min = -3.14159265f,
+        core::f32 limits_max =  3.14159265f,
+        bool enable_limits = false) noexcept {
+        JointDesc d{};
+        d.kind       = JointKind::Hinge;
+        d.space      = JointSpace::WorldSpace;
+        d.has_limits = enable_limits ? 1u : 0u;
+        d.body_a     = a;
+        d.body_b     = b;
+        d.anchor_a   = anchor_world;
+        d.anchor_b   = anchor_world;
+        d.axis_a     = hinge_axis;
+        d.normal_a   = normal_axis;
+        d.axis_b     = hinge_axis;
+        d.normal_b   = normal_axis;
+        d.limits_min = limits_min;
+        d.limits_max = limits_max;
+        return d;
+    }
+
+    [[nodiscard]] static constexpr JointDesc make_slider(
+        BodyHandle a, BodyHandle b,
+        core::Vec3 anchor_world,
+        core::Vec3 slider_axis,
+        core::Vec3 normal_axis,
+        core::f32 limits_min = -1e30f,
+        core::f32 limits_max =  1e30f,
+        bool enable_limits = false) noexcept {
+        JointDesc d{};
+        d.kind       = JointKind::Slider;
+        d.space      = JointSpace::WorldSpace;
+        d.has_limits = enable_limits ? 1u : 0u;
+        d.body_a     = a;
+        d.body_b     = b;
+        d.anchor_a   = anchor_world;
+        d.anchor_b   = anchor_world;
+        d.axis_a     = slider_axis;
+        d.normal_a   = normal_axis;
+        d.axis_b     = slider_axis;
+        d.normal_b   = normal_axis;
+        d.limits_min = limits_min;
+        d.limits_max = limits_max;
+        return d;
+    }
+
+    [[nodiscard]] static constexpr JointDesc make_distance(
+        BodyHandle a, BodyHandle b,
+        core::Vec3 anchor_a_world,
+        core::Vec3 anchor_b_world,
+        core::f32 min_dist = -1.0f,
+        core::f32 max_dist = -1.0f) noexcept {
+        JointDesc d{};
+        d.kind       = JointKind::Distance;
+        d.space      = JointSpace::WorldSpace;
+        d.has_limits = (min_dist >= 0.0f || max_dist >= 0.0f) ? 1u : 0u;
+        d.body_a     = a;
+        d.body_b     = b;
+        d.anchor_a   = anchor_a_world;
+        d.anchor_b   = anchor_b_world;
+        d.limits_min = min_dist;
+        d.limits_max = max_dist;
+        return d;
+    }
+};
+AE_ASSERT_DETERMINISTIC_POD(JointDesc);
+static_assert(sizeof(JointDesc) == 156, "JointDesc must have zero implicit padding");
+
 namespace StepErrorBits {
 inline constexpr core::u32 kNone                   = 0u;
 inline constexpr core::u32 kManifoldCacheFull      = 1u << 0u;
@@ -237,6 +456,53 @@ public:
     BodyHandle add_kinematic_box(core::Vec3 pos, core::Vec3 half_extents,
                                  const BodyMaterialOptions& material) noexcept;
 
+    // Unified Layer-A/B body creation supporting sensors, initial linear/angular velocity,
+    // dynamic/kinematic/static Box, Sphere, Capsule, and canonically sorted ConvexHull.
+    BodyHandle add_body(const BodyDesc& desc) noexcept;
+
+    BodyHandle add_dynamic_capsule(core::Vec3 pos, core::f32 radius, core::f32 half_height, core::f32 mass,
+                                   bool visual_layer_b = false) noexcept;
+    BodyHandle add_dynamic_capsule(core::Vec3 pos, core::f32 radius, core::f32 half_height, core::f32 mass,
+                                   bool visual_layer_b, const BodyMaterialOptions& material,
+                                   core::Vec3 linear_velocity = {}, core::Vec3 angular_velocity = {}) noexcept;
+    BodyHandle add_dynamic_convex_hull(core::Vec3 pos, const core::Vec3* points, core::usize point_count,
+                                       core::f32 mass,
+                                       const BodyMaterialOptions& material = BodyMaterialOptions::dynamic_box_default(),
+                                       core::Vec3 linear_velocity = {}, core::Vec3 angular_velocity = {},
+                                       core::Quat rot = {0.0f, 0.0f, 0.0f, 1.0f},
+                                       core::u64 user_id = 0u) noexcept;
+    BodyHandle addDynamicConvexHull(core::Vec3 pos, std::span<const core::Vec3> points, core::f32 mass,
+                                    const BodyMaterialOptions& material = BodyMaterialOptions::dynamic_box_default(),
+                                    core::Vec3 linear_velocity = {}, core::Vec3 angular_velocity = {},
+                                    core::Quat rot = {0.0f, 0.0f, 0.0f, 1.0f},
+                                    core::u64 user_id = 0u) noexcept {
+        return add_dynamic_convex_hull(pos, points.data(), points.size(), mass, material,
+                                       linear_velocity, angular_velocity, rot, user_id);
+    }
+
+    BodyHandle add_sensor_box(core::Vec3 center, core::Vec3 half_extents,
+                              core::Quat rot = {0.0f, 0.0f, 0.0f, 1.0f},
+                              core::u64 user_id = 0u) noexcept;
+    BodyHandle add_sensor_sphere(core::Vec3 center, core::f32 radius,
+                                 core::u64 user_id = 0u) noexcept;
+    BodyHandle add_sensor_capsule(core::Vec3 center, core::f32 radius, core::f32 half_height,
+                                  core::Quat rot = {0.0f, 0.0f, 0.0f, 1.0f},
+                                  core::u64 user_id = 0u) noexcept;
+    BodyHandle add_sensor_convex_hull(core::Vec3 center, const core::Vec3* points, core::usize point_count,
+                                      core::Quat rot = {0.0f, 0.0f, 0.0f, 1.0f},
+                                      core::u64 user_id = 0u) noexcept;
+
+    // 4 fundamental deterministic Layer-A joints (Fixed, Hinge, Slider, Distance).
+    // Joints are automatically detached inside remove_body() prior to destroying the Jolt body.
+    JointHandle        add_joint(const JointDesc& desc) noexcept;
+    bool               remove_joint(JointHandle jh) noexcept;
+    [[nodiscard]] bool try_set_joint_motor(JointHandle jh, JointMotorMode mode,
+                                           core::f32 target_velocity, core::f32 target_position) noexcept;
+    [[nodiscard]] bool try_get_hinge_angle(JointHandle jh, core::f32& out_radians) const noexcept;
+    [[nodiscard]] bool try_get_slider_position(JointHandle jh, core::f32& out_meters) const noexcept;
+    [[nodiscard]] bool try_get_distance_length(JointHandle jh, core::f32& out_meters) const noexcept;
+    [[nodiscard]] core::usize joint_count() const noexcept;
+
     // Creates a Layer A CharacterVirtual. Total character slots are capped at `2 * cfg.max_bodies`
     // (reusing freed slots from remove_character()) so every reachable world round-trips through
     // save_snapshot() / restore_snapshot(allow_topology_rebuild=true). Returns invalid CharHandle on cap/bad input.
@@ -257,6 +523,12 @@ public:
     bool               apply_impulse(BodyHandle h, core::Vec3 impulse) noexcept;
     [[nodiscard]] bool try_set_body_linear_velocity(BodyHandle h, core::Vec3 vel) noexcept;
     void               set_body_linear_velocity(BodyHandle h, core::Vec3 vel) noexcept;
+    [[nodiscard]] bool try_set_angular_velocity(BodyHandle h, core::Vec3 ang_vel) noexcept;
+    [[nodiscard]] bool set_angular_velocity(BodyHandle h, core::Vec3 ang_vel) noexcept;
+    [[nodiscard]] bool try_get_angular_velocity(BodyHandle h, core::Vec3& out) const noexcept;
+    [[nodiscard]] core::Vec3 get_angular_velocity(BodyHandle h) const noexcept;
+    [[nodiscard]] bool try_is_body_sensor(BodyHandle h, bool& out) const noexcept;
+    [[nodiscard]] bool is_body_sensor(BodyHandle h) const noexcept;
     [[nodiscard]] bool try_get_body_transform(BodyHandle h, BodyTransform& out) const noexcept;
     [[nodiscard]] bool try_get_body_layer(BodyHandle h, core::u16& out) const noexcept;
     [[nodiscard]] bool try_get_body_user_id(BodyHandle h, core::u64& out) const noexcept;
@@ -277,6 +549,11 @@ public:
     [[nodiscard]] core::usize last_step_contact_total() const noexcept;
     [[nodiscard]] core::usize last_step_contact_discarded() const noexcept;
     [[nodiscard]] core::u64   compute_contact_events_hash() const noexcept;
+
+    // Deterministic sorted SensorEvent stream (Enter / Stay / Exit sorted by sensor_handle, other_handle).
+    core::usize poll_sensor_events(SensorEvent* out_events, core::usize max_events) noexcept;
+    [[nodiscard]] std::span<const SensorEvent> sensor_events() const noexcept;
+    [[nodiscard]] core::u64   compute_sensor_events_hash() const noexcept;
 
     // Zero-allocation multi-layer vertical support query at (x, z) from y_top down to y_bottom (sorted hit_y DESC).
     core::usize query_vertical_support_hits(core::f32 x, core::f32 z, core::f32 y_top, core::f32 y_bottom,

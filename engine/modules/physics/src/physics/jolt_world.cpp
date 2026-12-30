@@ -26,6 +26,10 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/StateRecorder.h>
@@ -72,6 +76,329 @@ inline bool finite_vec3(core::Vec3 v) noexcept {
 inline core::Vec3 from_jph(JPH::Vec3 v) noexcept { return {v.GetX(), v.GetY(), v.GetZ()}; }
 inline core::Quat from_jph(JPH::Quat q) noexcept { return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}; }
 
+// Canonicalize ConvexHull input points: validate finite, apply scale, normalize -0.0f -> +0.0f,
+// lexicographically sort (x, y, z), deduplicate, and reject < 4 or collinear/coplanar clouds.
+inline bool canonicalize_convex_hull_points(const core::Vec3* points, core::usize count,
+                                            core::Vec3 scale,
+                                            std::vector<core::Vec3>& out_pts,
+                                            core::Vec3& out_mn, core::Vec3& out_mx) noexcept {
+    out_pts.clear();
+    if (points == nullptr || count < 4u || !finite_vec3(scale)) return false;
+    if (std::fabs(scale.x) < 1e-6f || std::fabs(scale.y) < 1e-6f || std::fabs(scale.z) < 1e-6f) {
+        return false;
+    }
+
+    out_pts.reserve(count);
+    for (core::usize i = 0u; i < count; ++i) {
+        const core::Vec3& p = points[i];
+        if (!finite_vec3(p)) return false;
+        const core::f32 sx = core::canonical_zero(p.x * scale.x);
+        const core::f32 sy = core::canonical_zero(p.y * scale.y);
+        const core::f32 sz = core::canonical_zero(p.z * scale.z);
+        if (!core::is_finite_f32(sx) || !core::is_finite_f32(sy) || !core::is_finite_f32(sz)) {
+            return false;
+        }
+        out_pts.push_back({sx, sy, sz});
+    }
+
+    std::sort(out_pts.begin(), out_pts.end(), [](const core::Vec3& a, const core::Vec3& b) noexcept {
+        if (a.x != b.x) return a.x < b.x;
+        if (a.y != b.y) return a.y < b.y;
+        return a.z < b.z;
+    });
+    out_pts.erase(std::unique(out_pts.begin(), out_pts.end(), [](const core::Vec3& a, const core::Vec3& b) noexcept {
+        return core::f32_to_bits(a.x) == core::f32_to_bits(b.x) &&
+               core::f32_to_bits(a.y) == core::f32_to_bits(b.y) &&
+               core::f32_to_bits(a.z) == core::f32_to_bits(b.z);
+    }), out_pts.end());
+
+    if (out_pts.size() < 4u) return false;
+
+    out_mn = { 1e30f,  1e30f,  1e30f};
+    out_mx = {-1e30f, -1e30f, -1e30f};
+    for (const auto& p : out_pts) {
+        out_mn.x = std::min(out_mn.x, p.x); out_mn.y = std::min(out_mn.y, p.y); out_mn.z = std::min(out_mn.z, p.z);
+        out_mx.x = std::max(out_mx.x, p.x); out_mx.y = std::max(out_mx.y, p.y); out_mx.z = std::max(out_mx.z, p.z);
+    }
+
+    // True 3D non-coplanarity check (rejects tilted coplanar polygons too)
+    const core::Vec3 p0 = out_pts[0];
+    core::usize i1 = 0u;
+    core::f32 max_d2 = 0.0f;
+    for (core::usize i = 1u; i < out_pts.size(); ++i) {
+        const core::f32 d2 = core::length_sq(out_pts[i] - p0);
+        if (d2 > max_d2) {
+            max_d2 = d2;
+            i1 = i;
+        }
+    }
+    if (!core::is_finite_f32(max_d2) || max_d2 <= 1e-10f) return false;
+
+    const core::Vec3 e1 = out_pts[i1] - p0;
+    core::Vec3 best_n{};
+    core::f32 max_n2 = 0.0f;
+    for (core::usize i = 1u; i < out_pts.size(); ++i) {
+        if (i == i1) continue;
+        const core::Vec3 n = core::cross(e1, out_pts[i] - p0);
+        const core::f32 n2 = core::length_sq(n);
+        if (n2 > max_n2) {
+            max_n2 = n2;
+            best_n = n;
+        }
+    }
+    if (!core::is_finite_f32(max_n2) || max_n2 <= 1e-10f) return false;
+
+    core::f32 max_abs_dot = 0.0f;
+    for (core::usize i = 1u; i < out_pts.size(); ++i) {
+        const core::f32 d = std::fabs(core::dot(out_pts[i] - p0, best_n));
+        if (d > max_abs_dot) max_abs_dot = d;
+    }
+    if (!core::is_finite_f32(max_abs_dot) || (max_abs_dot * max_abs_dot) <= 1e-10f * max_n2) {
+        return false;
+    }
+    return true;
+}
+
+inline bool normalize_orthogonal_frame(core::Vec3 axis, core::Vec3 normal,
+                                       JPH::Vec3& out_axis, JPH::Vec3& out_normal) noexcept {
+    if (!finite_vec3(axis) || !finite_vec3(normal)) return false;
+    const core::f32 a2 = core::length_sq(axis);
+    if (!core::is_finite_f32(a2) || a2 <= 1e-12f) return false;
+    const core::Vec3 ua = axis * (1.0f / core::det_sqrt(a2));
+    const core::Vec3 proj = normal - ua * core::dot(ua, normal);
+    const core::f32 p2 = core::length_sq(proj);
+    if (!core::is_finite_f32(p2) || p2 <= 1e-12f) return false;
+    const core::Vec3 un = proj * (1.0f / core::det_sqrt(p2));
+    out_axis   = JPH::Vec3(core::canonical_zero(ua.x), core::canonical_zero(ua.y), core::canonical_zero(ua.z));
+    out_normal = JPH::Vec3(core::canonical_zero(un.x), core::canonical_zero(un.y), core::canonical_zero(un.z));
+    return true;
+}
+
+inline bool validate_joint_spring(const JointSpringSettings& s) noexcept {
+    if (s.mode != JointSpringMode::FrequencyAndDamping &&
+        s.mode != JointSpringMode::StiffnessAndDamping) {
+        return false;
+    }
+    return core::is_finite_f32(s.frequency_or_stiffness) && s.frequency_or_stiffness >= 0.0f &&
+           core::is_finite_f32(s.damping) && s.damping >= 0.0f;
+}
+
+inline bool validate_joint_motor(const JointMotorSettings& m) noexcept {
+    if (!validate_joint_spring(m.spring)) return false;
+    if (m.mode != JointMotorMode::Off &&
+        m.mode != JointMotorMode::Velocity &&
+        m.mode != JointMotorMode::Position) {
+        return false;
+    }
+    if (!core::is_finite_f32(m.min_force_limit) || !core::is_finite_f32(m.max_force_limit) ||
+        !core::is_finite_f32(m.min_torque_limit) || !core::is_finite_f32(m.max_torque_limit) ||
+        !core::is_finite_f32(m.target_velocity) || !core::is_finite_f32(m.target_position)) {
+        return false;
+    }
+    return m.min_force_limit <= m.max_force_limit && m.min_torque_limit <= m.max_torque_limit;
+}
+
+inline JPH::SpringSettings to_jph_spring(const JointSpringSettings& s) noexcept {
+    const JPH::ESpringMode m = (s.mode == JointSpringMode::StiffnessAndDamping)
+        ? JPH::ESpringMode::StiffnessAndDamping
+        : JPH::ESpringMode::FrequencyAndDamping;
+    return JPH::SpringSettings(m, s.frequency_or_stiffness, s.damping);
+}
+
+inline JPH::MotorSettings to_jph_motor(const JointMotorSettings& m) noexcept {
+    JPH::MotorSettings out{};
+    out.mSpringSettings = to_jph_spring(m.spring);
+    out.SetForceLimits(m.min_force_limit, m.max_force_limit);
+    out.SetTorqueLimits(m.min_torque_limit, m.max_torque_limit);
+    return out;
+}
+
+inline bool validate_joint_desc(const JointDesc& d) noexcept {
+    if (d.kind != JointKind::Fixed && d.kind != JointKind::Hinge &&
+        d.kind != JointKind::Slider && d.kind != JointKind::Distance) {
+        return false;
+    }
+    if (d.space != JointSpace::WorldSpace && d.space != JointSpace::LocalToBodyCOM) {
+        return false;
+    }
+    if (!finite_vec3(d.anchor_a) || !finite_vec3(d.anchor_b) ||
+        !finite_vec3(d.axis_a) || !finite_vec3(d.normal_a) ||
+        !finite_vec3(d.axis_b) || !finite_vec3(d.normal_b) ||
+        !core::is_finite_f32(d.limits_min) || !core::is_finite_f32(d.limits_max) ||
+        !core::is_finite_f32(d.max_friction) || d.max_friction < 0.0f) {
+        return false;
+    }
+    if (!validate_joint_spring(d.limits_spring) || !validate_joint_motor(d.motor)) {
+        return false;
+    }
+
+    JPH::Vec3 ax1, n1, ax2, n2;
+    if (d.kind == JointKind::Fixed) {
+        if (d.space == JointSpace::LocalToBodyCOM || d.auto_detect_point == 0u) {
+            if (!normalize_orthogonal_frame(d.axis_a, d.normal_a, ax1, n1) ||
+                !normalize_orthogonal_frame(d.axis_b, d.normal_b, ax2, n2)) {
+                return false;
+            }
+        }
+    } else if (d.kind == JointKind::Hinge) {
+        if (!normalize_orthogonal_frame(d.axis_a, d.normal_a, ax1, n1) ||
+            !normalize_orthogonal_frame(d.axis_b, d.normal_b, ax2, n2)) {
+            return false;
+        }
+        if (d.has_limits != 0u) {
+            if (d.limits_min < -JPH::JPH_PI - 1e-4f || d.limits_min > 0.0f ||
+                d.limits_max < 0.0f || d.limits_max > JPH::JPH_PI + 1e-4f ||
+                d.limits_min > d.limits_max) {
+                return false;
+            }
+        }
+    } else if (d.kind == JointKind::Slider) {
+        if (!normalize_orthogonal_frame(d.axis_a, d.normal_a, ax1, n1) ||
+            !normalize_orthogonal_frame(d.axis_b, d.normal_b, ax2, n2)) {
+            return false;
+        }
+        if (d.has_limits != 0u) {
+            if (d.limits_min > 0.0f || d.limits_max < 0.0f || d.limits_min > d.limits_max) {
+                return false;
+            }
+        }
+    } else if (d.kind == JointKind::Distance) {
+        if (d.space == JointSpace::LocalToBodyCOM) {
+            if (d.has_limits == 0u || d.limits_min < 0.0f || d.limits_max < d.limits_min) {
+                return false;
+            }
+        } else if (d.has_limits != 0u) {
+            if (d.limits_min >= 0.0f && d.limits_max >= 0.0f && d.limits_min > d.limits_max) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline JPH::Ref<JPH::TwoBodyConstraint> build_jolt_joint(const JointDesc& desc,
+                                                         JPH::Body& body_a,
+                                                         JPH::Body& body_b) noexcept {
+    const JPH::EConstraintSpace space = (desc.space == JointSpace::LocalToBodyCOM)
+        ? JPH::EConstraintSpace::LocalToBodyCOM
+        : JPH::EConstraintSpace::WorldSpace;
+
+    if (desc.kind == JointKind::Fixed) {
+        JPH::FixedConstraintSettings s{};
+        s.mSpace           = space;
+        s.mAutoDetectPoint = (space == JPH::EConstraintSpace::WorldSpace && desc.auto_detect_point != 0u);
+        if (!s.mAutoDetectPoint) {
+            JPH::Vec3 ax1, n1, ax2, n2;
+            if (!normalize_orthogonal_frame(desc.axis_a, desc.normal_a, ax1, n1) ||
+                !normalize_orthogonal_frame(desc.axis_b, desc.normal_b, ax2, n2)) {
+                return nullptr;
+            }
+            s.mPoint1 = JPH::RVec3(desc.anchor_a.x, desc.anchor_a.y, desc.anchor_a.z);
+            s.mAxisX1 = ax1;
+            s.mAxisY1 = n1;
+            s.mPoint2 = JPH::RVec3(desc.anchor_b.x, desc.anchor_b.y, desc.anchor_b.z);
+            s.mAxisX2 = ax2;
+            s.mAxisY2 = n2;
+        }
+        return static_cast<JPH::TwoBodyConstraint*>(s.Create(body_a, body_b));
+    }
+
+    if (desc.kind == JointKind::Hinge) {
+        JPH::Vec3 ax1, n1, ax2, n2;
+        if (!normalize_orthogonal_frame(desc.axis_a, desc.normal_a, ax1, n1) ||
+            !normalize_orthogonal_frame(desc.axis_b, desc.normal_b, ax2, n2)) {
+            return nullptr;
+        }
+        JPH::HingeConstraintSettings s{};
+        s.mSpace       = space;
+        s.mPoint1      = JPH::RVec3(desc.anchor_a.x, desc.anchor_a.y, desc.anchor_a.z);
+        s.mHingeAxis1  = ax1;
+        s.mNormalAxis1 = n1;
+        s.mPoint2      = JPH::RVec3(desc.anchor_b.x, desc.anchor_b.y, desc.anchor_b.z);
+        s.mHingeAxis2  = ax2;
+        s.mNormalAxis2 = n2;
+        if (desc.has_limits != 0u) {
+            s.mLimitsMin            = std::clamp(desc.limits_min, -JPH::JPH_PI, 0.0f);
+            s.mLimitsMax            = std::clamp(desc.limits_max, 0.0f, JPH::JPH_PI);
+            s.mLimitsSpringSettings = to_jph_spring(desc.limits_spring);
+        } else {
+            s.mLimitsMin = -JPH::JPH_PI;
+            s.mLimitsMax =  JPH::JPH_PI;
+        }
+        s.mMaxFrictionTorque = desc.max_friction;
+        s.mMotorSettings     = to_jph_motor(desc.motor);
+        auto* hc = static_cast<JPH::HingeConstraint*>(s.Create(body_a, body_b));
+        if (!hc) return nullptr;
+        if (desc.motor.mode == JointMotorMode::Velocity) {
+            hc->SetMotorState(JPH::EMotorState::Velocity);
+            hc->SetTargetAngularVelocity(desc.motor.target_velocity);
+        } else if (desc.motor.mode == JointMotorMode::Position) {
+            hc->SetMotorState(JPH::EMotorState::Position);
+            hc->SetTargetAngle(desc.motor.target_position);
+        } else {
+            hc->SetMotorState(JPH::EMotorState::Off);
+        }
+        return hc;
+    }
+
+    if (desc.kind == JointKind::Slider) {
+        JPH::Vec3 ax1, n1, ax2, n2;
+        if (!normalize_orthogonal_frame(desc.axis_a, desc.normal_a, ax1, n1) ||
+            !normalize_orthogonal_frame(desc.axis_b, desc.normal_b, ax2, n2)) {
+            return nullptr;
+        }
+        JPH::SliderConstraintSettings s{};
+        s.mSpace           = space;
+        s.mAutoDetectPoint = (space == JPH::EConstraintSpace::WorldSpace && desc.auto_detect_point != 0u);
+        s.mPoint1          = JPH::RVec3(desc.anchor_a.x, desc.anchor_a.y, desc.anchor_a.z);
+        s.mSliderAxis1     = ax1;
+        s.mNormalAxis1     = n1;
+        s.mPoint2          = JPH::RVec3(desc.anchor_b.x, desc.anchor_b.y, desc.anchor_b.z);
+        s.mSliderAxis2     = ax2;
+        s.mNormalAxis2     = n2;
+        if (desc.has_limits != 0u) {
+            s.mLimitsMin            = desc.limits_min;
+            s.mLimitsMax            = desc.limits_max;
+            s.mLimitsSpringSettings = to_jph_spring(desc.limits_spring);
+        } else {
+            s.mLimitsMin = -std::numeric_limits<core::f32>::max();
+            s.mLimitsMax =  std::numeric_limits<core::f32>::max();
+        }
+        s.mMaxFrictionForce = desc.max_friction;
+        s.mMotorSettings    = to_jph_motor(desc.motor);
+        auto* sc = static_cast<JPH::SliderConstraint*>(s.Create(body_a, body_b));
+        if (!sc) return nullptr;
+        if (desc.motor.mode == JointMotorMode::Velocity) {
+            sc->SetMotorState(JPH::EMotorState::Velocity);
+            sc->SetTargetVelocity(desc.motor.target_velocity);
+        } else if (desc.motor.mode == JointMotorMode::Position) {
+            sc->SetMotorState(JPH::EMotorState::Position);
+            sc->SetTargetPosition(desc.motor.target_position);
+        } else {
+            sc->SetMotorState(JPH::EMotorState::Off);
+        }
+        return sc;
+    }
+
+    if (desc.kind == JointKind::Distance) {
+        JPH::DistanceConstraintSettings s{};
+        s.mSpace  = space;
+        s.mPoint1 = JPH::RVec3(desc.anchor_a.x, desc.anchor_a.y, desc.anchor_a.z);
+        s.mPoint2 = JPH::RVec3(desc.anchor_b.x, desc.anchor_b.y, desc.anchor_b.z);
+        if (desc.has_limits != 0u) {
+            s.mMinDistance = desc.limits_min;
+            s.mMaxDistance = desc.limits_max;
+        } else {
+            s.mMinDistance = -1.0f;
+            s.mMaxDistance = -1.0f;
+        }
+        s.mLimitsSpringSettings = to_jph_spring(desc.limits_spring);
+        return static_cast<JPH::TwoBodyConstraint*>(s.Create(body_a, body_b));
+    }
+
+    return nullptr;
+}
+
 namespace BroadPhaseLayers {
 inline constexpr JPH::BroadPhaseLayer kNonMoving(0);
 inline constexpr JPH::BroadPhaseLayer kLayerAMoving(1);
@@ -87,6 +414,7 @@ public:
         map_[ObjectLayers::kGameplayDynamic]   = BroadPhaseLayers::kLayerAMoving;
         map_[ObjectLayers::kGameplayKinematic] = BroadPhaseLayers::kLayerAMoving;
         map_[ObjectLayers::kVisualOnly]        = BroadPhaseLayers::kLayerBVisual;
+        map_[ObjectLayers::kGameplaySensor]    = BroadPhaseLayers::kLayerAMoving;
     }
 
     JPH::uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::kNumLayers; }
@@ -113,12 +441,18 @@ private:
 class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
-        const bool a_vis = !ObjectLayers::is_layer_a(static_cast<core::u16>(a));
-        const bool b_vis = !ObjectLayers::is_layer_a(static_cast<core::u16>(b));
+        const bool a_vis = (a == ObjectLayers::kVisualOnly);
+        const bool b_vis = (b == ObjectLayers::kVisualOnly);
         if (a_vis && !b_vis) return b == ObjectLayers::kStaticWorld;
         if (b_vis && !a_vis) return a == ObjectLayers::kStaticWorld;
         if (a_vis && b_vis)  return true;
         if (a == ObjectLayers::kStaticWorld && b == ObjectLayers::kStaticWorld) return false;
+        if (a == ObjectLayers::kGameplaySensor || b == ObjectLayers::kGameplaySensor) {
+            const JPH::ObjectLayer other = (a == ObjectLayers::kGameplaySensor) ? b : a;
+            return other == ObjectLayers::kGameplayDynamic ||
+                   other == ObjectLayers::kGameplayKinematic ||
+                   other == ObjectLayers::kStaticWorld;
+        }
         return true;
     }
 };
@@ -167,7 +501,7 @@ public:
 class RaycastLayerAObjFilter final : public JPH::ObjectLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer layer) const override {
-        return ObjectLayers::is_layer_a(static_cast<core::u16>(layer));
+        return layer <= ObjectLayers::kGameplayKinematic;
     }
 };
 
@@ -343,6 +677,7 @@ struct TrackedBody {
     core::u16   layer                 = 0;
     core::u8    is_kinematic          = 0;
     core::u8    is_static             = 0;
+    core::u8    is_sensor             = 0;
     core::u8    shape_kind            = 0;
     bool        alive                 = true;
     core::f32   dim0                  = 0.0f;
@@ -355,6 +690,7 @@ struct TrackedBody {
     core::f32   linear_damping        = 0.0f;
     core::f32   angular_damping       = 0.0f;
     core::f32   characteristic_radius = 0.0f;
+    core::f32   convex_radius         = 0.0f;
     core::f32   gravity_factor        = 1.0f;
     core::u32   entity_id             = 0;
     core::u16   material_id           = 0;
@@ -371,6 +707,21 @@ struct TrackedBody {
     std::vector<core::u32>  mesh_indices;
     std::vector<core::Vec3> hull_points;
     std::vector<core::f32>  hf_samples;
+    std::vector<core::u32>  attached_joints;
+};
+
+struct TrackedJoint {
+    JPH::Ref<JPH::TwoBodyConstraint> constraint;
+    core::u32  generation   = 1u;
+    core::u64  creation_seq = 0u;
+    core::u32  body_a_slot  = 0xFFFFFFFFu;
+    core::u32  body_b_slot  = 0xFFFFFFFFu;
+    core::Vec3 body_a_join_pos{};
+    core::Quat body_a_join_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    core::Vec3 body_b_join_pos{};
+    core::Quat body_b_join_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    JointDesc  desc{};
+    bool       alive        = false;
 };
 
 struct TrackedBodyB {
@@ -582,7 +933,10 @@ inline constexpr core::usize kPhysHeaderBytes    = 88;
 inline constexpr core::u32   kPhysTopoExtMagic     = 0x41454354u; // "AECT"
 inline constexpr core::u32   kPhysTopoExtVersionV1 = 1u;
 inline constexpr core::u32   kPhysTopoExtVersion   = 2u;
+inline constexpr core::u32   kPhysV5ExtMagic       = 0x41455035u; // "AEP5"
+inline constexpr core::u32   kPhysV5ExtVersion     = 1u;
 inline constexpr core::usize kContactEventWireBytes = 73u;
+inline constexpr core::usize kSensorEventWireBytes  = 33u;
 
 } // namespace
 
@@ -614,12 +968,21 @@ struct PendingContactRemoval {
     core::u32   sub2 = 0u;
 };
 
+struct RawSensorSample {
+    JPH::BodyID b1;
+    JPH::BodyID b2;
+    core::u32   sub1 = 0u;
+    core::u32   sub2 = 0u;
+    core::u8    kind = 0u; // 0 = Enter, 1 = Stay, 2 = Exit
+};
+
 inline constexpr core::usize kContactShardCount = 16u;
 
 struct alignas(64) ContactShard {
-    std::mutex                        mtx;
-    std::vector<PhysicsContactEvent>  events;
+    std::mutex                         mtx;
+    std::vector<PhysicsContactEvent>   events;
     std::vector<PendingContactRemoval> removals;
+    std::vector<RawSensorSample>       sensor_samples;
 };
 
 struct PhysicsWorld::Impl {
@@ -670,6 +1033,11 @@ struct PhysicsWorld::Impl {
     std::vector<core::u8>    jolt_seq_numbers;
     std::vector<TrackedChar> chars;
     std::vector<core::u32>   free_char_slots;
+    std::vector<TrackedJoint> joints;
+    std::vector<core::u32>   free_joint_slots;
+    std::vector<core::u32>   active_joint_order;
+    core::u64                next_joint_seq          = 1u;
+    core::u32                alive_joint_count       = 0u;
     core::u64                tick                    = 0;
     core::u32                next_gen                = 1;
     core::u64                next_visual_gen_b       = 1ULL;
@@ -698,6 +1066,18 @@ struct PhysicsWorld::Impl {
         }
     };
 
+    struct ActiveSensorKey {
+        core::u32 sensor_slot   = 0u;
+        core::u32 other_slot    = 0u;
+        core::u64 sub_shape_key = 0u;
+
+        [[nodiscard]] bool operator<(const ActiveSensorKey& o) const noexcept {
+            if (sensor_slot != o.sensor_slot) return sensor_slot < o.sensor_slot;
+            if (other_slot != o.other_slot) return other_slot < o.other_slot;
+            return sub_shape_key < o.sub_shape_key;
+        }
+    };
+
     std::array<ContactShard, kContactShardCount> contact_shards{};
     std::map<ActiveContactKey, PhysicsContactEvent> active_contacts;
     std::vector<PhysicsContactEvent>             pending_remove_separations;
@@ -706,6 +1086,10 @@ struct PhysicsWorld::Impl {
     core::usize                                  contact_ring_count      = 0;
     core::usize                                  contact_total_count     = 0;
     core::usize                                  contact_discarded_count = 0;
+
+    std::map<ActiveSensorKey, SensorEvent>       active_sensors;
+    std::vector<SensorEvent>                     pending_sensor_exits;
+    std::vector<SensorEvent>                     step_sensor_events;
 
     struct CharBackupSlot {
         core::Vec3            desired_vel{};
@@ -756,6 +1140,92 @@ struct PhysicsWorld::Impl {
         TrackedChar& tc = chars[ch.index];
         if (!tc.alive || tc.generation != ch.generation) return nullptr;
         return &tc;
+    }
+
+    [[nodiscard]] const TrackedJoint* resolve_joint(JointHandle jh) const noexcept {
+        if (!jh.valid() || jh.generation == 0u || jh.index >= joints.size()) return nullptr;
+        const TrackedJoint& tj = joints[jh.index];
+        if (!tj.alive || tj.generation != jh.generation || !tj.constraint) return nullptr;
+        return &tj;
+    }
+
+    [[nodiscard]] TrackedJoint* resolve_joint(JointHandle jh) noexcept {
+        if (!jh.valid() || jh.generation == 0u || jh.index >= joints.size()) return nullptr;
+        TrackedJoint& tj = joints[jh.index];
+        if (!tj.alive || tj.generation != jh.generation || !tj.constraint) return nullptr;
+        return &tj;
+    }
+
+    [[nodiscard]] bool has_v5_primitives() const noexcept {
+        if (!joints.empty() || !free_joint_slots.empty() || next_joint_seq > 1u) return true;
+        if (!active_sensors.empty() || !pending_sensor_exits.empty()) return true;
+        for (const auto& tb : bodies) {
+            if (!tb.alive || !ObjectLayers::is_layer_a(tb.layer)) continue;
+            if (tb.is_sensor != 0u) return true;
+            if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Capsule)) return true;
+            if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull) && tb.is_static == 0u) return true;
+        }
+        return false;
+    }
+
+    void clear_all_joints_unlocked() noexcept {
+        if (initialized) {
+            for (core::usize k = active_joint_order.size(); k > 0u; --k) {
+                const core::u32 jslot = active_joint_order[k - 1u];
+                if (jslot < joints.size() && joints[jslot].constraint) {
+                    system.RemoveConstraint(joints[jslot].constraint.GetPtr());
+                }
+            }
+        }
+        active_joint_order.clear();
+        joints.clear();
+        free_joint_slots.clear();
+        alive_joint_count = 0u;
+    }
+
+    // Removes a joint while keeping Jolt's ConstraintManager::mConstraints strictly in
+    // canonical creation_seq ASC order (eliminates ConstraintManager::Remove swap-and-pop drift).
+    bool remove_joint_by_slot(core::u32 jslot) noexcept {
+        if (jslot >= joints.size() || !joints[jslot].alive) return false;
+        TrackedJoint& tj = joints[jslot];
+        auto pos_it = std::find(active_joint_order.begin(), active_joint_order.end(), jslot);
+        if (pos_it != active_joint_order.end()) {
+            const core::usize pos = static_cast<core::usize>(pos_it - active_joint_order.begin());
+            const core::usize end = active_joint_order.size();
+            // Remove from back down to pos (zero swap-and-pop in Jolt), then re-add tail in creation_seq ASC order.
+            for (core::usize k = end; k > pos; --k) {
+                const core::u32 s = active_joint_order[k - 1u];
+                if (s < joints.size() && joints[s].constraint) {
+                    system.RemoveConstraint(joints[s].constraint.GetPtr());
+                }
+            }
+            for (core::usize k = pos + 1u; k < end; ++k) {
+                const core::u32 s = active_joint_order[k];
+                if (s < joints.size() && joints[s].constraint) {
+                    system.AddConstraint(joints[s].constraint.GetPtr());
+                }
+            }
+            active_joint_order.erase(pos_it);
+        } else if (tj.constraint) {
+            system.RemoveConstraint(tj.constraint.GetPtr());
+        }
+        tj.constraint = nullptr;
+
+        auto unlink = [&](core::u32 bslot) noexcept {
+            if (bslot < bodies.size()) {
+                auto& v = bodies[bslot].attached_joints;
+                v.erase(std::remove(v.begin(), v.end(), jslot), v.end());
+            }
+        };
+        unlink(tj.body_a_slot);
+        unlink(tj.body_b_slot);
+
+        tj.alive = false;
+        if (alive_joint_count > 0u) --alive_joint_count;
+        free_joint_slots.push_back(jslot);
+        topology_dirty       = true;
+        topology_bytes_dirty = true;
+        return true;
     }
 
     [[nodiscard]] core::u32 count_layer_a_tracked_bodies() const noexcept {
@@ -825,7 +1295,7 @@ struct PhysicsWorld::Impl {
     void mirror_static_body_to_visual(core::u32 slot_a) noexcept {
         if (!visual || !visual->initialized || slot_a >= bodies.size()) return;
         const TrackedBody& tb = bodies[slot_a];
-        if (!tb.alive || tb.is_static == 0u || !ObjectLayers::is_layer_a(tb.layer)) return;
+        if (!tb.alive || tb.is_static == 0u || tb.is_sensor != 0u || !ObjectLayers::is_layer_a(tb.layer)) return;
         if (slot_a >= visual->mirrored_static_ids.size()) {
             visual->mirrored_static_ids.resize(static_cast<core::usize>(slot_a) + 1u);
         }
@@ -868,7 +1338,8 @@ struct PhysicsWorld::Impl {
         vw->next_gen_b = (next_visual_gen_b == 0ULL) ? 1ULL : next_visual_gen_b;
         visual = std::move(vw);
         for (core::u32 i = 0u; i < bodies.size(); ++i) {
-            if (bodies[i].alive && bodies[i].is_static != 0u && ObjectLayers::is_layer_a(bodies[i].layer)) {
+            if (bodies[i].alive && bodies[i].is_static != 0u && bodies[i].is_sensor == 0u &&
+                ObjectLayers::is_layer_a(bodies[i].layer)) {
                 mirror_static_body_to_visual(i);
             }
         }
@@ -896,7 +1367,7 @@ struct PhysicsWorld::Impl {
         ++layer_a_tracked_count;
         topology_dirty       = true;
         topology_bytes_dirty = true;
-        if (tb.is_static != 0u && visual != nullptr) {
+        if (tb.is_static != 0u && tb.is_sensor == 0u && visual != nullptr) {
             mirror_static_body_to_visual(idx);
         }
         return idx;
@@ -1025,6 +1496,29 @@ struct PhysicsWorld::Impl {
         return true;
     }
 
+    static bool recompute_v5_hull_shape_hash(const std::vector<core::Vec3>& points,
+                                             core::f32 convex_radius,
+                                             core::u64& out_hash) noexcept {
+        if (points.size() < 4u || !core::is_finite_f32(convex_radius) || convex_radius < 0.0f) {
+            return false;
+        }
+        std::vector<core::u8> hash_buf;
+        hash_buf.reserve(points.size() * 12u + 16u);
+        core::LeWriter hw(hash_buf);
+        hw.write_u32(static_cast<core::u32>(points.size()));
+        hw.write_f32(convex_radius);
+        for (const auto& p : points) {
+            if (!core::is_finite_f32(p.x) || !core::is_finite_f32(p.y) || !core::is_finite_f32(p.z)) {
+                return false;
+            }
+            hw.write_f32(p.x);
+            hw.write_f32(p.y);
+            hw.write_f32(p.z);
+        }
+        out_hash = core::xxh3_64(hash_buf.data(), hash_buf.size(), 0x48554C4C534850ULL);
+        return true;
+    }
+
     static bool recompute_heightfield_shape_hash(core::u32 grid_w, core::u32 grid_h,
                                                  const core::Vec3& scale, const core::Vec3& offset,
                                                  const std::vector<core::f32>& samples,
@@ -1079,84 +1573,469 @@ struct PhysicsWorld::Impl {
         }
     }
 
-    static bool read_optional_contact_extension(
-        core::LeReader& tr,
-        const std::vector<TrackedBody>& target_bodies,
-        std::map<ActiveContactKey, PhysicsContactEvent>& out_active,
-        std::vector<PhysicsContactEvent>& out_pending,
-        StagedContactRing& out_ring) noexcept {
-        out_active.clear();
-        out_pending.clear();
-        out_ring = StagedContactRing{};
-        if (tr.remaining() == 0u) return true;
+    struct StagedJointMotor {
+        core::u32      slot_idx        = 0u;
+        JointMotorMode mode            = JointMotorMode::Off;
+        core::f32      target_velocity = 0.0f;
+        core::f32      target_position = 0.0f;
+    };
 
-        core::u32 ext_magic = 0u, ext_ver = 0u, active_cnt = 0u, pending_cnt = 0u;
-        if (!tr.read_u32(ext_magic) || !tr.read_u32(ext_ver) ||
-            ext_magic != kPhysTopoExtMagic ||
-            (ext_ver != kPhysTopoExtVersionV1 && ext_ver != kPhysTopoExtVersion)) {
+    struct StagedV5Extension {
+        struct BodyV5Meta {
+            core::u32 slot_idx      = 0u;
+            core::u8  is_sensor     = 0u;
+            core::f32 convex_radius = 0.0f;
+        };
+        std::vector<BodyV5Meta>              body_meta;
+        core::u64                            next_joint_seq = 1u;
+        std::vector<core::u32>               free_joint_slots;
+        std::vector<TrackedJoint>            joints;
+        std::map<ActiveSensorKey, SensorEvent> active_sensors;
+        std::vector<SensorEvent>             pending_sensor_exits;
+    };
+
+    static bool sensor_event_less(const SensorEvent& a, const SensorEvent& b) noexcept {
+        if (a.sensor.index != b.sensor.index) return a.sensor.index < b.sensor.index;
+        if (a.sensor.generation != b.sensor.generation) return a.sensor.generation < b.sensor.generation;
+        if (a.other.index != b.other.index) return a.other.index < b.other.index;
+        if (a.other.generation != b.other.generation) return a.other.generation < b.other.generation;
+        if (a.kind != b.kind) return static_cast<core::u8>(a.kind) < static_cast<core::u8>(b.kind);
+        return a.sub_shape_key < b.sub_shape_key;
+    }
+
+    static void write_sensor_event(core::LeWriter& w, const SensorEvent& ev) noexcept {
+        w.write_u32(ev.sensor.index);
+        w.write_u32(ev.sensor.generation);
+        w.write_u32(ev.other.index);
+        w.write_u32(ev.other.generation);
+        w.write_u32(ev.sensor_entity);
+        w.write_u32(ev.other_entity);
+        w.write_u64(ev.sub_shape_key);
+        w.write_u8(static_cast<core::u8>(ev.kind));
+    }
+
+    static bool read_sensor_event(core::LeReader& r, SensorEvent& ev) noexcept {
+        ev = SensorEvent{};
+        core::u8 kind_u8 = 0u;
+        if (!r.read_u32(ev.sensor.index) || !r.read_u32(ev.sensor.generation) ||
+            !r.read_u32(ev.other.index) || !r.read_u32(ev.other.generation) ||
+            !r.read_u32(ev.sensor_entity) || !r.read_u32(ev.other_entity) ||
+            !r.read_u64(ev.sub_shape_key) || !r.read_u8(kind_u8)) {
             return false;
         }
-        if (!tr.read_u32(active_cnt)) return false;
-        if (static_cast<core::usize>(active_cnt) > tr.remaining() / kContactEventWireBytes) return false;
+        if (kind_u8 > static_cast<core::u8>(SensorEventKind::Exit)) return false;
+        ev.kind = static_cast<SensorEventKind>(kind_u8);
+        return true;
+    }
 
-        bool has_prev_key = false;
-        ActiveContactKey prev_key{};
-        for (core::u32 i = 0u; i < active_cnt; ++i) {
-            PhysicsContactEvent ev{};
-            if (!read_contact_event(tr, ev)) return false;
-            if (ev.body_a >= ev.body_b ||
-                ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size() ||
-                !target_bodies[ev.body_a].alive || !target_bodies[ev.body_b].alive ||
-                !ObjectLayers::is_layer_a(target_bodies[ev.body_a].layer) ||
-                !ObjectLayers::is_layer_a(target_bodies[ev.body_b].layer)) {
-                return false;
+    static void write_joint_desc(core::LeWriter& w, const JointDesc& d) noexcept {
+        w.write_u8(static_cast<core::u8>(d.kind));
+        w.write_u8(static_cast<core::u8>(d.space));
+        w.write_u8(d.auto_detect_point);
+        w.write_u8(d.has_limits);
+        w.write_u32(d.body_a.index);
+        w.write_u32(d.body_a.generation);
+        w.write_u32(d.body_b.index);
+        w.write_u32(d.body_b.generation);
+        w.write_f32(d.anchor_a.x); w.write_f32(d.anchor_a.y); w.write_f32(d.anchor_a.z);
+        w.write_f32(d.anchor_b.x); w.write_f32(d.anchor_b.y); w.write_f32(d.anchor_b.z);
+        w.write_f32(d.axis_a.x);   w.write_f32(d.axis_a.y);   w.write_f32(d.axis_a.z);
+        w.write_f32(d.normal_a.x); w.write_f32(d.normal_a.y); w.write_f32(d.normal_a.z);
+        w.write_f32(d.axis_b.x);   w.write_f32(d.axis_b.y);   w.write_f32(d.axis_b.z);
+        w.write_f32(d.normal_b.x); w.write_f32(d.normal_b.y); w.write_f32(d.normal_b.z);
+        w.write_f32(d.limits_min);
+        w.write_f32(d.limits_max);
+        w.write_f32(d.max_friction);
+        w.write_u8(static_cast<core::u8>(d.limits_spring.mode));
+        w.write_f32(d.limits_spring.frequency_or_stiffness);
+        w.write_f32(d.limits_spring.damping);
+        w.write_u8(static_cast<core::u8>(d.motor.spring.mode));
+        w.write_f32(d.motor.spring.frequency_or_stiffness);
+        w.write_f32(d.motor.spring.damping);
+        w.write_f32(d.motor.min_force_limit);
+        w.write_f32(d.motor.max_force_limit);
+        w.write_f32(d.motor.min_torque_limit);
+        w.write_f32(d.motor.max_torque_limit);
+        w.write_u8(static_cast<core::u8>(d.motor.mode));
+        w.write_f32(d.motor.target_velocity);
+        w.write_f32(d.motor.target_position);
+    }
+
+    static bool read_joint_desc(core::LeReader& r, JointDesc& d) noexcept {
+        d = JointDesc{};
+        core::u8 kind_u8 = 0u, space_u8 = 0u, ls_mode = 0u, ms_mode = 0u, m_mode = 0u;
+        if (!r.read_u8(kind_u8) || !r.read_u8(space_u8) ||
+            !r.read_u8(d.auto_detect_point) || !r.read_u8(d.has_limits) ||
+            !r.read_u32(d.body_a.index) || !r.read_u32(d.body_a.generation) ||
+            !r.read_u32(d.body_b.index) || !r.read_u32(d.body_b.generation) ||
+            !r.read_f32(d.anchor_a.x) || !r.read_f32(d.anchor_a.y) || !r.read_f32(d.anchor_a.z) ||
+            !r.read_f32(d.anchor_b.x) || !r.read_f32(d.anchor_b.y) || !r.read_f32(d.anchor_b.z) ||
+            !r.read_f32(d.axis_a.x)   || !r.read_f32(d.axis_a.y)   || !r.read_f32(d.axis_a.z) ||
+            !r.read_f32(d.normal_a.x) || !r.read_f32(d.normal_a.y) || !r.read_f32(d.normal_a.z) ||
+            !r.read_f32(d.axis_b.x)   || !r.read_f32(d.axis_b.y)   || !r.read_f32(d.axis_b.z) ||
+            !r.read_f32(d.normal_b.x) || !r.read_f32(d.normal_b.y) || !r.read_f32(d.normal_b.z) ||
+            !r.read_f32(d.limits_min) || !r.read_f32(d.limits_max) || !r.read_f32(d.max_friction) ||
+            !r.read_u8(ls_mode) || !r.read_f32(d.limits_spring.frequency_or_stiffness) ||
+            !r.read_f32(d.limits_spring.damping) ||
+            !r.read_u8(ms_mode) || !r.read_f32(d.motor.spring.frequency_or_stiffness) ||
+            !r.read_f32(d.motor.spring.damping) ||
+            !r.read_f32(d.motor.min_force_limit) || !r.read_f32(d.motor.max_force_limit) ||
+            !r.read_f32(d.motor.min_torque_limit) || !r.read_f32(d.motor.max_torque_limit) ||
+            !r.read_u8(m_mode) || !r.read_f32(d.motor.target_velocity) ||
+            !r.read_f32(d.motor.target_position)) {
+            return false;
+        }
+        d.kind               = static_cast<JointKind>(kind_u8);
+        d.space              = static_cast<JointSpace>(space_u8);
+        d.limits_spring.mode = static_cast<JointSpringMode>(ls_mode);
+        d.motor.spring.mode  = static_cast<JointSpringMode>(ms_mode);
+        d.motor.mode         = static_cast<JointMotorMode>(m_mode);
+        return validate_joint_desc(d);
+    }
+
+    static bool joint_desc_immutable_equal(const JointDesc& a, const JointDesc& b) noexcept {
+        auto v3_eq = [](const core::Vec3& u, const core::Vec3& v) noexcept {
+            return core::f32_to_bits(u.x) == core::f32_to_bits(v.x) &&
+                   core::f32_to_bits(u.y) == core::f32_to_bits(v.y) &&
+                   core::f32_to_bits(u.z) == core::f32_to_bits(v.z);
+        };
+        return a.kind == b.kind &&
+               a.space == b.space &&
+               a.auto_detect_point == b.auto_detect_point &&
+               a.has_limits == b.has_limits &&
+               a.body_a.index == b.body_a.index && a.body_a.generation == b.body_a.generation &&
+               a.body_b.index == b.body_b.index && a.body_b.generation == b.body_b.generation &&
+               v3_eq(a.anchor_a, b.anchor_a) && v3_eq(a.anchor_b, b.anchor_b) &&
+               v3_eq(a.axis_a, b.axis_a) && v3_eq(a.normal_a, b.normal_a) &&
+               v3_eq(a.axis_b, b.axis_b) && v3_eq(a.normal_b, b.normal_b) &&
+               core::f32_to_bits(a.limits_min) == core::f32_to_bits(b.limits_min) &&
+               core::f32_to_bits(a.limits_max) == core::f32_to_bits(b.limits_max) &&
+               core::f32_to_bits(a.max_friction) == core::f32_to_bits(b.max_friction) &&
+               a.limits_spring.mode == b.limits_spring.mode &&
+               core::f32_to_bits(a.limits_spring.frequency_or_stiffness) ==
+                   core::f32_to_bits(b.limits_spring.frequency_or_stiffness) &&
+               core::f32_to_bits(a.limits_spring.damping) == core::f32_to_bits(b.limits_spring.damping) &&
+               a.motor.spring.mode == b.motor.spring.mode &&
+               core::f32_to_bits(a.motor.spring.frequency_or_stiffness) ==
+                   core::f32_to_bits(b.motor.spring.frequency_or_stiffness) &&
+               core::f32_to_bits(a.motor.spring.damping) == core::f32_to_bits(b.motor.spring.damping) &&
+               core::f32_to_bits(a.motor.min_force_limit) == core::f32_to_bits(b.motor.min_force_limit) &&
+               core::f32_to_bits(a.motor.max_force_limit) == core::f32_to_bits(b.motor.max_force_limit) &&
+               core::f32_to_bits(a.motor.min_torque_limit) == core::f32_to_bits(b.motor.min_torque_limit) &&
+               core::f32_to_bits(a.motor.max_torque_limit) == core::f32_to_bits(b.motor.max_torque_limit);
+    }
+
+    static bool body_requires_v5_meta(const TrackedBody& tb) noexcept {
+        return tb.alive && ObjectLayers::is_layer_a(tb.layer) &&
+               (tb.is_sensor != 0u ||
+                tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Capsule) ||
+                (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull) && tb.is_static == 0u));
+    }
+
+    void append_v5_extension(std::vector<core::u8>& out_buf) const noexcept {
+        core::LeWriter w(out_buf);
+        w.write_u32(kPhysV5ExtMagic);
+        w.write_u32(kPhysV5ExtVersion);
+
+        // 1. Sparse per-body v5 flags (sensors, dynamic convex hulls, capsules)
+        core::u32 v5_body_cnt = 0u;
+        for (const auto& tb : bodies) {
+            if (body_requires_v5_meta(tb)) ++v5_body_cnt;
+        }
+        w.write_u32(v5_body_cnt);
+        for (core::u32 i = 0u; i < bodies.size(); ++i) {
+            const auto& tb = bodies[i];
+            if (body_requires_v5_meta(tb)) {
+                w.write_u32(i);
+                w.write_u8(tb.is_sensor);
+                w.write_f32(tb.convex_radius);
             }
-            const ActiveContactKey key{ev.body_a, ev.body_b, ev.sub_shape_key};
-            if (has_prev_key && !(prev_key < key)) return false;
-            prev_key = key;
-            has_prev_key = true;
-            out_active.emplace(key, ev);
         }
 
-        if (!tr.read_u32(pending_cnt)) return false;
-        if (static_cast<core::usize>(pending_cnt) > tr.remaining() / kContactEventWireBytes) return false;
-        out_pending.reserve(pending_cnt);
-        for (core::u32 i = 0u; i < pending_cnt; ++i) {
-            PhysicsContactEvent ev{};
-            if (!read_contact_event(tr, ev)) return false;
-            if (ev.kind != static_cast<core::u8>(ContactKind::Separate) ||
-                ev.body_a >= ev.body_b ||
-                ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size()) {
-                return false;
-            }
-            out_pending.push_back(ev);
+        // 2. Joint allocator state + active joints serialized in canonical creation_seq ASC order
+        w.write_u64(next_joint_seq);
+        w.write_u32(static_cast<core::u32>(free_joint_slots.size()));
+        for (core::u32 s : free_joint_slots) w.write_u32(s);
+        w.write_u32(static_cast<core::u32>(joints.size()));
+        for (const auto& tj : joints) {
+            w.write_u8(tj.alive ? 1u : 0u);
+            w.write_u32(tj.generation);
+        }
+        std::vector<core::u32> sorted_live_joints;
+        sorted_live_joints.reserve(alive_joint_count);
+        for (core::u32 i = 0u; i < joints.size(); ++i) {
+            if (joints[i].alive) sorted_live_joints.push_back(i);
+        }
+        std::sort(sorted_live_joints.begin(), sorted_live_joints.end(), [&](core::u32 a, core::u32 b) noexcept {
+            return joints[a].creation_seq < joints[b].creation_seq;
+        });
+        w.write_u32(static_cast<core::u32>(sorted_live_joints.size()));
+        for (core::u32 jslot : sorted_live_joints) {
+            const TrackedJoint& tj = joints[jslot];
+            w.write_u32(jslot);
+            w.write_u64(tj.creation_seq);
+            w.write_u32(tj.body_a_slot);
+            w.write_u32(tj.body_b_slot);
+            w.write_f32(tj.body_a_join_pos.x); w.write_f32(tj.body_a_join_pos.y); w.write_f32(tj.body_a_join_pos.z);
+            w.write_f32(tj.body_a_join_rot.x); w.write_f32(tj.body_a_join_rot.y);
+            w.write_f32(tj.body_a_join_rot.z); w.write_f32(tj.body_a_join_rot.w);
+            w.write_f32(tj.body_b_join_pos.x); w.write_f32(tj.body_b_join_pos.y); w.write_f32(tj.body_b_join_pos.z);
+            w.write_f32(tj.body_b_join_rot.x); w.write_f32(tj.body_b_join_rot.y);
+            w.write_f32(tj.body_b_join_rot.z); w.write_f32(tj.body_b_join_rot.w);
+            write_joint_desc(w, tj.desc);
         }
 
-        if (ext_ver == kPhysTopoExtVersion) {
-            core::u32 ring_cnt = 0u;
-            core::u64 total_cnt = 0ULL, disc_cnt = 0ULL;
-            if (!tr.read_u32(ring_cnt) || !tr.read_u64(total_cnt) || !tr.read_u64(disc_cnt)) {
+        // 3. Canonical sorted active sensor-overlap pair set
+        w.write_u32(static_cast<core::u32>(active_sensors.size()));
+        for (const auto& kv : active_sensors) {
+            write_sensor_event(w, kv.second);
+        }
+
+        // 4. Canonical sorted pending sensor removal exits
+        std::vector<SensorEvent> sorted_exits = pending_sensor_exits;
+        std::sort(sorted_exits.begin(), sorted_exits.end(), sensor_event_less);
+        w.write_u32(static_cast<core::u32>(sorted_exits.size()));
+        for (const auto& ev : sorted_exits) {
+            write_sensor_event(w, ev);
+        }
+    }
+
+    static bool read_topo_extensions(
+        core::LeReader& tr,
+        core::u32 snap_version,
+        core::u32 max_bodies_limit,
+        const std::vector<TrackedBody>& target_bodies,
+        std::map<ActiveContactKey, PhysicsContactEvent>& out_active_contacts,
+        std::vector<PhysicsContactEvent>& out_pending_seps,
+        StagedContactRing& out_ring,
+        StagedV5Extension& out_v5) noexcept {
+        out_active_contacts.clear();
+        out_pending_seps.clear();
+        out_ring = StagedContactRing{};
+        out_v5   = StagedV5Extension{};
+
+        bool have_magic = false;
+        core::u32 next_magic = 0u;
+        if (tr.remaining() > 0u) {
+            if (!tr.read_u32(next_magic)) return false;
+            have_magic = true;
+        }
+
+        // Optional AECT contact trailer (v1 or v2 with contact ring)
+        if (have_magic && next_magic == kPhysTopoExtMagic) {
+            core::u32 ext_ver = 0u, active_cnt = 0u, pending_cnt = 0u;
+            if (!tr.read_u32(ext_ver) ||
+                (ext_ver != kPhysTopoExtVersionV1 && ext_ver != kPhysTopoExtVersion)) {
                 return false;
             }
-            if (ring_cnt > kMaxContacts ||
-                static_cast<core::usize>(ring_cnt) > tr.remaining() / kContactEventWireBytes ||
-                disc_cnt > total_cnt ||
-                static_cast<core::u64>(ring_cnt) > total_cnt - disc_cnt) {
-                return false;
-            }
-            out_ring.events.reserve(ring_cnt);
-            for (core::u32 i = 0u; i < ring_cnt; ++i) {
+            if (!tr.read_u32(active_cnt)) return false;
+            if (static_cast<core::usize>(active_cnt) > tr.remaining() / kContactEventWireBytes) return false;
+
+            bool has_prev_key = false;
+            ActiveContactKey prev_key{};
+            for (core::u32 i = 0u; i < active_cnt; ++i) {
                 PhysicsContactEvent ev{};
                 if (!read_contact_event(tr, ev)) return false;
                 if (ev.body_a >= ev.body_b ||
+                    ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size() ||
+                    !target_bodies[ev.body_a].alive || !target_bodies[ev.body_b].alive ||
+                    !ObjectLayers::is_layer_a(target_bodies[ev.body_a].layer) ||
+                    !ObjectLayers::is_layer_a(target_bodies[ev.body_b].layer)) {
+                    return false;
+                }
+                const ActiveContactKey key{ev.body_a, ev.body_b, ev.sub_shape_key};
+                if (has_prev_key && !(prev_key < key)) return false;
+                prev_key = key;
+                has_prev_key = true;
+                out_active_contacts.emplace(key, ev);
+            }
+
+            if (!tr.read_u32(pending_cnt)) return false;
+            if (static_cast<core::usize>(pending_cnt) > tr.remaining() / kContactEventWireBytes) return false;
+            out_pending_seps.reserve(pending_cnt);
+            for (core::u32 i = 0u; i < pending_cnt; ++i) {
+                PhysicsContactEvent ev{};
+                if (!read_contact_event(tr, ev)) return false;
+                if (ev.kind != static_cast<core::u8>(ContactKind::Separate) ||
+                    ev.body_a >= ev.body_b ||
                     ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size()) {
                     return false;
                 }
-                out_ring.events.push_back(ev);
+                out_pending_seps.push_back(ev);
             }
-            out_ring.total_count     = static_cast<core::usize>(total_cnt);
-            out_ring.discarded_count = static_cast<core::usize>(disc_cnt);
+
+            if (ext_ver == kPhysTopoExtVersion) {
+                core::u32 ring_cnt = 0u;
+                core::u64 total_cnt = 0ULL, disc_cnt = 0ULL;
+                if (!tr.read_u32(ring_cnt) || !tr.read_u64(total_cnt) || !tr.read_u64(disc_cnt)) {
+                    return false;
+                }
+                if (ring_cnt > kMaxContacts ||
+                    static_cast<core::usize>(ring_cnt) > tr.remaining() / kContactEventWireBytes ||
+                    disc_cnt > total_cnt ||
+                    static_cast<core::u64>(ring_cnt) > total_cnt - disc_cnt) {
+                    return false;
+                }
+                out_ring.events.reserve(ring_cnt);
+                for (core::u32 i = 0u; i < ring_cnt; ++i) {
+                    PhysicsContactEvent ev{};
+                    if (!read_contact_event(tr, ev)) return false;
+                    if (ev.body_a >= ev.body_b ||
+                        ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size()) {
+                        return false;
+                    }
+                    out_ring.events.push_back(ev);
+                }
+                out_ring.total_count     = static_cast<core::usize>(total_cnt);
+                out_ring.discarded_count = static_cast<core::usize>(disc_cnt);
+            }
+
+            have_magic = false;
+            if (tr.remaining() > 0u) {
+                if (!tr.read_u32(next_magic)) return false;
+                have_magic = true;
+            }
         }
+
+        if (snap_version == kPhysicsSnapVersion) {
+            return !have_magic && tr.remaining() == 0u;
+        }
+        if (snap_version != kPhysicsSnapVersionV5) return false;
+        if (!have_magic || next_magic != kPhysV5ExtMagic) return false;
+
+        core::u32 v5_ver = 0u;
+        if (!tr.read_u32(v5_ver) || v5_ver != kPhysV5ExtVersion) return false;
+
+        // 1. Per-body v5 metadata (reject duplicates or non-Layer-A slots)
+        core::u32 v5_body_cnt = 0u;
+        if (!tr.read_u32(v5_body_cnt) || v5_body_cnt > target_bodies.size()) return false;
+        out_v5.body_meta.reserve(v5_body_cnt);
+        std::vector<core::u8> seen_v5_body(target_bodies.size(), 0u);
+        for (core::u32 i = 0u; i < v5_body_cnt; ++i) {
+            StagedV5Extension::BodyV5Meta bm{};
+            if (!tr.read_u32(bm.slot_idx) || !tr.read_u8(bm.is_sensor) || !tr.read_f32(bm.convex_radius)) {
+                return false;
+            }
+            if (bm.slot_idx >= target_bodies.size() || seen_v5_body[bm.slot_idx] != 0u ||
+                !target_bodies[bm.slot_idx].alive ||
+                !ObjectLayers::is_layer_a(target_bodies[bm.slot_idx].layer) ||
+                !core::is_finite_f32(bm.convex_radius) || bm.convex_radius < 0.0f || bm.is_sensor > 1u) {
+                return false;
+            }
+            seen_v5_body[bm.slot_idx] = 1u;
+            out_v5.body_meta.push_back(bm);
+        }
+
+        // 2. Joint allocator + joints in canonical creation_seq ASC order
+        const core::u64 max_joint_slots = static_cast<core::u64>(max_bodies_limit) * 4ULL;
+        core::u32 free_j_cnt = 0u, joint_slot_cnt = 0u, live_j_cnt = 0u;
+        if (!tr.read_u64(out_v5.next_joint_seq) || out_v5.next_joint_seq == 0u) return false;
+        if (!tr.read_u32(free_j_cnt) || static_cast<core::u64>(free_j_cnt) > max_joint_slots) return false;
+        if (static_cast<core::u64>(free_j_cnt) * 4ULL > tr.remaining()) return false;
+        out_v5.free_joint_slots.resize(free_j_cnt);
+        for (core::u32 i = 0u; i < free_j_cnt; ++i) {
+            if (!tr.read_u32(out_v5.free_joint_slots[i])) return false;
+        }
+        if (!tr.read_u32(joint_slot_cnt) || static_cast<core::u64>(joint_slot_cnt) > max_joint_slots) return false;
+        if (static_cast<core::u64>(joint_slot_cnt) * 5ULL > tr.remaining()) return false;
+        out_v5.joints.resize(joint_slot_cnt);
+        core::u32 expected_live_j = 0u;
+        for (core::u32 i = 0u; i < joint_slot_cnt; ++i) {
+            core::u8 alive_u8 = 0u;
+            core::u32 gen = 0u;
+            if (!tr.read_u8(alive_u8) || !tr.read_u32(gen) || alive_u8 > 1u) return false;
+            out_v5.joints[i].alive      = (alive_u8 != 0u);
+            out_v5.joints[i].generation = gen;
+            if (alive_u8 != 0u) ++expected_live_j;
+        }
+        if (!tr.read_u32(live_j_cnt) || live_j_cnt != expected_live_j) return false;
+
+        std::vector<core::u8> seen_live_j(joint_slot_cnt, 0u);
+        core::u64 prev_seq = 0u;
+        for (core::u32 k = 0u; k < live_j_cnt; ++k) {
+            core::u32 jslot = 0u;
+            if (!tr.read_u32(jslot) || jslot >= joint_slot_cnt ||
+                !out_v5.joints[jslot].alive || seen_live_j[jslot] != 0u) {
+                return false;
+            }
+            seen_live_j[jslot] = 1u;
+            TrackedJoint& tj = out_v5.joints[jslot];
+            if (!tr.read_u64(tj.creation_seq) ||
+                !tr.read_u32(tj.body_a_slot) || !tr.read_u32(tj.body_b_slot) ||
+                !tr.read_f32(tj.body_a_join_pos.x) || !tr.read_f32(tj.body_a_join_pos.y) || !tr.read_f32(tj.body_a_join_pos.z) ||
+                !tr.read_f32(tj.body_a_join_rot.x) || !tr.read_f32(tj.body_a_join_rot.y) ||
+                !tr.read_f32(tj.body_a_join_rot.z) || !tr.read_f32(tj.body_a_join_rot.w) ||
+                !tr.read_f32(tj.body_b_join_pos.x) || !tr.read_f32(tj.body_b_join_pos.y) || !tr.read_f32(tj.body_b_join_pos.z) ||
+                !tr.read_f32(tj.body_b_join_rot.x) || !tr.read_f32(tj.body_b_join_rot.y) ||
+                !tr.read_f32(tj.body_b_join_rot.z) || !tr.read_f32(tj.body_b_join_rot.w) ||
+                !read_joint_desc(tr, tj.desc)) {
+                return false;
+            }
+            if (tj.creation_seq == 0u || tj.creation_seq <= prev_seq || tj.creation_seq >= out_v5.next_joint_seq) {
+                return false;
+            }
+            prev_seq = tj.creation_seq;
+            if (tj.body_a_slot >= target_bodies.size() || tj.body_b_slot >= target_bodies.size() ||
+                tj.body_a_slot == tj.body_b_slot ||
+                !target_bodies[tj.body_a_slot].alive || !target_bodies[tj.body_b_slot].alive ||
+                !ObjectLayers::is_layer_a(target_bodies[tj.body_a_slot].layer) ||
+                !ObjectLayers::is_layer_a(target_bodies[tj.body_b_slot].layer) ||
+                !finite_vec3(tj.body_a_join_pos) || !finite_vec3(tj.body_b_join_pos)) {
+                return false;
+            }
+            JPH::Quat qa_chk, qb_chk;
+            if (!try_to_jph_quat(tj.body_a_join_rot, qa_chk) || !try_to_jph_quat(tj.body_b_join_rot, qb_chk)) {
+                return false;
+            }
+        }
+        // Validate free_joint_slots have no duplicates and point to dead slots
+        std::vector<core::u8> seen_free_j(joint_slot_cnt, 0u);
+        for (core::u32 s : out_v5.free_joint_slots) {
+            if (s >= joint_slot_cnt || out_v5.joints[s].alive || seen_free_j[s] != 0u) return false;
+            seen_free_j[s] = 1u;
+        }
+
+        // 3. Active sensor overlaps (strictly canonical ascending order)
+        core::u32 as_cnt = 0u;
+        if (!tr.read_u32(as_cnt)) return false;
+        if (static_cast<core::usize>(as_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
+        bool has_prev_skey = false;
+        ActiveSensorKey prev_skey{};
+        for (core::u32 i = 0u; i < as_cnt; ++i) {
+            SensorEvent ev{};
+            if (!read_sensor_event(tr, ev)) return false;
+            if (ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
+                ev.sensor.index == ev.other.index ||
+                !target_bodies[ev.sensor.index].alive || !target_bodies[ev.other.index].alive ||
+                !ObjectLayers::is_layer_a(target_bodies[ev.sensor.index].layer) ||
+                !ObjectLayers::is_layer_a(target_bodies[ev.other.index].layer) ||
+                ev.sensor.generation != target_bodies[ev.sensor.index].generation ||
+                ev.other.generation != target_bodies[ev.other.index].generation) {
+                return false;
+            }
+            const ActiveSensorKey sk{ev.sensor.index, ev.other.index, ev.sub_shape_key};
+            if (has_prev_skey && !(prev_skey < sk)) return false;
+            prev_skey = sk;
+            has_prev_skey = true;
+            out_v5.active_sensors.emplace(sk, ev);
+        }
+
+        // 4. Pending sensor removal exits
+        core::u32 pse_cnt = 0u;
+        if (!tr.read_u32(pse_cnt)) return false;
+        if (static_cast<core::usize>(pse_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
+        out_v5.pending_sensor_exits.reserve(pse_cnt);
+        for (core::u32 i = 0u; i < pse_cnt; ++i) {
+            SensorEvent ev{};
+            if (!read_sensor_event(tr, ev)) return false;
+            if (ev.kind != SensorEventKind::Exit ||
+                ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
+                ev.sensor.index == ev.other.index) {
+                return false;
+            }
+            out_v5.pending_sensor_exits.push_back(ev);
+        }
+
         return tr.remaining() == 0u;
     }
 
@@ -1169,28 +2048,110 @@ struct PhysicsWorld::Impl {
         }
     }
 
+    bool parse_and_validate_same_topo_extensions(
+        core::u32 snap_version,
+        core::LeReader& tr,
+        std::map<ActiveContactKey, PhysicsContactEvent>& out_active,
+        std::vector<PhysicsContactEvent>& out_pending,
+        StagedContactRing& out_ring,
+        std::vector<StagedJointMotor>& out_joint_motors,
+        std::map<ActiveSensorKey, SensorEvent>& out_active_sensors,
+        std::vector<SensorEvent>& out_pending_sensor_exits) const noexcept {
+        StagedV5Extension v5{};
+        if (!read_topo_extensions(tr, snap_version, cfg.max_bodies, bodies,
+                                  out_active, out_pending, out_ring, v5)) {
+            return false;
+        }
+        if (snap_version == kPhysicsSnapVersionV5) {
+            if (v5.next_joint_seq != next_joint_seq ||
+                v5.free_joint_slots != free_joint_slots ||
+                v5.joints.size() != joints.size()) {
+                return false;
+            }
+            core::u32 expected_v5_bodies = 0u;
+            for (const auto& tb : bodies) {
+                if (body_requires_v5_meta(tb)) ++expected_v5_bodies;
+            }
+            if (v5.body_meta.size() != expected_v5_bodies) return false;
+            for (const auto& bm : v5.body_meta) {
+                if (!body_requires_v5_meta(bodies[bm.slot_idx]) ||
+                    bodies[bm.slot_idx].is_sensor != bm.is_sensor ||
+                    core::f32_to_bits(bodies[bm.slot_idx].convex_radius) != core::f32_to_bits(bm.convex_radius)) {
+                    return false;
+                }
+            }
+            for (core::u32 j = 0u; j < joints.size(); ++j) {
+                const TrackedJoint& cur = joints[j];
+                const TrackedJoint& sv  = v5.joints[j];
+                if (cur.alive != sv.alive || cur.generation != sv.generation) return false;
+                if (!cur.alive) continue;
+                if (cur.creation_seq != sv.creation_seq ||
+                    cur.body_a_slot != sv.body_a_slot || cur.body_b_slot != sv.body_b_slot ||
+                    !joint_desc_immutable_equal(cur.desc, sv.desc)) {
+                    return false;
+                }
+                if (core::f32_to_bits(cur.body_a_join_pos.x) != core::f32_to_bits(sv.body_a_join_pos.x) ||
+                    core::f32_to_bits(cur.body_a_join_pos.y) != core::f32_to_bits(sv.body_a_join_pos.y) ||
+                    core::f32_to_bits(cur.body_a_join_pos.z) != core::f32_to_bits(sv.body_a_join_pos.z) ||
+                    core::f32_to_bits(cur.body_a_join_rot.x) != core::f32_to_bits(sv.body_a_join_rot.x) ||
+                    core::f32_to_bits(cur.body_a_join_rot.y) != core::f32_to_bits(sv.body_a_join_rot.y) ||
+                    core::f32_to_bits(cur.body_a_join_rot.z) != core::f32_to_bits(sv.body_a_join_rot.z) ||
+                    core::f32_to_bits(cur.body_a_join_rot.w) != core::f32_to_bits(sv.body_a_join_rot.w) ||
+                    core::f32_to_bits(cur.body_b_join_pos.x) != core::f32_to_bits(sv.body_b_join_pos.x) ||
+                    core::f32_to_bits(cur.body_b_join_pos.y) != core::f32_to_bits(sv.body_b_join_pos.y) ||
+                    core::f32_to_bits(cur.body_b_join_pos.z) != core::f32_to_bits(sv.body_b_join_pos.z) ||
+                    core::f32_to_bits(cur.body_b_join_rot.x) != core::f32_to_bits(sv.body_b_join_rot.x) ||
+                    core::f32_to_bits(cur.body_b_join_rot.y) != core::f32_to_bits(sv.body_b_join_rot.y) ||
+                    core::f32_to_bits(cur.body_b_join_rot.z) != core::f32_to_bits(sv.body_b_join_rot.z) ||
+                    core::f32_to_bits(cur.body_b_join_rot.w) != core::f32_to_bits(sv.body_b_join_rot.w)) {
+                    return false;
+                }
+                out_joint_motors.push_back(StagedJointMotor{
+                    j, sv.desc.motor.mode, sv.desc.motor.target_velocity, sv.desc.motor.target_position
+                });
+            }
+            for (const auto& kv : v5.active_sensors) {
+                if (bodies[kv.second.sensor.index].is_sensor == 0u) return false;
+            }
+            out_active_sensors       = std::move(v5.active_sensors);
+            out_pending_sensor_exits = std::move(v5.pending_sensor_exits);
+        } else {
+            if (has_v5_primitives()) return false;
+        }
+        return true;
+    }
+
     bool parse_same_topology_state(
+        core::u32 snap_version,
         const core::u8* topo_ptr,
         core::usize topo_len,
         std::vector<StagedBodyMetadata>& out_meta,
         std::map<ActiveContactKey, PhysicsContactEvent>& out_active,
         std::vector<PhysicsContactEvent>& out_pending,
-        StagedContactRing& out_ring) const noexcept {
+        StagedContactRing& out_ring,
+        std::vector<StagedJointMotor>& out_joint_motors,
+        std::map<ActiveSensorKey, SensorEvent>& out_active_sensors,
+        std::vector<SensorEvent>& out_pending_sensor_exits) const noexcept {
         out_meta.clear();
         out_active.clear();
         out_pending.clear();
         out_ring = StagedContactRing{};
+        out_joint_motors.clear();
+        out_active_sensors.clear();
+        out_pending_sensor_exits.clear();
         if (topo_ptr == nullptr || topo_len == 0u) return false;
 
-        // Fast path: when topology_bytes_dirty is false and the snapshot's topology prefix matches
+        // Fast path: when topology_bytes_dirty is false and the snapshot's base topology prefix matches
         // cached_topology_bytes byte-for-byte, every body/slot/material/mesh/character descriptor
-        // is already 100% identical to the live world; validate only the optional AECT contact trailer.
+        // is already 100% identical to the live world; validate the optional AECT & v5 AEP5 trailers.
         if (!topology_bytes_dirty && !cached_topology_bytes.empty() &&
             topo_len >= cached_topology_bytes.size() &&
             std::memcmp(topo_ptr, cached_topology_bytes.data(), cached_topology_bytes.size()) == 0) {
             core::LeReader tail_tr(topo_ptr + cached_topology_bytes.size(),
                                    topo_len - cached_topology_bytes.size());
-            return read_optional_contact_extension(tail_tr, bodies, out_active, out_pending, out_ring);
+            return parse_and_validate_same_topo_extensions(
+                snap_version, tail_tr, out_active, out_pending, out_ring,
+                out_joint_motors, out_active_sensors, out_pending_sensor_exits);
         }
 
         core::LeReader tr(topo_ptr, topo_len);
@@ -1317,7 +2278,11 @@ struct PhysicsWorld::Impl {
                     if (!tr.read_f32(hp[k].x) || !tr.read_f32(hp[k].y) || !tr.read_f32(hp[k].z)) return false;
                 }
                 core::u64 recomputed = 0u;
-                if (!recompute_hull_shape_hash(hp, recomputed) || recomputed != shash) return false;
+                const bool is_v5_hull = (cur.is_sensor != 0u || cur.is_static == 0u);
+                const bool hash_ok = is_v5_hull
+                    ? recompute_v5_hull_shape_hash(hp, cur.convex_radius, recomputed)
+                    : recompute_hull_shape_hash(hp, recomputed);
+                if (!hash_ok || recomputed != shash) return false;
             } else if (skind == static_cast<core::u8>(TrackedShapeKind::HeightField)) {
                 core::u32 gw = 0u, gh = 0u, sc = 0u;
                 core::Vec3 hscale{}, hoffset{};
@@ -1381,7 +2346,19 @@ struct PhysicsWorld::Impl {
             }
         }
 
-        return read_optional_contact_extension(tr, bodies, out_active, out_pending, out_ring);
+        return parse_and_validate_same_topo_extensions(
+            snap_version, tr, out_active, out_pending, out_ring,
+            out_joint_motors, out_active_sensors, out_pending_sensor_exits);
+    }
+
+    void apply_staged_joint_motors(const std::vector<StagedJointMotor>& staged_motors) noexcept {
+        for (const auto& jm : staged_motors) {
+            if (jm.slot_idx < joints.size() && joints[jm.slot_idx].alive) {
+                joints[jm.slot_idx].desc.motor.mode            = jm.mode;
+                joints[jm.slot_idx].desc.motor.target_velocity = jm.target_velocity;
+                joints[jm.slot_idx].desc.motor.target_position = jm.target_position;
+            }
+        }
     }
 
     void apply_staged_body_metadata(const std::vector<StagedBodyMetadata>& staged_meta) noexcept {
@@ -1520,6 +2497,7 @@ struct PhysicsWorld::Impl {
         for (auto& s : contact_shards) {
             s.events.clear();
             s.removals.clear();
+            s.sensor_samples.clear();
         }
     }
 
@@ -1589,13 +2567,88 @@ struct PhysicsWorld::Impl {
             w.write_u32(core::f32_to_bits(tc.max_slope));
             w.write_u32(core::f32_to_bits(tc.mass));
         }
+        // Only hash v5 extensions when sensors, joints, dynamic capsules, or dynamic convex hulls are present.
+        // Pure v0.3.0 / v0.3.1 worlds emit 0-bit identical topology hashes.
+        if (has_v5_primitives()) {
+            w.write_u32(kPhysV5ExtMagic);
+            w.write_u32(kPhysicsSnapVersionV5);
+            for (core::u32 i = 0u; i < bodies.size(); ++i) {
+                const auto& tb = bodies[i];
+                if (!tb.alive || !ObjectLayers::is_layer_a(tb.layer)) continue;
+                if (tb.is_sensor != 0u ||
+                    tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Capsule) ||
+                    (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull) && tb.is_static == 0u)) {
+                    w.write_u32(i);
+                    w.write_u8(tb.is_sensor);
+                    w.write_u32(core::f32_to_bits(tb.convex_radius));
+                }
+            }
+            w.write_u64(next_joint_seq);
+            w.write_u32(static_cast<core::u32>(joints.size()));
+            w.write_u32(static_cast<core::u32>(free_joint_slots.size()));
+            for (core::u32 s : free_joint_slots) w.write_u32(s);
+            for (core::u32 i = 0u; i < joints.size(); ++i) {
+                const auto& tj = joints[i];
+                if (!tj.alive) continue;
+                w.write_u32(i);
+                w.write_u32(tj.generation);
+                w.write_u64(tj.creation_seq);
+                w.write_u32(tj.body_a_slot);
+                w.write_u32(tj.body_b_slot);
+                w.write_u8(static_cast<core::u8>(tj.desc.kind));
+                w.write_u8(static_cast<core::u8>(tj.desc.space));
+                w.write_u8(tj.desc.auto_detect_point);
+                w.write_u8(tj.desc.has_limits);
+                w.write_f32(tj.desc.anchor_a.x); w.write_f32(tj.desc.anchor_a.y); w.write_f32(tj.desc.anchor_a.z);
+                w.write_f32(tj.desc.anchor_b.x); w.write_f32(tj.desc.anchor_b.y); w.write_f32(tj.desc.anchor_b.z);
+                w.write_f32(tj.desc.axis_a.x);   w.write_f32(tj.desc.axis_a.y);   w.write_f32(tj.desc.axis_a.z);
+                w.write_f32(tj.desc.normal_a.x); w.write_f32(tj.desc.normal_a.y); w.write_f32(tj.desc.normal_a.z);
+                w.write_f32(tj.desc.axis_b.x);   w.write_f32(tj.desc.axis_b.y);   w.write_f32(tj.desc.axis_b.z);
+                w.write_f32(tj.desc.normal_b.x); w.write_f32(tj.desc.normal_b.y); w.write_f32(tj.desc.normal_b.z);
+                w.write_f32(tj.desc.limits_min);
+                w.write_f32(tj.desc.limits_max);
+                w.write_f32(tj.desc.max_friction);
+                w.write_u8(static_cast<core::u8>(tj.desc.limits_spring.mode));
+                w.write_f32(tj.desc.limits_spring.frequency_or_stiffness);
+                w.write_f32(tj.desc.limits_spring.damping);
+                w.write_u8(static_cast<core::u8>(tj.desc.motor.spring.mode));
+                w.write_f32(tj.desc.motor.spring.frequency_or_stiffness);
+                w.write_f32(tj.desc.motor.spring.damping);
+                w.write_f32(tj.desc.motor.min_force_limit);
+                w.write_f32(tj.desc.motor.max_force_limit);
+                w.write_f32(tj.desc.motor.min_torque_limit);
+                w.write_f32(tj.desc.motor.max_torque_limit);
+            }
+        }
         return core::xxh3_64(buf.data(), buf.size(), 0x50485953544F5033ULL);
+    }
+
+    void record_sensor_contact(const JPH::Body& inBody1, const JPH::Body& inBody2,
+                               const JPH::ContactManifold& inManifold,
+                               bool is_added) noexcept {
+        RawSensorSample sample{};
+        sample.b1   = inBody1.GetID();
+        sample.b2   = inBody2.GetID();
+        sample.sub1 = inManifold.mSubShapeID1.GetValue();
+        sample.sub2 = inManifold.mSubShapeID2.GetValue();
+        sample.kind = is_added ? static_cast<core::u8>(SensorEventKind::Enter)
+                               : static_cast<core::u8>(SensorEventKind::Stay);
+
+        const core::usize shard_idx =
+            std::hash<std::thread::id>{}(std::this_thread::get_id()) & (kContactShardCount - 1u);
+        ContactShard& shard = contact_shards[shard_idx];
+        std::lock_guard<std::mutex> lock(shard.mtx);
+        shard.sensor_samples.push_back(sample);
     }
 
     void record_contact_manifold(const JPH::Body& inBody1, const JPH::Body& inBody2,
                                  const JPH::ContactManifold& inManifold,
                                  const JPH::ContactSettings& inSettings,
                                  bool is_added) noexcept {
+        if (inBody1.IsSensor() || inBody2.IsSensor()) {
+            record_sensor_contact(inBody1, inBody2, inManifold, is_added);
+            return;
+        }
         const core::u32 idx1 = find_tracked_index(inBody1.GetID());
         const core::u32 idx2 = find_tracked_index(inBody2.GetID());
         if (idx1 == 0xFFFFFFFFu || idx2 == 0xFFFFFFFFu || idx1 == idx2) return;
@@ -1780,6 +2833,7 @@ struct PhysicsWorld::Impl {
                 const TrackedBody& tb1 = bodies[idx1];
                 const TrackedBody& tb2 = bodies[idx2];
                 if (!ObjectLayers::is_layer_a(tb1.layer) || !ObjectLayers::is_layer_a(tb2.layer)) continue;
+                if (tb1.is_sensor != 0u || tb2.is_sensor != 0u) continue;
 
                 const bool swap_ab = (idx1 > idx2);
                 const core::u32    body_a = swap_ab ? idx2 : idx1;
@@ -1844,6 +2898,92 @@ struct PhysicsWorld::Impl {
         for (core::usize i = 0; i < contact_ring_count; ++i) {
             contact_ring[i] = merged_contacts[i];
         }
+    }
+
+    void finalize_sensor_events() noexcept {
+        step_sensor_events.clear();
+        if (!pending_sensor_exits.empty()) {
+            step_sensor_events.insert(step_sensor_events.end(),
+                                      pending_sensor_exits.begin(),
+                                      pending_sensor_exits.end());
+            pending_sensor_exits.clear();
+            topology_dirty = true;
+        }
+
+        struct CanonicalSensorSample {
+            core::u32 sensor_slot   = 0u;
+            core::u32 other_slot    = 0u;
+            core::u64 sub_shape_key = 0u;
+            core::u8  kind          = 0u;
+        };
+        std::vector<CanonicalSensorSample> samples;
+
+        auto ingest_pair = [&](JPH::BodyID b1, JPH::BodyID b2, core::u32 sub1, core::u32 sub2, core::u8 kind) noexcept {
+            const core::u32 idx1 = find_tracked_index(b1);
+            const core::u32 idx2 = find_tracked_index(b2);
+            if (idx1 == 0xFFFFFFFFu || idx2 == 0xFFFFFFFFu) return;
+            const TrackedBody& tb1 = bodies[idx1];
+            const TrackedBody& tb2 = bodies[idx2];
+            if (!ObjectLayers::is_layer_a(tb1.layer) || !ObjectLayers::is_layer_a(tb2.layer)) return;
+            const bool s1 = (tb1.is_sensor != 0u);
+            const bool s2 = (tb2.is_sensor != 0u);
+            if (!s1 && !s2) return;
+            const core::u32 sens_slot = s1 ? idx1 : idx2;
+            const core::u32 oth_slot  = s1 ? idx2 : idx1;
+            const core::u32 sub_sens  = s1 ? sub1 : sub2;
+            const core::u32 sub_oth   = s1 ? sub2 : sub1;
+            const core::u64 skey      = (static_cast<core::u64>(sub_sens) << 32u) | static_cast<core::u64>(sub_oth);
+            samples.push_back(CanonicalSensorSample{sens_slot, oth_slot, skey, kind});
+        };
+
+        for (const auto& shard : contact_shards) {
+            for (const auto& s : shard.sensor_samples) {
+                ingest_pair(s.b1, s.b2, s.sub1, s.sub2, s.kind);
+            }
+            for (const auto& rem : shard.removals) {
+                ingest_pair(rem.b1, rem.b2, rem.sub1, rem.sub2, static_cast<core::u8>(SensorEventKind::Exit));
+            }
+        }
+
+        // Sort samples canonically before applying state transitions so 1T == MT order is 0-bit identical.
+        std::sort(samples.begin(), samples.end(),
+                  [](const CanonicalSensorSample& a, const CanonicalSensorSample& b) noexcept {
+                      if (a.sensor_slot != b.sensor_slot) return a.sensor_slot < b.sensor_slot;
+                      if (a.other_slot != b.other_slot) return a.other_slot < b.other_slot;
+                      if (a.sub_shape_key != b.sub_shape_key) return a.sub_shape_key < b.sub_shape_key;
+                      return a.kind < b.kind;
+                  });
+
+        for (const auto& s : samples) {
+            const TrackedBody& tbS = bodies[s.sensor_slot];
+            const TrackedBody& tbO = bodies[s.other_slot];
+            const ActiveSensorKey key{s.sensor_slot, s.other_slot, s.sub_shape_key};
+            SensorEvent ev{};
+            ev.sensor        = BodyHandle{s.sensor_slot, tbS.generation};
+            ev.other         = BodyHandle{s.other_slot, tbO.generation};
+            ev.sensor_entity = tbS.entity_id;
+            ev.other_entity  = tbO.entity_id;
+            ev.sub_shape_key = s.sub_shape_key;
+            ev.kind          = static_cast<SensorEventKind>(s.kind);
+
+            if (ev.kind == SensorEventKind::Enter) {
+                if (active_sensors.find(key) == active_sensors.end()) {
+                    active_sensors.emplace(key, ev);
+                    step_sensor_events.push_back(ev);
+                }
+            } else if (ev.kind == SensorEventKind::Stay) {
+                active_sensors[key] = ev;
+                step_sensor_events.push_back(ev);
+            } else {
+                auto it = active_sensors.find(key);
+                if (it != active_sensors.end()) {
+                    active_sensors.erase(it);
+                    step_sensor_events.push_back(ev);
+                }
+            }
+        }
+
+        std::sort(step_sensor_events.begin(), step_sensor_events.end(), sensor_event_less);
     }
 
     [[nodiscard]] std::vector<SurfaceHit> collect_raycast_hits(core::Vec3 origin, core::Vec3 dir,
@@ -1960,6 +3100,7 @@ PhysicsWorld::~PhysicsWorld() {
         const bool release_runtime = impl_->owns_runtime_ref;
         if (impl_->initialized) {
             impl_->system.SetContactListener(nullptr);
+            impl_->clear_all_joints_unlocked();
             impl_->visual.reset();
             impl_->chars.clear();
             impl_->bodies.clear();
@@ -1977,6 +3118,7 @@ PhysicsWorld& PhysicsWorld::operator=(PhysicsWorld&& other) noexcept {
             const bool release_runtime = impl_->owns_runtime_ref;
             if (impl_->initialized) {
                 impl_->system.SetContactListener(nullptr);
+                impl_->clear_all_joints_unlocked();
                 impl_->visual.reset();
                 impl_->chars.clear();
                 impl_->bodies.clear();
@@ -2022,6 +3164,7 @@ bool PhysicsWorld::init(const PhysicsWorldConfig& cfg) noexcept {
 
     if (impl_ && impl_->initialized) {
         impl_->system.SetContactListener(nullptr);
+        impl_->clear_all_joints_unlocked();
         impl_->visual.reset();
         impl_->chars.clear();
         impl_->bodies.clear();
@@ -2652,6 +3795,497 @@ BodyHandle PhysicsWorld::add_kinematic_box(core::Vec3 pos, core::Vec3 half_exten
     return BodyHandle{idx, gen};
 }
 
+BodyHandle PhysicsWorld::add_body(const BodyDesc& desc) noexcept {
+    if (!impl_ || !impl_->initialized) return {};
+    if (!finite_vec3(desc.position) || !finite_vec3(desc.linear_velocity) ||
+        !finite_vec3(desc.angular_velocity) || !valid_material_options(desc.material)) {
+        return {};
+    }
+    JPH::Quat jrot;
+    if (!try_to_jph_quat(desc.rotation, jrot)) return {};
+
+    if (desc.motion_type != BodyMotionType::Static &&
+        desc.motion_type != BodyMotionType::Kinematic &&
+        desc.motion_type != BodyMotionType::Dynamic) {
+        return {};
+    }
+    if (desc.is_sensor != 0u && desc.visual_layer_b != 0u) return {};
+    if (desc.visual_layer_b != 0u && desc.motion_type != BodyMotionType::Dynamic) return {};
+    if (desc.motion_type == BodyMotionType::Dynamic &&
+        (!core::is_finite_f32(desc.mass) || desc.mass <= 0.0f)) {
+        return {};
+    }
+
+    JPH::ShapeRefC shape;
+    TrackedShapeKind tsk = TrackedShapeKind::Box;
+    core::f32 dim0 = 0.0f, dim1 = 0.0f, dim2 = 0.0f;
+    core::f32 char_radius = 0.0f;
+    core::f32 eff_convex_radius = 0.0f;
+    core::u64 shape_hash = 0u;
+    std::vector<core::Vec3> canonical_hull;
+
+    if (desc.shape_kind == BodyShapeKind::Box) {
+        if (!finite_vec3(desc.half_extents) ||
+            desc.half_extents.x <= 0.0f || desc.half_extents.y <= 0.0f || desc.half_extents.z <= 0.0f) {
+            return {};
+        }
+        JPH::BoxShapeSettings scfg(to_jph(desc.half_extents));
+        scfg.SetEmbedded();
+        auto sr = scfg.Create();
+        if (sr.HasError()) return {};
+        shape       = sr.Get();
+        tsk         = TrackedShapeKind::Box;
+        dim0        = desc.half_extents.x;
+        dim1        = desc.half_extents.y;
+        dim2        = desc.half_extents.z;
+        char_radius = std::min(dim0, std::min(dim1, dim2));
+    } else if (desc.shape_kind == BodyShapeKind::Sphere) {
+        if (!core::is_finite_f32(desc.radius) || desc.radius <= 0.0f) return {};
+        JPH::SphereShapeSettings scfg(desc.radius);
+        scfg.SetEmbedded();
+        auto sr = scfg.Create();
+        if (sr.HasError()) return {};
+        shape       = sr.Get();
+        tsk         = TrackedShapeKind::Sphere;
+        dim0        = desc.radius;
+        char_radius = desc.radius;
+    } else if (desc.shape_kind == BodyShapeKind::Capsule) {
+        if (!core::is_finite_f32(desc.radius) || desc.radius <= 0.0f ||
+            !core::is_finite_f32(desc.half_height) || desc.half_height <= 0.0f) {
+            return {};
+        }
+        JPH::CapsuleShapeSettings scfg(desc.half_height, desc.radius);
+        scfg.SetEmbedded();
+        auto sr = scfg.Create();
+        if (sr.HasError()) return {};
+        shape       = sr.Get();
+        tsk         = TrackedShapeKind::Capsule;
+        dim0        = desc.radius;
+        dim1        = desc.half_height;
+        char_radius = desc.radius;
+    } else if (desc.shape_kind == BodyShapeKind::ConvexHull) {
+        if (!core::is_finite_f32(desc.convex_radius) || desc.convex_radius < 0.0f) return {};
+        core::Vec3 mn{}, mx{};
+        if (!canonicalize_convex_hull_points(desc.hull_points, desc.hull_point_count,
+                                             {1.0f, 1.0f, 1.0f}, canonical_hull, mn, mx)) {
+            return {};
+        }
+        const core::f32 min_ext = std::min(mx.x - mn.x, std::min(mx.y - mn.y, mx.z - mn.z));
+        const bool is_static_v4_hull =
+            (desc.visual_layer_b == 0u && desc.motion_type == BodyMotionType::Static && desc.is_sensor == 0u);
+        if (is_static_v4_hull) {
+            eff_convex_radius = std::max(0.001f, std::min(JPH::cDefaultConvexRadius, 0.25f * min_ext));
+        } else {
+            eff_convex_radius = (desc.convex_radius == 0.0f)
+                ? 0.0f
+                : std::min(desc.convex_radius, std::max(0.001f, 0.25f * min_ext));
+        }
+
+        JPH::Array<JPH::Vec3> jpts;
+        jpts.reserve(canonical_hull.size());
+        for (const auto& p : canonical_hull) {
+            jpts.push_back(JPH::Vec3(p.x, p.y, p.z));
+        }
+        JPH::ConvexHullShapeSettings hcfg(jpts, eff_convex_radius);
+        hcfg.SetEmbedded();
+        auto sr = hcfg.Create();
+        if (sr.HasError()) return {};
+        if (sr.Get()->GetVolume() <= 1e-7f) return {};
+        shape       = sr.Get();
+        tsk         = TrackedShapeKind::ConvexHull;
+        dim0        = mx.x - mn.x;
+        dim1        = mx.y - mn.y;
+        dim2        = mx.z - mn.z;
+        char_radius = 0.5f * std::max(min_ext, 1e-3f);
+        const bool hash_ok = is_static_v4_hull
+            ? Impl::recompute_hull_shape_hash(canonical_hull, shape_hash)
+            : Impl::recompute_v5_hull_shape_hash(canonical_hull, eff_convex_radius, shape_hash);
+        if (!hash_ok) return {};
+    } else {
+        return {};
+    }
+
+    if (desc.visual_layer_b != 0u) {
+        if (!impl_->ensure_visual_world()) return {};
+        BodyHandle vh = impl_->visual->create_dynamic_body(shape, desc.position, desc.mass, desc.material);
+        if (!vh.valid()) return {};
+        if (TrackedBodyB* vtb = impl_->resolve_body_b(vh)) {
+            JPH::BodyInterface& vbi = impl_->visual->system.GetBodyInterface();
+            vbi.SetPositionAndRotation(vtb->jolt_id,
+                                       JPH::RVec3(desc.position.x, desc.position.y, desc.position.z),
+                                       jrot, JPH::EActivation::Activate);
+            vbi.SetLinearAndAngularVelocity(vtb->jolt_id, to_jph(desc.linear_velocity), to_jph(desc.angular_velocity));
+            vtb->entity_id   = desc.entity_id;
+            vtb->material_id = desc.material_id;
+            vtb->user_id     = desc.user_id;
+        }
+        return vh;
+    }
+
+    const bool is_sensor = (desc.is_sensor != 0u);
+    JPH::EMotionType mtype = JPH::EMotionType::Dynamic;
+    core::u16 layer = ObjectLayers::kGameplayDynamic;
+    if (desc.motion_type == BodyMotionType::Static) {
+        mtype = JPH::EMotionType::Static;
+        layer = is_sensor ? ObjectLayers::kGameplaySensor : ObjectLayers::kStaticWorld;
+    } else if (desc.motion_type == BodyMotionType::Kinematic) {
+        mtype = JPH::EMotionType::Kinematic;
+        layer = is_sensor ? ObjectLayers::kGameplaySensor : ObjectLayers::kGameplayKinematic;
+    } else {
+        mtype = JPH::EMotionType::Dynamic;
+        layer = is_sensor ? ObjectLayers::kGameplaySensor : ObjectLayers::kGameplayDynamic;
+    }
+
+    JPH::BodyCreationSettings bcs(
+        shape, JPH::RVec3(desc.position.x, desc.position.y, desc.position.z), jrot, mtype, layer
+    );
+    bcs.mIsSensor    = is_sensor;
+    bcs.mFriction    = desc.material.friction;
+    bcs.mRestitution = desc.material.restitution;
+    bcs.mUserData    = desc.user_id;
+    if (mtype == JPH::EMotionType::Kinematic && is_sensor) {
+        bcs.mCollideKinematicVsNonDynamic = true;
+    }
+    if (mtype == JPH::EMotionType::Dynamic) {
+        bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
+        bcs.mMassPropertiesOverride.mMass = desc.mass;
+        bcs.mLinearDamping                = desc.material.linear_damping;
+        bcs.mAngularDamping               = desc.material.angular_damping;
+        bcs.mLinearVelocity               = to_jph(desc.linear_velocity);
+        bcs.mAngularVelocity              = to_jph(desc.angular_velocity);
+    } else if (mtype == JPH::EMotionType::Kinematic) {
+        bcs.mLinearVelocity  = to_jph(desc.linear_velocity);
+        bcs.mAngularVelocity = to_jph(desc.angular_velocity);
+    }
+
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
+    if (!body) return {};
+    bi.AddBody(body->GetID(),
+               (mtype == JPH::EMotionType::Static) ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+
+    const core::u32 gen = impl_->alloc_next_gen();
+    TrackedBody tb{};
+    tb.jolt_id               = body->GetID();
+    tb.generation            = gen;
+    tb.layer                 = layer;
+    tb.is_kinematic          = (mtype == JPH::EMotionType::Kinematic) ? 1u : 0u;
+    tb.is_static             = (mtype == JPH::EMotionType::Static) ? 1u : 0u;
+    tb.is_sensor             = is_sensor ? 1u : 0u;
+    tb.shape_kind            = static_cast<core::u8>(tsk);
+    tb.dim0                  = dim0;
+    tb.dim1                  = dim1;
+    tb.dim2                  = dim2;
+    tb.mass                  = (mtype == JPH::EMotionType::Dynamic) ? desc.mass : 0.0f;
+    tb.friction              = desc.material.friction;
+    tb.restitution           = desc.material.restitution;
+    tb.linear_damping        = (mtype == JPH::EMotionType::Dynamic) ? desc.material.linear_damping : 0.0f;
+    tb.angular_damping       = (mtype == JPH::EMotionType::Dynamic) ? desc.material.angular_damping : 0.0f;
+    tb.characteristic_radius = char_radius;
+    tb.convex_radius         = eff_convex_radius;
+    tb.gravity_factor        = (mtype == JPH::EMotionType::Static) ? 0.0f : 1.0f;
+    tb.entity_id             = desc.entity_id;
+    tb.material_id           = desc.material_id;
+    tb.user_id               = desc.user_id;
+    tb.shape_hash            = shape_hash;
+    tb.static_pos            = desc.position;
+    tb.static_rot            = from_jph(jrot);
+    tb.hull_points           = std::move(canonical_hull);
+    if (mtype == JPH::EMotionType::Dynamic) {
+        if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
+            const JPH::Vec3 ii = mp->GetInverseInertiaDiagonal();
+            tb.inv_inertia[0] = ii.GetX();
+            tb.inv_inertia[1] = ii.GetY();
+            tb.inv_inertia[2] = ii.GetZ();
+        }
+    }
+    const core::u32 idx = impl_->register_tracked_body(tb);
+    return BodyHandle{idx, gen};
+}
+
+BodyHandle PhysicsWorld::add_dynamic_capsule(core::Vec3 pos, core::f32 radius, core::f32 half_height,
+                                             core::f32 mass, bool visual_layer_b) noexcept {
+    return add_dynamic_capsule(pos, radius, half_height, mass, visual_layer_b,
+                               BodyMaterialOptions::dynamic_box_default(), {}, {});
+}
+
+BodyHandle PhysicsWorld::add_dynamic_capsule(core::Vec3 pos, core::f32 radius, core::f32 half_height,
+                                             core::f32 mass, bool visual_layer_b,
+                                             const BodyMaterialOptions& material,
+                                             core::Vec3 linear_velocity, core::Vec3 angular_velocity) noexcept {
+    BodyDesc d{};
+    d.position         = pos;
+    d.linear_velocity  = linear_velocity;
+    d.angular_velocity = angular_velocity;
+    d.radius           = radius;
+    d.half_height      = half_height;
+    d.mass             = mass;
+    d.material         = material;
+    d.shape_kind       = BodyShapeKind::Capsule;
+    d.motion_type      = BodyMotionType::Dynamic;
+    d.visual_layer_b   = visual_layer_b ? 1u : 0u;
+    return add_body(d);
+}
+
+BodyHandle PhysicsWorld::add_dynamic_convex_hull(core::Vec3 pos, const core::Vec3* points, core::usize point_count,
+                                                 core::f32 mass, const BodyMaterialOptions& material,
+                                                 core::Vec3 linear_velocity, core::Vec3 angular_velocity,
+                                                 core::Quat rot, core::u64 user_id) noexcept {
+    BodyDesc d{};
+    d.position         = pos;
+    d.rotation         = rot;
+    d.linear_velocity  = linear_velocity;
+    d.angular_velocity = angular_velocity;
+    d.mass             = mass;
+    d.material         = material;
+    d.user_id          = user_id;
+    d.entity_id        = static_cast<core::u32>(user_id & 0xFFFFFFFFu);
+    d.shape_kind       = BodyShapeKind::ConvexHull;
+    d.motion_type      = BodyMotionType::Dynamic;
+    d.hull_points      = points;
+    d.hull_point_count = point_count;
+    return add_body(d);
+}
+
+BodyHandle PhysicsWorld::add_sensor_box(core::Vec3 center, core::Vec3 half_extents,
+                                        core::Quat rot, core::u64 user_id) noexcept {
+    BodyDesc d{};
+    d.position     = center;
+    d.rotation     = rot;
+    d.half_extents = half_extents;
+    d.material     = BodyMaterialOptions::static_box_default();
+    d.user_id      = user_id;
+    d.entity_id    = static_cast<core::u32>(user_id & 0xFFFFFFFFu);
+    d.shape_kind   = BodyShapeKind::Box;
+    d.motion_type  = BodyMotionType::Static;
+    d.is_sensor    = 1u;
+    return add_body(d);
+}
+
+BodyHandle PhysicsWorld::add_sensor_sphere(core::Vec3 center, core::f32 radius, core::u64 user_id) noexcept {
+    BodyDesc d{};
+    d.position    = center;
+    d.radius      = radius;
+    d.material    = BodyMaterialOptions::static_box_default();
+    d.user_id     = user_id;
+    d.entity_id   = static_cast<core::u32>(user_id & 0xFFFFFFFFu);
+    d.shape_kind  = BodyShapeKind::Sphere;
+    d.motion_type = BodyMotionType::Static;
+    d.is_sensor   = 1u;
+    return add_body(d);
+}
+
+BodyHandle PhysicsWorld::add_sensor_capsule(core::Vec3 center, core::f32 radius, core::f32 half_height,
+                                            core::Quat rot, core::u64 user_id) noexcept {
+    BodyDesc d{};
+    d.position    = center;
+    d.rotation    = rot;
+    d.radius      = radius;
+    d.half_height = half_height;
+    d.material    = BodyMaterialOptions::static_box_default();
+    d.user_id     = user_id;
+    d.entity_id   = static_cast<core::u32>(user_id & 0xFFFFFFFFu);
+    d.shape_kind  = BodyShapeKind::Capsule;
+    d.motion_type = BodyMotionType::Static;
+    d.is_sensor   = 1u;
+    return add_body(d);
+}
+
+BodyHandle PhysicsWorld::add_sensor_convex_hull(core::Vec3 center, const core::Vec3* points, core::usize point_count,
+                                                core::Quat rot, core::u64 user_id) noexcept {
+    BodyDesc d{};
+    d.position         = center;
+    d.rotation         = rot;
+    d.material         = BodyMaterialOptions::static_box_default();
+    d.user_id          = user_id;
+    d.entity_id        = static_cast<core::u32>(user_id & 0xFFFFFFFFu);
+    d.shape_kind       = BodyShapeKind::ConvexHull;
+    d.motion_type      = BodyMotionType::Static;
+    d.is_sensor        = 1u;
+    d.hull_points      = points;
+    d.hull_point_count = point_count;
+    return add_body(d);
+}
+
+JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
+    if (!impl_ || !impl_->initialized) return {};
+    if (!validate_joint_desc(desc)) {
+        ++impl_->invalid_handle_ops;
+        return {};
+    }
+    if (desc.body_a.is_visual_layer_b() || desc.body_b.is_visual_layer_b()) {
+        ++impl_->invalid_handle_ops;
+        return {};
+    }
+    TrackedBody* ba = impl_->resolve_body_a(desc.body_a);
+    TrackedBody* bb = impl_->resolve_body_a(desc.body_b);
+    if (!ba || !bb || desc.body_a.index == desc.body_b.index) {
+        ++impl_->invalid_handle_ops;
+        return {};
+    }
+    if (ba->is_sensor != 0u || bb->is_sensor != 0u ||
+        (ba->is_static != 0u && bb->is_static != 0u)) {
+        ++impl_->invalid_handle_ops;
+        return {};
+    }
+
+    JPH::BodyLockWrite lock_a(impl_->system.GetBodyLockInterface(), ba->jolt_id);
+    JPH::BodyLockWrite lock_b(impl_->system.GetBodyLockInterface(), bb->jolt_id);
+    if (!lock_a.Succeeded() || !lock_b.Succeeded()) return {};
+
+    JPH::Body& jb_a = lock_a.GetBody();
+    JPH::Body& jb_b = lock_b.GetBody();
+    JPH::Ref<JPH::TwoBodyConstraint> c = build_jolt_joint(desc, jb_a, jb_b);
+    if (!c) return {};
+
+    const JPH::RVec3 pa = jb_a.GetPosition();
+    const JPH::Quat  qa = jb_a.GetRotation();
+    const JPH::RVec3 pb = jb_b.GetPosition();
+    const JPH::Quat  qb = jb_b.GetRotation();
+
+    impl_->system.AddConstraint(c.GetPtr());
+
+    const core::u32 gen = impl_->alloc_next_gen();
+    TrackedJoint tj{};
+    tj.constraint      = std::move(c);
+    tj.generation      = gen;
+    tj.creation_seq    = impl_->next_joint_seq++;
+    tj.body_a_slot     = desc.body_a.index;
+    tj.body_b_slot     = desc.body_b.index;
+    tj.body_a_join_pos = {static_cast<core::f32>(pa.GetX()), static_cast<core::f32>(pa.GetY()), static_cast<core::f32>(pa.GetZ())};
+    tj.body_a_join_rot = from_jph(qa);
+    tj.body_b_join_pos = {static_cast<core::f32>(pb.GetX()), static_cast<core::f32>(pb.GetY()), static_cast<core::f32>(pb.GetZ())};
+    tj.body_b_join_rot = from_jph(qb);
+    tj.desc            = desc;
+    tj.alive           = true;
+
+    core::u32 jslot = 0u;
+    if (!impl_->free_joint_slots.empty()) {
+        jslot = impl_->free_joint_slots.back();
+        impl_->free_joint_slots.pop_back();
+        impl_->joints[jslot] = std::move(tj);
+    } else {
+        jslot = static_cast<core::u32>(impl_->joints.size());
+        impl_->joints.push_back(std::move(tj));
+    }
+    impl_->active_joint_order.push_back(jslot);
+    ++impl_->alive_joint_count;
+    ba->attached_joints.push_back(jslot);
+    bb->attached_joints.push_back(jslot);
+    impl_->topology_dirty       = true;
+    impl_->topology_bytes_dirty = true;
+    return JointHandle{jslot, gen};
+}
+
+bool PhysicsWorld::remove_joint(JointHandle jh) noexcept {
+    if (!impl_ || !impl_->initialized) return false;
+    if (!impl_->resolve_joint(jh)) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    return impl_->remove_joint_by_slot(jh.index);
+}
+
+bool PhysicsWorld::try_set_joint_motor(JointHandle jh, JointMotorMode mode,
+                                       core::f32 target_velocity, core::f32 target_position) noexcept {
+    if (!impl_ || !impl_->initialized) return false;
+    if ((mode != JointMotorMode::Off && mode != JointMotorMode::Velocity && mode != JointMotorMode::Position) ||
+        !core::is_finite_f32(target_velocity) || !core::is_finite_f32(target_position)) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    TrackedJoint* tj = impl_->resolve_joint(jh);
+    if (!tj) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    if (tj->desc.kind == JointKind::Hinge) {
+        auto* hc = static_cast<JPH::HingeConstraint*>(tj->constraint.GetPtr());
+        if (mode == JointMotorMode::Velocity) {
+            hc->SetMotorState(JPH::EMotorState::Velocity);
+            hc->SetTargetAngularVelocity(target_velocity);
+        } else if (mode == JointMotorMode::Position) {
+            hc->SetMotorState(JPH::EMotorState::Position);
+            hc->SetTargetAngle(target_position);
+        } else {
+            hc->SetMotorState(JPH::EMotorState::Off);
+        }
+    } else if (tj->desc.kind == JointKind::Slider) {
+        auto* sc = static_cast<JPH::SliderConstraint*>(tj->constraint.GetPtr());
+        if (mode == JointMotorMode::Velocity) {
+            sc->SetMotorState(JPH::EMotorState::Velocity);
+            sc->SetTargetVelocity(target_velocity);
+        } else if (mode == JointMotorMode::Position) {
+            sc->SetMotorState(JPH::EMotorState::Position);
+            sc->SetTargetPosition(target_position);
+        } else {
+            sc->SetMotorState(JPH::EMotorState::Off);
+        }
+    } else {
+        return false;
+    }
+    tj->desc.motor.mode            = mode;
+    tj->desc.motor.target_velocity = target_velocity;
+    tj->desc.motor.target_position = target_position;
+    // Wake attached dynamic bodies so new motor targets take effect deterministically
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    if (tj->body_a_slot < impl_->bodies.size() && impl_->bodies[tj->body_a_slot].alive &&
+        impl_->bodies[tj->body_a_slot].is_static == 0u) {
+        bi.ActivateBody(impl_->bodies[tj->body_a_slot].jolt_id);
+    }
+    if (tj->body_b_slot < impl_->bodies.size() && impl_->bodies[tj->body_b_slot].alive &&
+        impl_->bodies[tj->body_b_slot].is_static == 0u) {
+        bi.ActivateBody(impl_->bodies[tj->body_b_slot].jolt_id);
+    }
+    return true;
+}
+
+bool PhysicsWorld::try_get_hinge_angle(JointHandle jh, core::f32& out_radians) const noexcept {
+    const TrackedJoint* tj = impl_ ? impl_->resolve_joint(jh) : nullptr;
+    if (!tj || tj->desc.kind != JointKind::Hinge) {
+        if (impl_) ++impl_->invalid_handle_ops;
+        return false;
+    }
+    const auto* hc = static_cast<const JPH::HingeConstraint*>(tj->constraint.GetPtr());
+    out_radians = hc->GetCurrentAngle();
+    return true;
+}
+
+bool PhysicsWorld::try_get_slider_position(JointHandle jh, core::f32& out_meters) const noexcept {
+    const TrackedJoint* tj = impl_ ? impl_->resolve_joint(jh) : nullptr;
+    if (!tj || tj->desc.kind != JointKind::Slider) {
+        if (impl_) ++impl_->invalid_handle_ops;
+        return false;
+    }
+    const auto* sc = static_cast<const JPH::SliderConstraint*>(tj->constraint.GetPtr());
+    out_meters = sc->GetCurrentPosition();
+    return true;
+}
+
+bool PhysicsWorld::try_get_distance_length(JointHandle jh, core::f32& out_meters) const noexcept {
+    const TrackedJoint* tj = impl_ ? impl_->resolve_joint(jh) : nullptr;
+    if (!tj || tj->desc.kind != JointKind::Distance) {
+        if (impl_) ++impl_->invalid_handle_ops;
+        return false;
+    }
+    const auto* dc = static_cast<const JPH::DistanceConstraint*>(tj->constraint.GetPtr());
+    const JPH::Ref<JPH::ConstraintSettings> cs = dc->GetConstraintSettings();
+    const auto* dcs = static_cast<const JPH::DistanceConstraintSettings*>(cs.GetPtr());
+    const JPH::RVec3 w1 = dc->GetBody1()->GetCenterOfMassTransform() * dcs->mPoint1;
+    const JPH::RVec3 w2 = dc->GetBody2()->GetCenterOfMassTransform() * dcs->mPoint2;
+    const core::Vec3 diff{
+        static_cast<core::f32>(w2.GetX() - w1.GetX()),
+        static_cast<core::f32>(w2.GetY() - w1.GetY()),
+        static_cast<core::f32>(w2.GetZ() - w1.GetZ())
+    };
+    out_meters = core::det_sqrt(core::length_sq(diff));
+    return true;
+}
+
+core::usize PhysicsWorld::joint_count() const noexcept {
+    return impl_ ? static_cast<core::usize>(impl_->alive_joint_count) : 0u;
+}
+
 CharHandle PhysicsWorld::add_character(core::Vec3 pos, core::f32 radius, core::f32 half_height,
                                        core::f32 mass) noexcept {
     if (!impl_ || !impl_->initialized || !finite_vec3(pos) ||
@@ -2709,8 +4343,17 @@ bool PhysicsWorld::remove_body(BodyHandle h) noexcept {
         return false;
     }
 
-    // Emit deterministic Separate contact events for any active persistent contacts involving this body
-    // and purge stale entries so downstream listeners never stay stuck in an active contact state.
+    // 1. Automatically detach and remove any incident joints BEFORE destroying the Jolt body
+    //    so Jolt constraints never hold a dangling Body* pointer (zero UAF).
+    if (!tb->attached_joints.empty()) {
+        const std::vector<core::u32> incident = tb->attached_joints;
+        for (core::u32 jslot : incident) {
+            (void)impl_->remove_joint_by_slot(jslot);
+        }
+    }
+
+    // 2. Emit deterministic Separate contact events for any active persistent contacts involving this body
+    //    and purge stale entries so downstream listeners never stay stuck in an active contact state.
     if (!impl_->active_contacts.empty()) {
         std::vector<PhysicsContactEvent> emitted;
         for (auto it = impl_->active_contacts.begin(); it != impl_->active_contacts.end(); ) {
@@ -2746,7 +4389,27 @@ bool PhysicsWorld::remove_body(BodyHandle h) noexcept {
         }
     }
 
-    if (tb->is_static != 0u) {
+    // 3. Emit deterministic SensorEventKind::Exit for any active sensor overlaps involving this body.
+    if (!impl_->active_sensors.empty()) {
+        bool emitted_any = false;
+        for (auto it = impl_->active_sensors.begin(); it != impl_->active_sensors.end(); ) {
+            if (it->first.sensor_slot == h.index || it->first.other_slot == h.index) {
+                SensorEvent ex = it->second;
+                ex.kind = SensorEventKind::Exit;
+                impl_->pending_sensor_exits.push_back(ex);
+                impl_->step_sensor_events.push_back(ex);
+                emitted_any = true;
+                it = impl_->active_sensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (emitted_any) {
+            std::sort(impl_->step_sensor_events.begin(), impl_->step_sensor_events.end(), Impl::sensor_event_less);
+        }
+    }
+
+    if (tb->is_static != 0u && tb->is_sensor == 0u) {
         impl_->unmirror_static_body_from_visual(h.index);
     }
 
@@ -2763,11 +4426,14 @@ bool PhysicsWorld::remove_body(BodyHandle h) noexcept {
         impl_->jolt_index_to_tracked[jidx] = 0xFFFFFFFFu;
     }
     if (impl_->layer_a_tracked_count > 0u) --impl_->layer_a_tracked_count;
-    tb->alive = false;
+    tb->alive         = false;
+    tb->is_sensor     = 0u;
+    tb->convex_radius = 0.0f;
     tb->mesh_verts.clear();
     tb->mesh_indices.clear();
     tb->hull_points.clear();
     tb->hf_samples.clear();
+    tb->attached_joints.clear();
     impl_->free_body_slots.push_back(h.index);
     impl_->topology_dirty       = true;
     impl_->topology_bytes_dirty = true;
@@ -2902,6 +4568,83 @@ bool PhysicsWorld::try_set_body_linear_velocity(BodyHandle h, core::Vec3 vel) no
 
 void PhysicsWorld::set_body_linear_velocity(BodyHandle h, core::Vec3 vel) noexcept {
     (void)try_set_body_linear_velocity(h, vel);
+}
+
+bool PhysicsWorld::try_set_angular_velocity(BodyHandle h, core::Vec3 ang_vel) noexcept {
+    if (!finite_vec3(ang_vel)) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    if (h.is_visual_layer_b()) {
+        const TrackedBodyB* tb = impl_->resolve_body_b(h);
+        if (!tb) {
+            ++impl_->invalid_handle_ops;
+            return false;
+        }
+        impl_->visual->system.GetBodyInterface().SetAngularVelocity(tb->jolt_id, to_jph(ang_vel));
+        return true;
+    }
+    const TrackedBody* tb = impl_->resolve_body_a(h);
+    if (!tb) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    if (tb->is_static != 0u) return false;
+    impl_->system.GetBodyInterface().SetAngularVelocity(tb->jolt_id, to_jph(ang_vel));
+    return true;
+}
+
+bool PhysicsWorld::set_angular_velocity(BodyHandle h, core::Vec3 ang_vel) noexcept {
+    return try_set_angular_velocity(h, ang_vel);
+}
+
+bool PhysicsWorld::try_get_angular_velocity(BodyHandle h, core::Vec3& out) const noexcept {
+    if (h.is_visual_layer_b()) {
+        const TrackedBodyB* tb = impl_->resolve_body_b(h);
+        if (!tb) {
+            ++impl_->invalid_handle_ops;
+            return false;
+        }
+        out = from_jph(impl_->visual->system.GetBodyInterface().GetAngularVelocity(tb->jolt_id));
+        return true;
+    }
+    const TrackedBody* tb = impl_->resolve_body_a(h);
+    if (!tb) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    out = from_jph(impl_->system.GetBodyInterface().GetAngularVelocity(tb->jolt_id));
+    return true;
+}
+
+core::Vec3 PhysicsWorld::get_angular_velocity(BodyHandle h) const noexcept {
+    core::Vec3 out{};
+    (void)try_get_angular_velocity(h, out);
+    return out;
+}
+
+bool PhysicsWorld::try_is_body_sensor(BodyHandle h, bool& out) const noexcept {
+    if (h.is_visual_layer_b()) {
+        if (!impl_->resolve_body_b(h)) {
+            ++impl_->invalid_handle_ops;
+            return false;
+        }
+        out = false;
+        return true;
+    }
+    const TrackedBody* tb = impl_->resolve_body_a(h);
+    if (!tb) {
+        ++impl_->invalid_handle_ops;
+        return false;
+    }
+    out = (tb->is_sensor != 0u);
+    return true;
+}
+
+bool PhysicsWorld::is_body_sensor(BodyHandle h) const noexcept {
+    bool out = false;
+    (void)try_is_body_sensor(h, out);
+    return out;
 }
 
 bool PhysicsWorld::try_get_body_transform(BodyHandle h, BodyTransform& out) const noexcept {
@@ -3131,6 +4874,48 @@ core::u64 PhysicsWorld::compute_contact_events_hash() const noexcept {
         w.write_f32(ev.effective_radius);
     }
     return core::xxh3_64(buf.data(), buf.size(), 0x434F4E5441435438ULL);
+}
+
+core::usize PhysicsWorld::poll_sensor_events(SensorEvent* out_events, core::usize max_events) noexcept {
+    if (out_events == nullptr || max_events == 0u || impl_->step_sensor_events.empty()) {
+        return 0u;
+    }
+    const core::usize n = std::min(impl_->step_sensor_events.size(), max_events);
+    for (core::usize i = 0u; i < n; ++i) {
+        out_events[i] = impl_->step_sensor_events[i];
+        if (!impl_->pending_sensor_exits.empty() && out_events[i].kind == SensorEventKind::Exit) {
+            auto it = std::find_if(impl_->pending_sensor_exits.begin(),
+                                   impl_->pending_sensor_exits.end(),
+                                   [&](const SensorEvent& p) noexcept {
+                                       return p.sensor.index == out_events[i].sensor.index &&
+                                              p.sensor.generation == out_events[i].sensor.generation &&
+                                              p.other.index == out_events[i].other.index &&
+                                              p.other.generation == out_events[i].other.generation &&
+                                              p.sub_shape_key == out_events[i].sub_shape_key;
+                                   });
+            if (it != impl_->pending_sensor_exits.end()) {
+                impl_->pending_sensor_exits.erase(it);
+            }
+        }
+    }
+    impl_->step_sensor_events.erase(impl_->step_sensor_events.begin(),
+                                    impl_->step_sensor_events.begin() + static_cast<std::ptrdiff_t>(n));
+    return n;
+}
+
+std::span<const SensorEvent> PhysicsWorld::sensor_events() const noexcept {
+    return std::span<const SensorEvent>(impl_->step_sensor_events.data(), impl_->step_sensor_events.size());
+}
+
+core::u64 PhysicsWorld::compute_sensor_events_hash() const noexcept {
+    std::vector<core::u8> buf;
+    buf.reserve(impl_->step_sensor_events.size() * kSensorEventWireBytes + 8u);
+    core::LeWriter w(buf);
+    w.write_u64(static_cast<core::u64>(impl_->step_sensor_events.size()));
+    for (const auto& ev : impl_->step_sensor_events) {
+        Impl::write_sensor_event(w, ev);
+    }
+    return core::xxh3_64(buf.data(), buf.size(), 0x53454E534F524556ULL);
 }
 
 core::usize PhysicsWorld::query_vertical_support_hits(core::f32 x, core::f32 z,
@@ -3450,6 +5235,7 @@ bool PhysicsWorld::try_step(core::f32 dt, core::u32* out_error_bits) noexcept {
     if (out_error_bits != nullptr) *out_error_bits = err_bits;
 
     impl_->finalize_contact_ring();
+    impl_->finalize_sensor_events();
     if (err_bits != StepErrorBits::kNone) {
         return false;
     }
@@ -3551,12 +5337,18 @@ bool PhysicsWorld::save_snapshot(PhysicsSnapshot& out, const NavWorld* nav) cons
     }
     const core::usize nav_len = out.bytes.size() - nav_start;
 
+    const bool use_v5 = impl_->has_v5_primitives();
+    const core::u32 snap_version = use_v5 ? kPhysicsSnapVersionV5 : kPhysicsSnapVersion;
+
     const core::usize topo_start = out.bytes.size();
     if (!impl_->cached_topology_bytes.empty()) {
         core::LeWriter tw(out.bytes);
         tw.write_bytes(impl_->cached_topology_bytes.data(), impl_->cached_topology_bytes.size());
     }
     impl_->append_contact_extension(out.bytes);
+    if (use_v5) {
+        impl_->append_v5_extension(out.bytes);
+    }
     const core::usize topo_len = out.bytes.size() - topo_start;
 
     const core::usize payload_len   = out.bytes.size() - kPhysHeaderBytes;
@@ -3571,7 +5363,7 @@ bool PhysicsWorld::save_snapshot(PhysicsSnapshot& out, const NavWorld* nav) cons
     hdr.reserve(kPhysHeaderBytes);
     core::LeWriter hw(hdr);
     hw.write_u32(kPhysicsSnapMagic);
-    hw.write_u32(kPhysicsSnapVersion);
+    hw.write_u32(snap_version);
     hw.write_u64(impl_->tick);
     hw.write_u32(la_body_cnt);
     hw.write_u32(char_cnt);
@@ -3595,7 +5387,7 @@ bool PhysicsWorld::save_snapshot(PhysicsSnapshot& out, const NavWorld* nav) cons
     out.navmesh_hash_64 = navmesh_hash_64;
     out.xxh3_hash       = payload_xxh3;
     out.fnv1a_hash      = payload_fnv1a;
-    out.schema_version  = kPhysicsSnapVersion;
+    out.schema_version  = snap_version;
     out.nav_agent_count = nav_agents;
     return true;
 }
@@ -3623,7 +5415,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
     }
 
     // 1. O(1) Header, Integrity, and NavMesh Fingerprint Pre-flight Validation
-    if (magic != kPhysicsSnapMagic || version != kPhysicsSnapVersion) return false;
+    if (magic != kPhysicsSnapMagic ||
+        (version != kPhysicsSnapVersion && version != kPhysicsSnapVersionV5)) {
+        return false;
+    }
     if (total_len != in.bytes.size()) return false;
     const core::usize payload_len = in.bytes.size() - kPhysHeaderBytes;
     if (static_cast<core::usize>(jolt_len) + static_cast<core::usize>(char_len) +
@@ -3668,7 +5463,9 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         if (!nav->validate_snapshot_bytes(nav_ptr, nav_len)) return false;
     }
 
+    const core::u32 current_snap_ver = impl_->has_v5_primitives() ? kPhysicsSnapVersionV5 : kPhysicsSnapVersion;
     const bool same_topology =
+        (version == current_snap_ver) &&
         (la_body_cnt == impl_->count_layer_a_tracked_bodies()) &&
         (char_cnt == impl_->count_alive_chars()) &&
         (topo_hash == compute_topology_hash());
@@ -3677,16 +5474,23 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
     std::map<Impl::ActiveContactKey, PhysicsContactEvent> staged_active_contacts;
     std::vector<PhysicsContactEvent> staged_pending_seps;
     Impl::StagedContactRing staged_contact_ring;
+    std::vector<Impl::StagedJointMotor> staged_joint_motors;
+    std::map<Impl::ActiveSensorKey, SensorEvent> staged_active_sensors;
+    std::vector<SensorEvent> staged_pending_sensor_exits;
     const bool use_same_topology_fast_path =
         same_topology &&
-        impl_->parse_same_topology_state(topo_ptr, topo_len, staged_meta,
+        impl_->parse_same_topology_state(version, topo_ptr, topo_len, staged_meta,
                                          staged_active_contacts, staged_pending_seps,
-                                         staged_contact_ring);
+                                         staged_contact_ring,
+                                         staged_joint_motors, staged_active_sensors,
+                                         staged_pending_sensor_exits);
 
     if (!use_same_topology_fast_path) {
         if (!allow_topology_rebuild || topo_len == 0u) return false;
 
-        // Atomic dynamic topology rebuild into a brand-new Impl (0 bits mutated on impl_ if anything fails)
+        // Phase 1: Parse full topology + optional AECT + v5 AEP5 trailer BEFORE constructing Jolt bodies
+        // (0 bits mutated on impl_ if anything fails; v5 per-body flags like is_sensor / convex_radius
+        //  are merged onto parsed_bodies before Jolt shape/body construction).
         core::LeReader tr(topo_ptr, topo_len);
         core::u32 saved_next_gen = 1u, saved_next_jolt_idx = 0u, jolt_free_cnt = 0u, jolt_seq_cnt = 0u;
         core::u32 free_b_cnt = 0u, free_c_cnt = 0u, body_slots = 0u;
@@ -3722,6 +5526,176 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         if (!tr.read_u32(body_slots)) return false;
         if (body_slots > impl_->cfg.max_bodies * 2u) return false;
 
+        std::vector<TrackedBody> parsed_bodies;
+        std::vector<core::u32>   parsed_jolt_ids(body_slots, 0u);
+        parsed_bodies.reserve(body_slots);
+        for (core::u32 bi_idx = 0u; bi_idx < body_slots; ++bi_idx) {
+            core::u8 alive_u8 = 0u;
+            core::u32 gen = 0u;
+            if (!tr.read_u8(alive_u8) || !tr.read_u32(gen)) return false;
+            if (alive_u8 == 0u) {
+                TrackedBody dead{};
+                dead.alive      = false;
+                dead.generation = gen;
+                parsed_bodies.push_back(std::move(dead));
+                continue;
+            }
+
+            TrackedBody tb{};
+            core::u32 jolt_id_raw = 0u;
+            tb.alive      = true;
+            tb.generation = gen;
+            if (!tr.read_u32(jolt_id_raw) ||
+                !tr.read_u16(tb.layer) || !tr.read_u8(tb.is_kinematic) || !tr.read_u8(tb.is_static) ||
+                !tr.read_u8(tb.shape_kind) ||
+                !tr.read_f32(tb.dim0) || !tr.read_f32(tb.dim1) || !tr.read_f32(tb.dim2) ||
+                !tr.read_f32(tb.mass) || !tr.read_f32(tb.friction) || !tr.read_f32(tb.restitution) ||
+                !tr.read_f32(tb.linear_damping) || !tr.read_f32(tb.angular_damping) ||
+                !tr.read_f32(tb.characteristic_radius) ||
+                !tr.read_u32(tb.entity_id) || !tr.read_u16(tb.material_id) ||
+                !tr.read_u64(tb.user_id) || !tr.read_u64(tb.shape_hash) ||
+                !tr.read_f32(tb.static_pos.x) || !tr.read_f32(tb.static_pos.y) || !tr.read_f32(tb.static_pos.z) ||
+                !tr.read_f32(tb.static_rot.x) || !tr.read_f32(tb.static_rot.y) ||
+                !tr.read_f32(tb.static_rot.z) || !tr.read_f32(tb.static_rot.w)) {
+                return false;
+            }
+            if (!ObjectLayers::is_layer_a(tb.layer)) return false;
+            if (!core::is_finite_f32(tb.friction) || tb.friction < 0.0f ||
+                !core::is_finite_f32(tb.restitution) || tb.restitution < 0.0f ||
+                !core::is_finite_f32(tb.linear_damping) || tb.linear_damping < 0.0f ||
+                !core::is_finite_f32(tb.angular_damping) || tb.angular_damping < 0.0f ||
+                !core::is_finite_f32(tb.characteristic_radius)) {
+                return false;
+            }
+            parsed_jolt_ids[bi_idx] = jolt_id_raw;
+
+            if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Mesh)) {
+                core::u32 vc = 0u, ic = 0u;
+                if (!tr.read_u32(vc) || vc < 3u) return false;
+                if (static_cast<core::u64>(vc) * 12u > tr.remaining()) return false;
+                tb.mesh_verts.resize(vc);
+                for (core::u32 k = 0u; k < vc; ++k) {
+                    if (!tr.read_f32(tb.mesh_verts[k].x) || !tr.read_f32(tb.mesh_verts[k].y) || !tr.read_f32(tb.mesh_verts[k].z)) {
+                        return false;
+                    }
+                }
+                if (!tr.read_u32(ic) || ic < 3u || (ic % 3u) != 0u) return false;
+                if (static_cast<core::u64>(ic) * 4u > tr.remaining()) return false;
+                tb.mesh_indices.resize(ic);
+                for (core::u32 k = 0u; k < ic; ++k) {
+                    if (!tr.read_u32(tb.mesh_indices[k]) || tb.mesh_indices[k] >= vc) return false;
+                }
+            } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull)) {
+                core::u32 pc = 0u;
+                if (!tr.read_u32(pc) || pc < 4u) return false;
+                if (static_cast<core::u64>(pc) * 12u > tr.remaining()) return false;
+                tb.hull_points.resize(pc);
+                for (core::u32 k = 0u; k < pc; ++k) {
+                    if (!tr.read_f32(tb.hull_points[k].x) || !tr.read_f32(tb.hull_points[k].y) || !tr.read_f32(tb.hull_points[k].z)) {
+                        return false;
+                    }
+                }
+            } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::HeightField)) {
+                core::u32 sc = 0u;
+                if (!tr.read_u32(tb.hf_grid_w) || !tr.read_u32(tb.hf_grid_h) ||
+                    !tr.read_f32(tb.hf_scale.x) || !tr.read_f32(tb.hf_scale.y) || !tr.read_f32(tb.hf_scale.z) ||
+                    !tr.read_f32(tb.hf_offset.x) || !tr.read_f32(tb.hf_offset.y) || !tr.read_f32(tb.hf_offset.z) ||
+                    !tr.read_u32(sc)) {
+                    return false;
+                }
+                if (tb.hf_grid_w < 2u || tb.hf_grid_h < 2u ||
+                    sc != static_cast<core::u64>(tb.hf_grid_w) * tb.hf_grid_h ||
+                    static_cast<core::u64>(sc) * 4u > tr.remaining()) {
+                    return false;
+                }
+                tb.hf_samples.resize(sc);
+                for (core::u32 k = 0u; k < sc; ++k) {
+                    if (!tr.read_f32(tb.hf_samples[k])) return false;
+                }
+            } else if (tb.shape_kind != static_cast<core::u8>(TrackedShapeKind::Box) &&
+                       tb.shape_kind != static_cast<core::u8>(TrackedShapeKind::Sphere) &&
+                       tb.shape_kind != static_cast<core::u8>(TrackedShapeKind::Capsule)) {
+                return false;
+            }
+            parsed_bodies.push_back(std::move(tb));
+        }
+
+        core::u32 char_slots = 0u;
+        if (!tr.read_u32(char_slots)) return false;
+        if (static_cast<uint64_t>(char_slots) > static_cast<uint64_t>(impl_->cfg.max_bodies) * 2ULL) return false;
+        struct ParsedCharSpec {
+            bool      alive       = false;
+            core::u32 generation  = 0u;
+            core::f32 radius      = 0.0f;
+            core::f32 half_height = 0.0f;
+            core::f32 max_slope   = 0.0f;
+            core::f32 mass        = 0.0f;
+        };
+        std::vector<ParsedCharSpec> parsed_chars(char_slots);
+        for (core::u32 ci = 0u; ci < char_slots; ++ci) {
+            core::u8 alive_u8 = 0u;
+            core::u32 gen = 0u;
+            if (!tr.read_u8(alive_u8) || !tr.read_u32(gen)) return false;
+            parsed_chars[ci].alive      = (alive_u8 != 0u);
+            parsed_chars[ci].generation = gen;
+            if (alive_u8 == 0u) continue;
+            if (!tr.read_f32(parsed_chars[ci].radius) || !tr.read_f32(parsed_chars[ci].half_height) ||
+                !tr.read_f32(parsed_chars[ci].max_slope) || !tr.read_f32(parsed_chars[ci].mass)) {
+                return false;
+            }
+        }
+
+        std::map<Impl::ActiveContactKey, PhysicsContactEvent> rb_active_contacts;
+        std::vector<PhysicsContactEvent> rb_pending_seps;
+        Impl::StagedContactRing rb_contact_ring;
+        Impl::StagedV5Extension staged_v5{};
+        if (!Impl::read_topo_extensions(tr, version, impl_->cfg.max_bodies, parsed_bodies,
+                                        rb_active_contacts, rb_pending_seps, rb_contact_ring, staged_v5)) {
+            return false;
+        }
+
+        std::vector<core::u8> has_v5_body_meta(body_slots, 0u);
+        if (version == kPhysicsSnapVersionV5) {
+            for (const auto& bm : staged_v5.body_meta) {
+                if (has_v5_body_meta[bm.slot_idx] != 0u) return false;
+                has_v5_body_meta[bm.slot_idx] = 1u;
+                parsed_bodies[bm.slot_idx].is_sensor     = bm.is_sensor;
+                parsed_bodies[bm.slot_idx].convex_radius = bm.convex_radius;
+            }
+            // Validate every sensor/capsule/dynamic-hull body has consistent v5 metadata & layer
+            for (core::u32 bi_idx = 0u; bi_idx < body_slots; ++bi_idx) {
+                const auto& tb = parsed_bodies[bi_idx];
+                if (!tb.alive) continue;
+                if ((tb.is_sensor != 0u) != (tb.layer == ObjectLayers::kGameplaySensor)) return false;
+                if (Impl::body_requires_v5_meta(tb) != (has_v5_body_meta[bi_idx] != 0u)) return false;
+            }
+            // Validate joints refer to non-sensor, non-(static+static) bodies with matching generations
+            for (const auto& tj : staged_v5.joints) {
+                if (!tj.alive) continue;
+                const TrackedBody& ba = parsed_bodies[tj.body_a_slot];
+                const TrackedBody& bb = parsed_bodies[tj.body_b_slot];
+                if (ba.is_sensor != 0u || bb.is_sensor != 0u) return false;
+                if (ba.is_static != 0u && bb.is_static != 0u) return false;
+                if (tj.desc.body_a.index != tj.body_a_slot || tj.desc.body_a.generation != ba.generation ||
+                    tj.desc.body_b.index != tj.body_b_slot || tj.desc.body_b.generation != bb.generation) {
+                    return false;
+                }
+            }
+            for (const auto& kv : staged_v5.active_sensors) {
+                if (parsed_bodies[kv.second.sensor.index].is_sensor == 0u) return false;
+            }
+        } else {
+            for (const auto& tb : parsed_bodies) {
+                if (!tb.alive) continue;
+                if (tb.layer == ObjectLayers::kGameplaySensor ||
+                    tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Capsule) ||
+                    (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull) && tb.is_static == 0u)) {
+                    return false;
+                }
+            }
+        }
+
+        // Phase 2: Construct brand-new Impl, bodies, characters, and canonical-order joints
         auto new_impl = std::make_unique<Impl>();
         new_impl->cfg                  = impl_->cfg;
         new_impl->bound_navmesh_hash   = impl_->bound_navmesh_hash;
@@ -3755,41 +5729,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         JPH::BodyInterface& bi = new_impl->system.GetBodyInterface();
 
         for (core::u32 bi_idx = 0u; bi_idx < body_slots; ++bi_idx) {
-            core::u8 alive_u8 = 0u;
-            core::u32 gen = 0u;
-            if (!tr.read_u8(alive_u8) || !tr.read_u32(gen)) return false;
-            if (alive_u8 == 0u) {
-                TrackedBody dead{};
-                dead.alive      = false;
-                dead.generation = gen;
-                new_impl->bodies.push_back(std::move(dead));
+            TrackedBody& tb = parsed_bodies[bi_idx];
+            if (!tb.alive) {
+                new_impl->bodies.push_back(std::move(tb));
                 continue;
-            }
-
-            TrackedBody tb{};
-            core::u32 jolt_id_raw = 0u;
-            tb.alive      = true;
-            tb.generation = gen;
-            if (!tr.read_u32(jolt_id_raw) ||
-                !tr.read_u16(tb.layer) || !tr.read_u8(tb.is_kinematic) || !tr.read_u8(tb.is_static) ||
-                !tr.read_u8(tb.shape_kind) ||
-                !tr.read_f32(tb.dim0) || !tr.read_f32(tb.dim1) || !tr.read_f32(tb.dim2) ||
-                !tr.read_f32(tb.mass) || !tr.read_f32(tb.friction) || !tr.read_f32(tb.restitution) ||
-                !tr.read_f32(tb.linear_damping) || !tr.read_f32(tb.angular_damping) ||
-                !tr.read_f32(tb.characteristic_radius) ||
-                !tr.read_u32(tb.entity_id) || !tr.read_u16(tb.material_id) ||
-                !tr.read_u64(tb.user_id) || !tr.read_u64(tb.shape_hash) ||
-                !tr.read_f32(tb.static_pos.x) || !tr.read_f32(tb.static_pos.y) || !tr.read_f32(tb.static_pos.z) ||
-                !tr.read_f32(tb.static_rot.x) || !tr.read_f32(tb.static_rot.y) ||
-                !tr.read_f32(tb.static_rot.z) || !tr.read_f32(tb.static_rot.w)) {
-                return false;
-            }
-            if (!core::is_finite_f32(tb.friction) || tb.friction < 0.0f ||
-                !core::is_finite_f32(tb.restitution) || tb.restitution < 0.0f ||
-                !core::is_finite_f32(tb.linear_damping) || tb.linear_damping < 0.0f ||
-                !core::is_finite_f32(tb.angular_damping) || tb.angular_damping < 0.0f ||
-                !core::is_finite_f32(tb.characteristic_radius)) {
-                return false;
             }
 
             JPH::ShapeRefC shape;
@@ -3811,32 +5754,31 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 auto sr = scfg.Create();
                 if (sr.HasError()) return false;
                 shape = sr.Get();
+            } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Capsule)) {
+                if (!core::is_finite_f32(tb.dim0) || tb.dim0 <= 0.0f ||
+                    !core::is_finite_f32(tb.dim1) || tb.dim1 <= 0.0f) {
+                    return false;
+                }
+                JPH::CapsuleShapeSettings scfg(tb.dim1, tb.dim0);
+                scfg.SetEmbedded();
+                auto sr = scfg.Create();
+                if (sr.HasError()) return false;
+                shape = sr.Get();
             } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Mesh)) {
-                core::u32 vc = 0u, ic = 0u;
-                if (!tr.read_u32(vc) || vc < 3u) return false;
-                if (static_cast<core::u64>(vc) * 12u > tr.remaining()) return false;
-                tb.mesh_verts.resize(vc);
-                JPH::VertexList jv;
-                jv.reserve(vc);
-                for (core::u32 k = 0u; k < vc; ++k) {
-                    if (!tr.read_f32(tb.mesh_verts[k].x) || !tr.read_f32(tb.mesh_verts[k].y) || !tr.read_f32(tb.mesh_verts[k].z)) {
-                        return false;
-                    }
-                    jv.push_back(JPH::Float3(tb.mesh_verts[k].x, tb.mesh_verts[k].y, tb.mesh_verts[k].z));
-                }
-                if (!tr.read_u32(ic) || ic < 3u || (ic % 3u) != 0u) return false;
-                if (static_cast<core::u64>(ic) * 4u > tr.remaining()) return false;
-                tb.mesh_indices.resize(ic);
-                JPH::IndexedTriangleList jt;
-                jt.reserve(ic / 3u);
-                for (core::u32 k = 0u; k < ic; ++k) {
-                    if (!tr.read_u32(tb.mesh_indices[k]) || tb.mesh_indices[k] >= vc) return false;
-                }
+                const core::u32 vc = static_cast<core::u32>(tb.mesh_verts.size());
+                const core::u32 ic = static_cast<core::u32>(tb.mesh_indices.size());
                 core::u64 recomputed = 0u;
                 if (!Impl::recompute_mesh_shape_hash(tb.mesh_verts, tb.mesh_indices, recomputed) ||
                     recomputed != tb.shape_hash) {
                     return false;
                 }
+                JPH::VertexList jv;
+                jv.reserve(vc);
+                for (core::u32 k = 0u; k < vc; ++k) {
+                    jv.push_back(JPH::Float3(tb.mesh_verts[k].x, tb.mesh_verts[k].y, tb.mesh_verts[k].z));
+                }
+                JPH::IndexedTriangleList jt;
+                jt.reserve(ic / 3u);
                 for (core::u32 t = 0u; t < ic / 3u; ++t) {
                     jt.push_back(JPH::IndexedTriangle(
                         tb.mesh_indices[t * 3u + 0u], tb.mesh_indices[t * 3u + 1u], tb.mesh_indices[t * 3u + 2u],
@@ -3849,52 +5791,35 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 if (sr.HasError()) return false;
                 shape = sr.Get();
             } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull)) {
-                core::u32 pc = 0u;
-                if (!tr.read_u32(pc) || pc < 4u) return false;
-                if (static_cast<core::u64>(pc) * 12u > tr.remaining()) return false;
-                tb.hull_points.resize(pc);
+                const core::u32 pc = static_cast<core::u32>(tb.hull_points.size());
                 JPH::Array<JPH::Vec3> jp;
                 jp.reserve(pc);
                 core::Vec3 mn{ 1e30f,  1e30f,  1e30f};
                 core::Vec3 mx{-1e30f, -1e30f, -1e30f};
                 for (core::u32 k = 0u; k < pc; ++k) {
-                    if (!tr.read_f32(tb.hull_points[k].x) || !tr.read_f32(tb.hull_points[k].y) || !tr.read_f32(tb.hull_points[k].z)) {
-                        return false;
-                    }
                     const auto& p = tb.hull_points[k];
                     jp.push_back(JPH::Vec3(p.x, p.y, p.z));
                     mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
                     mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
                 }
                 core::u64 recomputed = 0u;
-                if (!Impl::recompute_hull_shape_hash(tb.hull_points, recomputed) ||
-                    recomputed != tb.shape_hash) {
+                const bool is_v5_hull = (has_v5_body_meta[bi_idx] != 0u);
+                const bool hash_ok = is_v5_hull
+                    ? Impl::recompute_v5_hull_shape_hash(tb.hull_points, tb.convex_radius, recomputed)
+                    : Impl::recompute_hull_shape_hash(tb.hull_points, recomputed);
+                if (!hash_ok || recomputed != tb.shape_hash) {
                     return false;
                 }
                 const core::f32 min_ext = std::min(mx.x - mn.x, std::min(mx.y - mn.y, mx.z - mn.z));
-                const core::f32 convex_radius = std::max(0.001f, std::min(JPH::cDefaultConvexRadius, 0.25f * min_ext));
+                const core::f32 convex_radius = is_v5_hull
+                    ? tb.convex_radius
+                    : std::max(0.001f, std::min(JPH::cDefaultConvexRadius, 0.25f * min_ext));
                 JPH::ConvexHullShapeSettings hcfg(jp, convex_radius);
                 hcfg.SetEmbedded();
                 auto sr = hcfg.Create();
                 if (sr.HasError()) return false;
                 shape = sr.Get();
             } else if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::HeightField)) {
-                core::u32 sc = 0u;
-                if (!tr.read_u32(tb.hf_grid_w) || !tr.read_u32(tb.hf_grid_h) ||
-                    !tr.read_f32(tb.hf_scale.x) || !tr.read_f32(tb.hf_scale.y) || !tr.read_f32(tb.hf_scale.z) ||
-                    !tr.read_f32(tb.hf_offset.x) || !tr.read_f32(tb.hf_offset.y) || !tr.read_f32(tb.hf_offset.z) ||
-                    !tr.read_u32(sc)) {
-                    return false;
-                }
-                if (tb.hf_grid_w < 2u || tb.hf_grid_h < 2u ||
-                    sc != static_cast<core::u64>(tb.hf_grid_w) * tb.hf_grid_h ||
-                    static_cast<core::u64>(sc) * 4u > tr.remaining()) {
-                    return false;
-                }
-                tb.hf_samples.resize(sc);
-                for (core::u32 k = 0u; k < sc; ++k) {
-                    if (!tr.read_f32(tb.hf_samples[k])) return false;
-                }
                 core::u64 recomputed = 0u;
                 if (!Impl::recompute_heightfield_shape_hash(tb.hf_grid_w, tb.hf_grid_h,
                                                             tb.hf_scale, tb.hf_offset,
@@ -3929,9 +5854,13 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 : ((tb.is_kinematic != 0u) ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic);
             tb.gravity_factor = (tb.is_static != 0u) ? 0.0f : 1.0f;
             JPH::BodyCreationSettings bcs(shape, init_pos, init_rot, mtype, tb.layer);
+            bcs.mIsSensor    = (tb.is_sensor != 0u);
             bcs.mFriction    = tb.friction;
             bcs.mRestitution = tb.restitution;
             bcs.mUserData    = tb.user_id;
+            if (mtype == JPH::EMotionType::Kinematic && tb.is_sensor != 0u) {
+                bcs.mCollideKinematicVsNonDynamic = true;
+            }
             if (mtype == JPH::EMotionType::Dynamic) {
                 bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
                 bcs.mMassPropertiesOverride.mMass = tb.mass;
@@ -3940,7 +5869,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 bcs.mGravityFactor                = tb.gravity_factor;
             }
 
-            JPH::Body* body = bi.CreateBodyWithID(JPH::BodyID(jolt_id_raw), bcs);
+            JPH::Body* body = bi.CreateBodyWithID(JPH::BodyID(parsed_jolt_ids[bi_idx]), bcs);
             if (!body) return false;
             bi.AddBody(body->GetID(), (mtype == JPH::EMotionType::Static) ? JPH::EActivation::DontActivate
                                                                           : JPH::EActivation::Activate);
@@ -3956,68 +5885,129 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
             (void)new_impl->register_tracked_body_sequential(tb);
         }
 
-        core::u32 char_slots = 0u;
-        if (!tr.read_u32(char_slots)) return false;
-        if (static_cast<uint64_t>(char_slots) > static_cast<uint64_t>(impl_->cfg.max_bodies) * 2ULL) return false;
         new_impl->chars.reserve(char_slots);
         for (core::u32 ci = 0u; ci < char_slots; ++ci) {
-            core::u8 alive_u8 = 0u;
-            core::u32 gen = 0u;
-            if (!tr.read_u8(alive_u8) || !tr.read_u32(gen)) return false;
-            if (alive_u8 == 0u) {
+            const auto& pc = parsed_chars[ci];
+            if (!pc.alive) {
                 TrackedChar dead{};
                 dead.alive      = false;
-                dead.generation = gen;
+                dead.generation = pc.generation;
                 new_impl->chars.push_back(std::move(dead));
                 continue;
             }
-            core::f32 rad = 0.0f, hh = 0.0f, msl = 0.0f, cmass = 0.0f;
-            if (!tr.read_f32(rad) || !tr.read_f32(hh) || !tr.read_f32(msl) || !tr.read_f32(cmass)) {
-                return false;
-            }
             JPH::CharacterVirtualSettings cv_cfg;
-            cv_cfg.mShape            = new JPH::CapsuleShape(hh, rad);
-            cv_cfg.mMass             = cmass;
+            cv_cfg.mShape            = new JPH::CapsuleShape(pc.half_height, pc.radius);
+            cv_cfg.mMass             = pc.mass;
             cv_cfg.mMaxStrength      = 100.0f;
-            cv_cfg.mMaxSlopeAngle    = msl;
+            cv_cfg.mMaxSlopeAngle    = pc.max_slope;
             cv_cfg.mBackFaceMode     = JPH::EBackFaceMode::CollideWithBackFaces;
-            cv_cfg.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -rad);
+            cv_cfg.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -pc.radius);
             JPH::Ref<JPH::CharacterVirtual> cv = new JPH::CharacterVirtual(
                 &cv_cfg, JPH::RVec3::sZero(), JPH::Quat::sIdentity(), 0, &new_impl->system);
-            new_impl->chars.push_back(TrackedChar{cv, {0.0f, 0.0f, 0.0f}, gen, rad, hh, msl, cmass, true});
+            new_impl->chars.push_back(TrackedChar{cv, {0.0f, 0.0f, 0.0f}, pc.generation,
+                                                  pc.radius, pc.half_height, pc.max_slope, pc.mass, true});
         }
 
-        std::map<Impl::ActiveContactKey, PhysicsContactEvent> rb_active_contacts;
-        std::vector<PhysicsContactEvent> rb_pending_seps;
-        Impl::StagedContactRing rb_contact_ring;
-        if (!Impl::read_optional_contact_extension(tr, new_impl->bodies,
-                                                   rb_active_contacts, rb_pending_seps,
-                                                   rb_contact_ring)) {
-            return false;
+        // Rebuild joints in canonical creation_seq ASC order (restoring exact Jolt ConstraintManager order
+        // and WorldSpace local-anchor frames from each joint's creation-time body poses before Jolt RestoreState).
+        if (version == kPhysicsSnapVersionV5) {
+            new_impl->next_joint_seq   = staged_v5.next_joint_seq;
+            new_impl->free_joint_slots = std::move(staged_v5.free_joint_slots);
+            new_impl->joints           = std::move(staged_v5.joints);
+
+            std::vector<core::u32> sorted_live_j;
+            sorted_live_j.reserve(new_impl->joints.size());
+            for (core::u32 j = 0u; j < new_impl->joints.size(); ++j) {
+                if (new_impl->joints[j].alive) sorted_live_j.push_back(j);
+            }
+            std::sort(sorted_live_j.begin(), sorted_live_j.end(), [&](core::u32 a, core::u32 b) noexcept {
+                return new_impl->joints[a].creation_seq < new_impl->joints[b].creation_seq;
+            });
+
+            auto& lock_iface = new_impl->system.GetBodyLockInterfaceNoLock();
+            new_impl->active_joint_order.reserve(sorted_live_j.size());
+            for (core::u32 jslot : sorted_live_j) {
+                TrackedJoint& tj = new_impl->joints[jslot];
+                TrackedBody&  ta = new_impl->bodies[tj.body_a_slot];
+                TrackedBody&  tb = new_impl->bodies[tj.body_b_slot];
+
+                JPH::Quat qa, qb;
+                if (!try_to_jph_quat(tj.body_a_join_rot, qa) || !try_to_jph_quat(tj.body_b_join_rot, qb)) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
+                if (ta.is_static == 0u) {
+                    bi.SetPositionAndRotation(
+                        ta.jolt_id,
+                        JPH::RVec3(tj.body_a_join_pos.x, tj.body_a_join_pos.y, tj.body_a_join_pos.z),
+                        qa, JPH::EActivation::DontActivate);
+                }
+                if (tb.is_static == 0u) {
+                    bi.SetPositionAndRotation(
+                        tb.jolt_id,
+                        JPH::RVec3(tj.body_b_join_pos.x, tj.body_b_join_pos.y, tj.body_b_join_pos.z),
+                        qb, JPH::EActivation::DontActivate);
+                }
+
+                JPH::Ref<JPH::TwoBodyConstraint> c;
+                {
+                    JPH::BodyLockWrite lock_a(lock_iface, ta.jolt_id);
+                    JPH::BodyLockWrite lock_b(lock_iface, tb.jolt_id);
+                    if (!lock_a.Succeeded() || !lock_b.Succeeded()) {
+                        new_impl->clear_all_joints_unlocked();
+                        return false;
+                    }
+                    c = build_jolt_joint(tj.desc, lock_a.GetBody(), lock_b.GetBody());
+                }
+                if (!c) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
+                new_impl->system.AddConstraint(c.GetPtr());
+                tj.constraint = std::move(c);
+                new_impl->active_joint_order.push_back(jslot);
+                ta.attached_joints.push_back(jslot);
+                tb.attached_joints.push_back(jslot);
+                ++new_impl->alive_joint_count;
+            }
         }
+
         // Validate restored free lists & Jolt BodyID allocator state cleanly without duplicates or collisions
         {
             std::vector<core::u8> seen_b(body_slots, 0u);
             for (core::u32 s : saved_free_b) {
-                if (s >= body_slots || new_impl->bodies[s].alive || seen_b[s]) return false;
+                if (s >= body_slots || new_impl->bodies[s].alive || seen_b[s]) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
                 seen_b[s] = 1u;
             }
             std::vector<core::u8> seen_c(char_slots, 0u);
             for (core::u32 s : saved_free_c) {
-                if (s >= char_slots || new_impl->chars[s].alive || seen_c[s]) return false;
+                if (s >= char_slots || new_impl->chars[s].alive || seen_c[s]) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
                 seen_c[s] = 1u;
             }
             std::vector<core::u8> jolt_live(saved_next_jolt_idx, 0u);
             for (const auto& tb : new_impl->bodies) {
                 if (!tb.alive || !ObjectLayers::is_layer_a(tb.layer)) continue;
                 const core::u32 jidx = tb.jolt_id.GetIndex();
-                if (jidx >= saved_next_jolt_idx || jolt_live[jidx] != 0u) return false;
-                if (saved_jolt_seq[jidx] != tb.jolt_id.GetSequenceNumber()) return false;
+                if (jidx >= saved_next_jolt_idx || jolt_live[jidx] != 0u) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
+                if (saved_jolt_seq[jidx] != tb.jolt_id.GetSequenceNumber()) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
                 jolt_live[jidx] = 1u;
             }
             std::vector<core::u8> jolt_free_seen(saved_next_jolt_idx, 0u);
             for (core::u32 jidx : saved_jolt_free) {
                 if (jidx >= saved_next_jolt_idx || jolt_live[jidx] != 0u || jolt_free_seen[jidx] != 0u) {
+                    new_impl->clear_all_joints_unlocked();
                     return false;
                 }
                 jolt_free_seen[jidx] = 1u;
@@ -4029,10 +6019,15 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         new_impl->jolt_seq_numbers     = std::move(saved_jolt_seq);
         new_impl->free_body_slots      = std::move(saved_free_b);
         new_impl->free_char_slots      = std::move(saved_free_c);
+        if (version == kPhysicsSnapVersionV5) {
+            new_impl->active_sensors       = std::move(staged_v5.active_sensors);
+            new_impl->pending_sensor_exits = std::move(staged_v5.pending_sensor_exits);
+        }
 
         if (new_impl->count_layer_a_tracked_bodies() != la_body_cnt ||
             new_impl->count_alive_chars() != char_cnt ||
             new_impl->compute_topology_hash_uncached() != topo_hash) {
+            new_impl->clear_all_joints_unlocked();
             return false;
         }
 
@@ -4047,31 +6042,41 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 if (!cr.read_u32(idx) || !cr.read_u32(gen) ||
                     !cr.read_f32(dv.x) || !cr.read_f32(dv.y) || !cr.read_f32(dv.z) ||
                     !cr.read_u32(cv_len)) {
+                    new_impl->clear_all_joints_unlocked();
                     return false;
                 }
                 if (idx >= new_impl->chars.size() || !new_impl->chars[idx].alive ||
                     seen_char_slots[idx] != 0u ||
                     new_impl->chars[idx].generation != gen || !finite_vec3(dv) ||
                     cv_len > cr.remaining()) {
+                    new_impl->clear_all_joints_unlocked();
                     return false;
                 }
                 seen_char_slots[idx] = 1u;
                 const core::usize cv_start = char_offset + cr.pos();
                 FlatStateRecorder cv_rec(char_ptr + cv_start, cv_len);
                 new_impl->chars[idx].cv->RestoreState(cv_rec);
-                if (cv_rec.IsFailed() || cv_rec.bytes_read() != cv_len) return false;
+                if (cv_rec.IsFailed() || cv_rec.bytes_read() != cv_len) {
+                    new_impl->clear_all_joints_unlocked();
+                    return false;
+                }
                 new_impl->chars[idx].desired_vel = dv;
                 char_offset = cv_start + cv_len;
             }
-            if (char_offset != char_len) return false;
+            if (char_offset != char_len) {
+                new_impl->clear_all_joints_unlocked();
+                return false;
+            }
         } else if (char_len != 0u) {
+            new_impl->clear_all_joints_unlocked();
             return false;
         }
 
-        // Restore Jolt state onto new_impl
+        // Restore Jolt state (bodies + contacts + constraint warm-start/motor state) onto new_impl
         FlatStateRecorder jolt_rec(jolt_ptr, jolt_len);
         if (!new_impl->system.RestoreState(jolt_rec, nullptr) ||
             jolt_rec.IsFailed() || jolt_rec.bytes_read() != jolt_len) {
+            new_impl->clear_all_joints_unlocked();
             return false;
         }
         if (new_impl->system.GetNumBodies() > 0u) {
@@ -4081,7 +6086,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         if (nav_included != 0u) {
             NavSnapshot nav_snap{};
             nav_snap.bytes.assign(nav_ptr, nav_ptr + nav_len);
-            if (!nav->restore_snapshot(nav_snap)) return false;
+            if (!nav->restore_snapshot(nav_snap)) {
+                new_impl->clear_all_joints_unlocked();
+                return false;
+            }
         }
 
         new_impl->tick                       = snap_tick;
@@ -4091,14 +6099,16 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         new_impl->active_contacts            = std::move(rb_active_contacts);
         new_impl->pending_remove_separations = std::move(rb_pending_seps);
         new_impl->apply_staged_contact_ring(rb_contact_ring);
+        new_impl->step_sensor_events.clear();
         new_impl->last_step_errors           = StepErrorBits::kNone;
 
         // Atomic commit: preserve monotonic Layer-B visual generation counter so pre-restore
-        // Layer-B handles remain permanently invalidated after rebuild, then swap.
+        // Layer-B handles remain permanently invalidated after rebuild, detach old joints & listener, then swap.
         const core::u64 carried_gen_b = impl_->visual ? impl_->visual->next_gen_b : impl_->next_visual_gen_b;
         new_impl->next_visual_gen_b   = (carried_gen_b == 0ULL) ? 1ULL : carried_gen_b;
         new_impl->owns_runtime_ref    = impl_->owns_runtime_ref;
         impl_->owns_runtime_ref       = false;
+        impl_->clear_all_joints_unlocked();
         impl_->system.SetContactListener(nullptr);
         impl_->visual.reset();
         impl_.swap(new_impl);
@@ -4239,19 +6249,23 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         return false;
     }
 
-    // 6. Commit mutable per-body descriptors and canonical active Layer A contact state
+    // 6. Commit mutable per-body descriptors, joint motors, and canonical active Layer A contact/sensor state
     impl_->apply_staged_body_metadata(staged_meta);
+    impl_->apply_staged_joint_motors(staged_joint_motors);
     impl_->tick                       = snap_tick;
     impl_->active_contacts            = std::move(staged_active_contacts);
     impl_->pending_remove_separations = std::move(staged_pending_seps);
     impl_->apply_staged_contact_ring(staged_contact_ring);
+    impl_->active_sensors             = std::move(staged_active_sensors);
+    impl_->pending_sensor_exits       = std::move(staged_pending_sensor_exits);
+    impl_->step_sensor_events.clear();
     impl_->last_step_errors           = StepErrorBits::kNone;
     return true;
 }
 
 bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, NavWorld* nav) noexcept {
     // Legacy full-backup-then-restore path preserved for rollback benchmarking,
-    // sharing identical validation, mutable metadata, active contact restoration, and atomic rollback on failure.
+    // sharing identical validation, mutable metadata, active contact/sensor restoration, and atomic rollback on failure.
     if (in.bytes.size() < kPhysHeaderBytes) return false;
 
     core::LeReader hr(in.bytes.data(), in.bytes.size());
@@ -4271,7 +6285,10 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
         return false;
     }
 
-    if (magic != kPhysicsSnapMagic || version != kPhysicsSnapVersion) return false;
+    if (magic != kPhysicsSnapMagic ||
+        (version != kPhysicsSnapVersion && version != kPhysicsSnapVersionV5)) {
+        return false;
+    }
     if (total_len != in.bytes.size()) return false;
     const core::usize payload_len = in.bytes.size() - kPhysHeaderBytes;
     if (static_cast<core::usize>(jolt_len) + static_cast<core::usize>(char_len) +
@@ -4312,9 +6329,14 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
     std::map<Impl::ActiveContactKey, PhysicsContactEvent> staged_active_contacts;
     std::vector<PhysicsContactEvent> staged_pending_seps;
     Impl::StagedContactRing staged_contact_ring;
-    if (!impl_->parse_same_topology_state(topo_ptr, topo_len, staged_meta,
+    std::vector<Impl::StagedJointMotor> staged_joint_motors;
+    std::map<Impl::ActiveSensorKey, SensorEvent> staged_active_sensors;
+    std::vector<SensorEvent> staged_pending_sensor_exits;
+    if (!impl_->parse_same_topology_state(version, topo_ptr, topo_len, staged_meta,
                                           staged_active_contacts, staged_pending_seps,
-                                          staged_contact_ring)) {
+                                          staged_contact_ring,
+                                          staged_joint_motors, staged_active_sensors,
+                                          staged_pending_sensor_exits)) {
         return false;
     }
 
@@ -4433,10 +6455,14 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
     }
 
     impl_->apply_staged_body_metadata(staged_meta);
+    impl_->apply_staged_joint_motors(staged_joint_motors);
     impl_->tick                       = snap_tick;
     impl_->active_contacts            = std::move(staged_active_contacts);
     impl_->pending_remove_separations = std::move(staged_pending_seps);
     impl_->apply_staged_contact_ring(staged_contact_ring);
+    impl_->active_sensors             = std::move(staged_active_sensors);
+    impl_->pending_sensor_exits       = std::move(staged_pending_sensor_exits);
+    impl_->step_sensor_events.clear();
     impl_->last_step_errors           = StepErrorBits::kNone;
     return true;
 }
@@ -4497,6 +6523,59 @@ core::u64 PhysicsWorld::compute_layer_a_hash() const noexcept {
         w.write_f32(tc.desired_vel.x);
         w.write_f32(tc.desired_vel.y);
         w.write_f32(tc.desired_vel.z);
+    }
+
+    // Pure v4 worlds emit 0-bit identical hashes; v5 worlds append sensor, joint, and active-overlap state.
+    if (impl_->has_v5_primitives()) {
+        w.write_u32(kPhysV5ExtMagic);
+        for (core::u32 i = 0u; i < impl_->bodies.size(); ++i) {
+            const auto& tb = impl_->bodies[i];
+            if (tb.alive && ObjectLayers::is_layer_a(tb.layer) && tb.is_sensor != 0u) {
+                w.write_u32(i);
+                w.write_u8(tb.is_sensor);
+            }
+        }
+        w.write_u64(impl_->next_joint_seq);
+        w.write_u32(static_cast<core::u32>(impl_->active_joint_order.size()));
+        for (core::u32 jslot : impl_->active_joint_order) {
+            const TrackedJoint& tj = impl_->joints[jslot];
+            if (!tj.alive || !tj.constraint) continue;
+            w.write_u32(jslot);
+            w.write_u32(tj.generation);
+            w.write_u64(tj.creation_seq);
+            w.write_u8(static_cast<core::u8>(tj.desc.kind));
+            w.write_u8(static_cast<core::u8>(tj.desc.motor.mode));
+            w.write_f32(core::canonical_zero(tj.desc.motor.target_velocity));
+            w.write_f32(core::canonical_zero(tj.desc.motor.target_position));
+            if (tj.desc.kind == JointKind::Hinge) {
+                const auto* hc = static_cast<const JPH::HingeConstraint*>(tj.constraint.GetPtr());
+                w.write_f32(core::canonical_zero(hc->GetCurrentAngle()));
+            } else if (tj.desc.kind == JointKind::Slider) {
+                const auto* sc = static_cast<const JPH::SliderConstraint*>(tj.constraint.GetPtr());
+                w.write_f32(core::canonical_zero(sc->GetCurrentPosition()));
+            }
+        }
+        w.write_u32(static_cast<core::u32>(impl_->active_sensors.size()));
+        for (const auto& kv : impl_->active_sensors) {
+            const SensorEvent& ev = kv.second;
+            w.write_u32(ev.sensor.index);
+            w.write_u32(ev.sensor.generation);
+            w.write_u32(ev.other.index);
+            w.write_u32(ev.other.generation);
+            w.write_u64(ev.sub_shape_key);
+            w.write_u8(static_cast<core::u8>(ev.kind));
+        }
+        std::vector<SensorEvent> sorted_exits = impl_->pending_sensor_exits;
+        std::sort(sorted_exits.begin(), sorted_exits.end(), Impl::sensor_event_less);
+        w.write_u32(static_cast<core::u32>(sorted_exits.size()));
+        for (const auto& ev : sorted_exits) {
+            w.write_u32(ev.sensor.index);
+            w.write_u32(ev.sensor.generation);
+            w.write_u32(ev.other.index);
+            w.write_u32(ev.other.generation);
+            w.write_u64(ev.sub_shape_key);
+            w.write_u8(static_cast<core::u8>(ev.kind));
+        }
     }
 
     return core::xxh3_64(buf.data(), buf.size(), 0x4A4F4C54353730ULL);

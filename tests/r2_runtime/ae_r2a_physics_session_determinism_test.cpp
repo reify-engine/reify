@@ -11,8 +11,10 @@
 #include "ae/session/session.hpp"
 #include "ae/sim/state_explorer.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1129,6 +1131,967 @@ void testPhysicsSnapshotAndLayerBSoundness() {
 }
 
 // =============================================================================
+// 2B. v0.3.2 Track B2: Snapshot v4 Byte Identity, Sensors, Angular Velocity,
+//     Dynamic Capsule / Canonical ConvexHull & 4 Fundamental Joints
+// =============================================================================
+void testPhysicsOldWorldSnapshotBytesUnchanged() {
+    using namespace ae::physics;
+
+    PhysicsWorld w, fresh;
+    require(w.init() && fresh.init(), "old_world_snapshot init failed");
+    const BodyHandle floor = w.add_static_box({0.0f, -0.5f, 0.0f}, {12.0f, 0.5f, 12.0f});
+    const BodyHandle box   = w.add_dynamic_box({-1.0f, 1.5f, 0.0f}, {0.4f, 0.4f, 0.4f}, 2.0f, false);
+    const BodyHandle sph   = w.add_dynamic_sphere({1.0f, 1.0f, 0.0f}, 0.45f, 1.5f, false);
+    const BodyHandle kin   = w.add_kinematic_box({0.0f, 3.0f, 0.0f}, {0.5f, 0.25f, 0.5f});
+    const CharHandle ch    = w.add_character({0.0f, 1.0f, 3.0f}, 0.35f, 0.5f, 70.0f);
+    require(floor.valid() && box.valid() && sph.valid() && kin.valid() && ch.valid(),
+            "old_world_snapshot body/char creation failed");
+
+    // Runtime angular velocity on v4 bodies MUST remain pure v4 (zero AEP5 trailer)
+    require(w.try_set_angular_velocity(box, {1.25f, -2.5f, 0.75f}), "v4 set_angular_velocity on dynamic failed");
+    require(w.try_set_angular_velocity(kin, {0.0f, 1.5f, 0.0f}), "v4 set_angular_velocity on kinematic failed");
+
+    for (int t = 0; t < 20; ++t) {
+        require(w.try_step(1.0f / 60.0f), "old_world_snapshot step failed");
+    }
+
+    PhysicsSnapshot snap{};
+    require(w.save_snapshot(snap), "old_world_snapshot save failed");
+    require(snap.schema_version == kPhysicsSnapVersion,
+            "old_world_snapshot_bytes_unchanged must emit pure v4 schema_version");
+
+    // Verify wire header version == 4 and zero AEP5 magic bytes anywhere in snapshot
+    uint32_t wire_ver = 0u;
+    ae::core::LeReader vr(snap.bytes.data() + 4u, 4u);
+    require(vr.read_u32(wire_ver) && wire_ver == kPhysicsSnapVersion, "wire header version must be 4");
+    const uint8_t aep5_le[4] = {0x35u, 0x50u, 0x45u, 0x41u}; // 0x41455035 LE
+    for (size_t p = 88u; p + 4u <= snap.bytes.size(); ++p) {
+        require(std::memcmp(snap.bytes.data() + p, aep5_le, 4u) != 0,
+                "pure v4 snapshot must not contain AEP5 extension");
+    }
+
+    // Same-topology restore and fresh-world rebuild MUST re-emit 0-bit identical v4 bytes
+    require(fresh.restore_snapshot(snap, nullptr, true), "fresh v4 rebuild restore failed");
+    PhysicsSnapshot fresh_snap{};
+    require(fresh.save_snapshot(fresh_snap) && fresh_snap.bytes == snap.bytes,
+            "fresh v4 re-save bytes diverged");
+
+    require(w.try_step(1.0f / 60.0f), "advance w before same-topology v4 restore failed");
+    require(w.restore_snapshot(snap, nullptr, false), "same-topology v4 restore failed");
+    PhysicsSnapshot same_snap{};
+    require(w.save_snapshot(same_snap) && same_snap.bytes == snap.bytes,
+            "same-topology v4 re-save bytes diverged");
+
+    for (int t = 0; t < 20; ++t) {
+        require(w.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f), "post-v4-restore step failed");
+    }
+    require(w.compute_layer_a_hash() == fresh.compute_layer_a_hash(),
+            "post-v4-restore Layer-A hash diverged");
+
+    std::printf("[PASS] old_world_snapshot_bytes_unchanged (v4 bytes=%zu, xxh3=0x%016llx)\n",
+                snap.bytes.size(), static_cast<unsigned long long>(snap.xxh3_hash));
+}
+
+void testPhysicsSensorTriggersAndRestoreExit() {
+    using namespace ae::physics;
+
+    const std::array<ae::core::Vec3, 5> pyramid_pts{{
+        {-0.6f, -0.5f, -0.6f},
+        { 0.6f, -0.5f, -0.6f},
+        { 0.6f, -0.5f,  0.6f},
+        {-0.6f, -0.5f,  0.6f},
+        { 0.0f,  0.7f,  0.0f},
+    }};
+
+    // 1. Verify ZERO physical impulse from sensors (compare sphere flying through 4 sensor shapes vs no-sensor world)
+    {
+        PhysicsWorld with_sensors, without_sensors;
+        PhysicsWorldConfig cfg{};
+        cfg.gravity = {0.0f, 0.0f, 0.0f};
+        require(with_sensors.init(cfg) && without_sensors.init(cfg), "sensor no-impulse init failed");
+
+        const BodyHandle s_box = with_sensors.add_sensor_box({0.0f, 0.0f, 0.0f}, {0.6f, 0.6f, 0.6f},
+                                                             {0.0f, 0.0f, 0.0f, 1.0f}, 101u);
+        const BodyHandle s_sph = with_sensors.add_sensor_sphere({1.2f, 0.0f, 0.0f}, 0.55f, 102u);
+        BodyDesc cap_sens_desc{};
+        cap_sens_desc.position    = {2.4f, 0.0f, 0.0f};
+        cap_sens_desc.radius      = 0.45f;
+        cap_sens_desc.half_height = 0.5f;
+        cap_sens_desc.shape_kind  = BodyShapeKind::Capsule;
+        cap_sens_desc.motion_type = BodyMotionType::Kinematic;
+        cap_sens_desc.is_sensor   = 1u;
+        cap_sens_desc.user_id     = 103u;
+        cap_sens_desc.entity_id   = 103u;
+        const BodyHandle s_cap = with_sensors.add_body(cap_sens_desc);
+        const BodyHandle s_hul = with_sensors.add_sensor_convex_hull({3.6f, 0.0f, 0.0f}, pyramid_pts.data(),
+                                                                     pyramid_pts.size(),
+                                                                     {0.0f, 0.0f, 0.0f, 1.0f}, 104u);
+        require(s_box.valid() && s_sph.valid() && s_cap.valid() && s_hul.valid(),
+                "sensor creation across all 4 shapes failed");
+        require(with_sensors.is_body_sensor(s_box) && with_sensors.is_body_sensor(s_sph) &&
+                with_sensors.is_body_sensor(s_cap) && with_sensors.is_body_sensor(s_hul),
+                "is_body_sensor must return true for all sensors");
+
+        const BodyHandle mover_a = with_sensors.add_dynamic_sphere({-1.5f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        const BodyHandle mover_b = without_sensors.add_dynamic_sphere({-1.5f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        require(mover_a.valid() && mover_b.valid() && !with_sensors.is_body_sensor(mover_a), "mover init failed");
+        require(with_sensors.try_set_body_linear_velocity(mover_a, {6.0f, 0.0f, 0.0f}) &&
+                without_sensors.try_set_body_linear_velocity(mover_b, {6.0f, 0.0f, 0.0f}),
+                "mover velocity init failed");
+
+        // Layer-B visual body inside sensor MUST NEVER emit Layer-A sensor events
+        const BodyHandle visual_b = with_sensors.add_dynamic_sphere({0.0f, 0.0f, 0.0f}, 0.3f, 1.0f, true);
+        require(visual_b.valid(), "visual Layer-B body failed");
+
+        int enter_cnt = 0, stay_cnt = 0, exit_cnt = 0;
+        for (int t = 0; t < 75; ++t) {
+            require(with_sensors.try_step(1.0f / 60.0f) && without_sensors.try_step(1.0f / 60.0f),
+                    "sensor flythrough step failed");
+
+            // Verify zero physical impulse: mover trajectory must match no-sensor world 0-bit
+            BodyTransform ta{}, tb{};
+            ae::core::Vec3 wa{}, wb{};
+            require(with_sensors.try_get_body_transform(mover_a, ta) &&
+                    without_sensors.try_get_body_transform(mover_b, tb), "transform read failed");
+            require(with_sensors.try_get_angular_velocity(mover_a, wa) &&
+                    without_sensors.try_get_angular_velocity(mover_b, wb), "vel read failed");
+            require(ae::core::f32_to_bits(ta.pos.x) == ae::core::f32_to_bits(tb.pos.x) &&
+                    ae::core::f32_to_bits(ta.pos.y) == ae::core::f32_to_bits(tb.pos.y) &&
+                    ae::core::f32_to_bits(ta.pos.z) == ae::core::f32_to_bits(tb.pos.z) &&
+                    ae::core::f32_to_bits(ta.lin_vel.x) == ae::core::f32_to_bits(tb.lin_vel.x) &&
+                    ae::core::f32_to_bits(ta.lin_vel.y) == ae::core::f32_to_bits(tb.lin_vel.y) &&
+                    ae::core::f32_to_bits(ta.lin_vel.z) == ae::core::f32_to_bits(tb.lin_vel.z) &&
+                    ae::core::f32_to_bits(wa.x) == ae::core::f32_to_bits(wb.x),
+                    "Layer-A sensor imparted physical impulse to dynamic body!");
+
+            // Verify sensors emit zero physical contact events
+            require(with_sensors.contact_events().empty(), "sensor must not emit physical contact events");
+
+            // Verify sensor events are sorted by (sensor, other) and never reference Layer-B
+            const auto evs = with_sensors.sensor_events();
+            for (size_t i = 0; i < evs.size(); ++i) {
+                require(!evs[i].other.is_visual_layer_b() && !evs[i].sensor.is_visual_layer_b(),
+                        "Layer-B body leaked into Layer-A sensor events");
+                if (i > 0u) {
+                    const auto& p = evs[i - 1u];
+                    const auto& c = evs[i];
+                    require(p.sensor.index < c.sensor.index ||
+                            (p.sensor.index == c.sensor.index && p.other.index <= c.other.index),
+                            "sensor events must be sorted by (sensor_handle, other_handle)");
+                }
+                if (evs[i].kind == SensorEventKind::Enter) ++enter_cnt;
+                else if (evs[i].kind == SensorEventKind::Stay) ++stay_cnt;
+                else if (evs[i].kind == SensorEventKind::Exit) ++exit_cnt;
+            }
+        }
+        require(enter_cnt == 4 && stay_cnt > 0 && exit_cnt == 4,
+                "expected 4 Enter, >0 Stay, 4 Exit across 4 sensor shapes, got " +
+                    std::to_string(enter_cnt) + "/" + std::to_string(stay_cnt) + "/" + std::to_string(exit_cnt));
+    }
+
+    // 2. sensor_exit_after_restore: save while INSIDE sensor, restore in fresh & same-topology worlds,
+    //    verify Exit fires 100% identically both on stepping out AND on immediate remove_body()!
+    {
+        auto count_exit = [](const PhysicsWorld& w) -> int {
+            int n = 0;
+            for (const auto& e : w.sensor_events()) {
+                if (e.kind == SensorEventKind::Exit) ++n;
+            }
+            return n;
+        };
+
+        PhysicsWorldConfig cfg{};
+        cfg.gravity = {0.0f, 0.0f, 0.0f};
+        PhysicsWorld oracle, fresh, inplace;
+        require(oracle.init(cfg) && fresh.init(cfg) && inplace.init(cfg), "sensor restore init failed");
+
+        const BodyHandle sens  = oracle.add_sensor_box({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f},
+                                                       {0.0f, 0.0f, 0.0f, 1.0f}, 700u);
+        const BodyHandle mover = oracle.add_dynamic_sphere({-0.2f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        require(sens.valid() && mover.valid(), "sensor restore setup failed");
+        require(oracle.try_set_body_linear_velocity(mover, {6.0f, 0.0f, 0.0f}), "set mover vel failed");
+
+        // Step 2 ticks so mover is firmly inside sensor (Enter on tick 1, Stay on tick 2)
+        require(oracle.try_step(1.0f / 60.0f), "sensor enter step failed");
+        require(oracle.sensor_events().size() == 1u && oracle.sensor_events()[0].kind == SensorEventKind::Enter,
+                "expected Enter on tick 1");
+        require(oracle.try_step(1.0f / 60.0f), "sensor stay step failed");
+        require(oracle.sensor_events().size() == 1u && oracle.sensor_events()[0].kind == SensorEventKind::Stay,
+                "expected Stay on tick 2");
+
+        PhysicsSnapshot inside_snap{};
+        require(oracle.save_snapshot(inside_snap), "save inside_snap failed");
+        require(inside_snap.schema_version == kPhysicsSnapVersionV5, "sensor world must emit v5 snapshot");
+
+        // Restore into fresh world (full rebuild) and into inplace world (after advancing out and rolling back)
+        require(fresh.restore_snapshot(inside_snap, nullptr, true), "fresh sensor restore failed");
+        require(inplace.restore_snapshot(inside_snap, nullptr, true), "inplace initial sensor restore failed");
+        for (int t = 0; t < 25; ++t) {
+            require(inplace.try_step(1.0f / 60.0f), "inplace advance out of sensor failed");
+        }
+        require(inplace.restore_snapshot(inside_snap, nullptr, false), "inplace same-topology sensor rollback failed");
+
+        // Branch A: natural step-out Exit parity
+        PhysicsWorld oracle_rm, fresh_rm, inplace_rm;
+        require(oracle_rm.init(cfg) && fresh_rm.init(cfg) && inplace_rm.init(cfg), "sensor rm init failed");
+        require(oracle_rm.restore_snapshot(inside_snap, nullptr, true) &&
+                fresh_rm.restore_snapshot(inside_snap, nullptr, true) &&
+                inplace_rm.restore_snapshot(inside_snap, nullptr, true), "sensor rm restore failed");
+
+        bool saw_exit = false;
+        for (int t = 0; t < 25; ++t) {
+            require(oracle.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f) && inplace.try_step(1.0f / 60.0f),
+                    "sensor step-out failed");
+            require(oracle.compute_sensor_events_hash() == fresh.compute_sensor_events_hash() &&
+                    oracle.compute_sensor_events_hash() == inplace.compute_sensor_events_hash(),
+                    "sensor_exit_after_restore step-out sensor hash diverged at step " + std::to_string(t));
+            require(oracle.compute_layer_a_hash() == fresh.compute_layer_a_hash() &&
+                    oracle.compute_layer_a_hash() == inplace.compute_layer_a_hash(),
+                    "sensor_exit_after_restore Layer-A hash diverged at step " + std::to_string(t));
+            if (count_exit(oracle) > 0) saw_exit = true;
+        }
+        require(saw_exit, "expected Exit event when body stepped out of sensor after restore");
+
+        // Branch B: immediate remove_body(mover) after restore fires Exit identically
+        require(oracle_rm.remove_body(mover) && fresh_rm.remove_body(mover) && inplace_rm.remove_body(mover),
+                "remove mover inside sensor failed");
+        require(oracle_rm.try_step(1.0f / 60.0f) && fresh_rm.try_step(1.0f / 60.0f) && inplace_rm.try_step(1.0f / 60.0f),
+                "post-remove mover step failed");
+        require(count_exit(oracle_rm) == 1 && count_exit(fresh_rm) == 1 && count_exit(inplace_rm) == 1,
+                "expected 1 Exit after removing body inside sensor");
+        require(oracle_rm.compute_sensor_events_hash() == fresh_rm.compute_sensor_events_hash() &&
+                oracle_rm.compute_sensor_events_hash() == inplace_rm.compute_sensor_events_hash(),
+                "post-remove mover sensor Exit hash diverged");
+
+        // Branch C: immediate remove_body(sens) after restore fires Exit identically
+        PhysicsWorld srm_a, srm_b;
+        require(srm_a.init(cfg) && srm_b.init(cfg), "sensor remove-sensor init failed");
+        require(srm_a.restore_snapshot(inside_snap, nullptr, true) &&
+                srm_b.restore_snapshot(inside_snap, nullptr, true), "sensor remove-sensor restore failed");
+        require(srm_a.remove_body(sens) && srm_b.remove_body(sens), "remove sensor failed");
+        require(srm_a.try_step(1.0f / 60.0f) && srm_b.try_step(1.0f / 60.0f), "post-remove sensor step failed");
+        require(count_exit(srm_a) == 1 && count_exit(srm_b) == 1 &&
+                srm_a.compute_sensor_events_hash() == srm_b.compute_sensor_events_hash(),
+                "expected 0-bit identical Exit when removing sensor body");
+    }
+
+    std::printf("[PASS] Sensor triggers (4 shapes, zero impulse, Layer-B isolated, sensor_exit_after_restore)\n");
+}
+
+void testPhysicsAngularVelocityAndOffcenterCom() {
+    using namespace ae::physics;
+
+    PhysicsWorldConfig cfg{};
+    cfg.gravity = {0.0f, 0.0f, 0.0f};
+    PhysicsWorld w, fresh;
+    require(w.init(cfg) && fresh.init(cfg), "angvel init failed");
+
+    const BodyHandle stat = w.add_static_box({0.0f, -5.0f, 0.0f}, {5.0f, 0.5f, 5.0f});
+    require(stat.valid(), "static box failed");
+
+    // Off-center asymmetric ConvexHull (local COM is far from local origin (0, 0, 0))
+    const std::array<ae::core::Vec3, 5> offcenter_pts{{
+        {2.0f, 0.5f, -0.3f},
+        {3.2f, 0.5f, -0.3f},
+        {2.6f, 0.5f,  0.9f},
+        {2.4f, 1.8f,  0.2f},
+        {2.9f, 1.1f,  0.4f},
+    }};
+    BodyDesc d{};
+    d.position         = {1.5f, 2.0f, -0.75f};
+    d.angular_velocity = {0.5f, 3.0f, -1.25f};
+    d.mass             = 2.5f;
+    d.material         = BodyMaterialOptions{0.5f, 0.1f, 0.0f, 0.0f};
+    d.shape_kind       = BodyShapeKind::ConvexHull;
+    d.motion_type      = BodyMotionType::Dynamic;
+    d.hull_points      = offcenter_pts.data();
+    d.hull_point_count = offcenter_pts.size();
+
+    const BodyHandle hull = w.add_body(d);
+    require(hull.valid(), "off-center convex hull creation failed");
+
+    // Verify GetPosition() reference-origin semantics are preserved when COM != local origin
+    BodyTransform tr0{};
+    require(w.try_get_body_transform(hull, tr0), "get off-center hull transform failed");
+    require(std::fabs(tr0.pos.x - d.position.x) < 1e-5f &&
+            std::fabs(tr0.pos.y - d.position.y) < 1e-5f &&
+            std::fabs(tr0.pos.z - d.position.z) < 1e-5f,
+            "off-center ConvexHull GetPosition() must preserve reference origin, not COM");
+
+    ae::core::Vec3 av0{};
+    require(w.try_get_angular_velocity(hull, av0), "get initial angular velocity failed");
+    require(std::fabs(av0.x - 0.5f) < 1e-5f &&
+            std::fabs(av0.y - 3.0f) < 1e-5f &&
+            std::fabs(av0.z - (-1.25f)) < 1e-5f,
+            "initial angular_velocity in BodyDesc was not applied");
+
+    // Reject NaN/Inf/static/invalid cleanly without mutating velocity
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    require(!w.try_set_angular_velocity(hull, {nan_v, 0.0f, 0.0f}), "NaN angular velocity must be rejected");
+    require(!w.try_set_angular_velocity(hull, {0.0f, inf_v, 0.0f}), "Inf angular velocity must be rejected");
+    require(!w.try_set_angular_velocity(stat, {1.0f, 0.0f, 0.0f}), "static angular velocity must be rejected");
+    require(!w.try_set_angular_velocity(BodyHandle{}, {1.0f, 0.0f, 0.0f}), "invalid handle must be rejected");
+
+    // Runtime set_angular_velocity on dynamic & kinematic
+    const BodyHandle kin = w.add_kinematic_box({-3.0f, 1.0f, 0.0f}, {0.5f, 0.25f, 0.25f});
+    require(kin.valid(), "kinematic box failed");
+    require(w.try_set_angular_velocity(kin, {0.0f, 2.0f, 0.0f}), "kinematic set_angular_velocity failed");
+    require(w.try_set_angular_velocity(hull, {-1.5f, 2.25f, 0.75f}), "dynamic set_angular_velocity failed");
+
+    for (int t = 0; t < 30; ++t) require(w.try_step(1.0f / 60.0f), "angvel pre-save step failed");
+    PhysicsSnapshot snap{};
+    require(w.save_snapshot(snap) && fresh.restore_snapshot(snap, nullptr, true), "angvel save/restore failed");
+
+    for (int t = 0; t < 60; ++t) {
+        require(w.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f), "angvel post-restore step failed");
+    }
+    require(w.compute_layer_a_hash() == fresh.compute_layer_a_hash(),
+            "angular velocity + off-center COM save/restore diverged");
+    BodyTransform tr1{};
+    require(w.try_get_body_transform(hull, tr1), "get rotated hull transform failed");
+    require(std::fabs(tr1.rot.w) < 0.99f, "off-center hull did not rotate under angular velocity");
+
+    std::printf("[PASS] Angular velocity (BodyDesc + runtime + NaN/static guards + off-center COM reference origin)\n");
+}
+
+void testPhysicsDynamicCapsuleAndCanonicalConvexHull600t() {
+    using namespace ae::physics;
+
+    // 1. Reject invalid / degenerate / coplanar point clouds cleanly
+    {
+        PhysicsWorld w;
+        require(w.init(), "hull reject init failed");
+        const std::array<ae::core::Vec3, 3> too_few{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+        const std::array<ae::core::Vec3, 4> flat_coplanar{{{0, 0, 0}, {1, 0, 0}, {1, 0, 1}, {0, 0, 1}}};
+        const std::array<ae::core::Vec3, 4> tilted_coplanar{{{0, 0, 0}, {1, 1, 0}, {1, 1, 2}, {0, 0, 2}}};
+        const std::array<ae::core::Vec3, 4> dup_collapsed{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 0}}};
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const std::array<ae::core::Vec3, 4> with_nan{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, nan_v}}};
+
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, nullptr, 4u, 1.0f).valid(), "nullptr hull must fail");
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, too_few.data(), too_few.size(), 1.0f).valid(), "<4 pts must fail");
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, flat_coplanar.data(), flat_coplanar.size(), 1.0f).valid(),
+                "flat coplanar hull must fail");
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, tilted_coplanar.data(), tilted_coplanar.size(), 1.0f).valid(),
+                "tilted coplanar hull must fail");
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, dup_collapsed.data(), dup_collapsed.size(), 1.0f).valid(),
+                "duplicate-collapsed <4 unique pts hull must fail");
+        require(!w.add_dynamic_convex_hull({0, 2, 0}, with_nan.data(), with_nan.size(), 1.0f).valid(),
+                "NaN point hull must fail");
+    }
+
+    // 2. Canonical vertex permutation invariance + dynamic capsule + 600-tick parity + snapshot restore
+    const std::vector<ae::core::Vec3> base_pts{
+        {-0.45f, -0.35f,  0.0f},
+        { 0.55f, -0.35f, -0.25f},
+        { 0.30f, -0.35f,  0.50f},
+        {-0.35f, -0.35f,  0.40f},
+        {-0.20f,  0.55f, -0.30f},
+        { 0.40f,  0.60f,  0.0f},
+        { 0.0f,   0.75f,  0.35f},
+        {-0.40f,  0.25f, -0.45f},
+    };
+    // Reversed + (-0.0f) for every 0.0f + duplicate vertices
+    std::vector<ae::core::Vec3> rev_negzero_dup;
+    for (auto it = base_pts.rbegin(); it != base_pts.rend(); ++it) {
+        ae::core::Vec3 p = *it;
+        if (p.x == 0.0f) p.x = -0.0f;
+        if (p.y == 0.0f) p.y = -0.0f;
+        if (p.z == 0.0f) p.z = -0.0f;
+        rev_negzero_dup.push_back(p);
+    }
+    rev_negzero_dup.push_back(base_pts[2]);
+    rev_negzero_dup.push_back(base_pts[6]);
+
+    // Deterministic permutation
+    const std::vector<ae::core::Vec3> perm_pts{
+        base_pts[5], base_pts[1], base_pts[7], base_pts[3],
+        base_pts[0], base_pts[6], base_pts[2], base_pts[4],
+    };
+
+    auto make_world = [](const std::vector<ae::core::Vec3>& pts) -> PhysicsWorld {
+        PhysicsWorld w;
+        require(w.init(), "hull 600t world init failed");
+        require(w.add_static_box({0.0f, -0.5f, 0.0f}, {20.0f, 0.5f, 20.0f}).valid(), "floor failed");
+        const BodyHandle hull = w.add_dynamic_convex_hull(
+            {0.0f, 3.0f, 0.0f}, pts.data(), pts.size(), 2.2f,
+            BodyMaterialOptions::dynamic_box_default(),
+            {1.5f, 0.0f, -0.8f}, {2.0f, -1.5f, 3.2f});
+        const BodyHandle cap = w.add_dynamic_capsule(
+            {0.4f, 5.0f, 0.1f}, 0.3f, 0.45f, 1.8f, false,
+            BodyMaterialOptions::dynamic_box_default(),
+            {-0.7f, 0.0f, 0.4f}, {1.0f, 2.5f, -0.5f});
+        require(hull.valid() && cap.valid(), "dynamic hull + capsule creation failed");
+        return w;
+    };
+
+    PhysicsWorld wA = make_world(base_pts);
+    PhysicsWorld wB = make_world(rev_negzero_dup);
+    PhysicsWorld wC = make_world(perm_pts);
+
+    require(wA.compute_topology_hash() == wB.compute_topology_hash() &&
+            wA.compute_topology_hash() == wC.compute_topology_hash(),
+            "permuted / -0.0f / duplicate ConvexHull vertices produced different topology_hash");
+    require(wA.compute_layer_a_hash() == wB.compute_layer_a_hash() &&
+            wA.compute_layer_a_hash() == wC.compute_layer_a_hash(),
+            "permuted ConvexHull initial Layer-A hash diverged");
+
+    PhysicsSnapshot snap120{};
+    PhysicsWorld wRestored;
+    require(wRestored.init(), "wRestored init failed");
+
+    for (int t = 1; t <= 600; ++t) {
+        require(wA.try_step(1.0f / 60.0f) && wB.try_step(1.0f / 60.0f) && wC.try_step(1.0f / 60.0f),
+                "hull 600t step failed");
+        if (t == 120) {
+            require(wA.save_snapshot(snap120), "save hull snap120 failed");
+            require(wRestored.restore_snapshot(snap120, nullptr, true), "restore hull snap120 failed");
+        } else if (t > 120) {
+            require(wRestored.try_step(1.0f / 60.0f), "wRestored hull step failed");
+        }
+        if (t == 1 || t == 120 || t == 300 || t == 600) {
+            const uint64_t hA = wA.compute_layer_a_hash();
+            require(hA == wB.compute_layer_a_hash() && hA == wC.compute_layer_a_hash(),
+                    "canonical ConvexHull 600t permutation parity diverged at tick " + std::to_string(t));
+            if (t >= 120) {
+                require(hA == wRestored.compute_layer_a_hash(),
+                        "dynamic_hull_600_ticks_parity restore diverged at tick " + std::to_string(t));
+            }
+        }
+    }
+
+    std::printf("[PASS] Dynamic Capsule & canonical ConvexHull 600-tick parity (hash=0x%016llx)\n",
+                static_cast<unsigned long long>(wA.compute_layer_a_hash()));
+}
+
+void testPhysicsFourJointsAndRestoreOrder() {
+    using namespace ae::physics;
+
+    PhysicsWorld oracle;
+    require(oracle.init(), "joints oracle init failed");
+    const BodyHandle ground = oracle.add_static_box({0.0f, -0.5f, 0.0f}, {20.0f, 0.5f, 20.0f});
+    const BodyHandle post   = oracle.add_static_box({0.0f, 4.0f, 0.0f}, {0.25f, 0.25f, 0.25f});
+    const BodyHandle b_fix  = oracle.add_dynamic_box({-4.0f, 3.0f, 0.0f}, {0.35f, 0.35f, 0.35f}, 1.5f, false);
+    const BodyHandle b_hng  = oracle.add_dynamic_box({ 0.0f, 3.0f, 0.0f}, {0.6f, 0.15f, 0.15f}, 2.0f, false);
+    const BodyHandle b_sld  = oracle.add_dynamic_box({ 3.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.8f, false);
+    const BodyHandle b_dst  = oracle.add_dynamic_sphere({6.0f, 2.5f, 0.0f}, 0.35f, 1.4f, false);
+    const BodyHandle b_dst2 = oracle.add_dynamic_sphere({6.0f, 1.2f, 0.0f}, 0.35f, 1.4f, false);
+    const BodyHandle sens   = oracle.add_sensor_box({0.0f, 1.0f, 0.0f}, {0.5f, 0.5f, 0.5f});
+    const BodyHandle vis_b  = oracle.add_dynamic_sphere({0.0f, 5.0f, 0.0f}, 0.2f, 1.0f, true);
+    require(ground.valid() && post.valid() && b_fix.valid() && b_hng.valid() &&
+            b_sld.valid() && b_dst.valid() && b_dst2.valid() && sens.valid() && vis_b.valid(),
+            "joints bodies creation failed");
+
+    // 1. Invalid joint rejections
+    require(!oracle.add_joint(JointDesc::make_fixed(b_fix, b_fix)).valid(), "self-joint must fail");
+    require(!oracle.add_joint(JointDesc::make_fixed(ground, post)).valid(), "static+static joint must fail");
+    require(!oracle.add_joint(JointDesc::make_fixed(sens, b_fix)).valid(), "sensor joint must fail");
+    require(!oracle.add_joint(JointDesc::make_fixed(vis_b, b_fix)).valid(), "Layer-B joint must fail");
+    require(!oracle.add_joint(JointDesc::make_fixed(BodyHandle{}, b_fix)).valid(), "invalid handle joint must fail");
+    {
+        JointDesc bad_axis = JointDesc::make_hinge(post, b_hng, {0.0f, 3.5f, 0.0f},
+                                                   {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
+        require(!oracle.add_joint(bad_axis).valid(), "zero-length hinge axis must fail");
+    }
+
+    // 2. Add all 4 fundamental joints + test middle joint removal + slot reuse (joint_restore_order)
+    const JointHandle j_fix = oracle.add_joint(JointDesc::make_fixed(post, b_fix));
+    JointDesc hd = JointDesc::make_hinge(post, b_hng, {0.0f, 3.5f, 0.0f},
+                                         {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f},
+                                         -1.2f, 1.2f, true);
+    hd.motor.mode            = JointMotorMode::Velocity;
+    hd.motor.target_velocity = 2.0f;
+    hd.motor.min_torque_limit = -25.0f;
+    hd.motor.max_torque_limit =  25.0f;
+    const JointHandle j_hng = oracle.add_joint(hd);
+
+    JointDesc sd = JointDesc::make_slider(post, b_sld, {3.0f, 3.0f, 0.0f},
+                                          {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                                          -1.0f, 1.0f, true);
+    sd.motor.mode            = JointMotorMode::Position;
+    sd.motor.target_position = 0.6f;
+    sd.motor.spring.mode     = JointSpringMode::FrequencyAndDamping;
+    sd.motor.spring.frequency_or_stiffness = 4.0f;
+    sd.motor.spring.damping  = 0.8f;
+    sd.motor.min_force_limit = -40.0f;
+    sd.motor.max_force_limit =  40.0f;
+    const JointHandle j_sld = oracle.add_joint(sd);
+
+    JointDesc dd = JointDesc::make_distance(post, b_dst, {6.0f, 4.0f, 0.0f}, {6.0f, 2.5f, 0.0f}, 1.0f, 2.2f);
+    dd.limits_spring.mode = JointSpringMode::FrequencyAndDamping;
+    dd.limits_spring.frequency_or_stiffness = 3.0f;
+    dd.limits_spring.damping = 0.5f;
+    const JointHandle j_dst = oracle.add_joint(dd);
+
+    require(j_fix.valid() && j_hng.valid() && j_sld.valid() && j_dst.valid(), "4 joints creation failed");
+    require(oracle.joint_count() == 4u, "expected 4 live joints");
+
+    // Step 20 ticks, remove FIRST joint j_fix (exercises order-preserving ConstraintManager removal),
+    // then add a 5th joint j_dst2 (reuses slot 0 with higher generation & higher creation_seq!)
+    for (int t = 0; t < 20; ++t) require(oracle.try_step(1.0f / 60.0f), "joints pre-remove step failed");
+    require(oracle.remove_joint(j_fix), "remove first joint failed");
+    require(!oracle.remove_joint(j_fix), "double remove_joint must fail");
+    require(oracle.joint_count() == 3u, "expected 3 live joints after removing j_fix");
+
+    const JointHandle j_dst2 = oracle.add_joint(
+        JointDesc::make_distance(b_dst, b_dst2, {6.0f, 2.5f, 0.0f}, {6.0f, 1.2f, 0.0f}, 1.1f, 1.5f));
+    require(j_dst2.valid() && j_dst2.index == j_fix.index && j_dst2.generation > j_fix.generation,
+            "reused joint slot must increment generation monotonically");
+
+    // Advance to tick 60, save snap60
+    for (int t = 20; t < 60; ++t) require(oracle.try_step(1.0f / 60.0f), "joints step to 60 failed");
+    PhysicsSnapshot snap60{};
+    require(oracle.save_snapshot(snap60), "save joints snap60 failed");
+    require(snap60.schema_version == kPhysicsSnapVersionV5, "joint world must emit v5 snapshot");
+
+    // Restore snap60 into fresh world + dirty world (with unrelated bodies/joints) + same-topology motor rollback
+    PhysicsWorld fresh, dirty, inplace;
+    require(fresh.init() && dirty.init() && inplace.init(), "joint restore worlds init failed");
+    {
+        const BodyHandle d1 = dirty.add_static_box({0.0f, -2.0f, 0.0f}, {2.0f, 0.5f, 2.0f});
+        const BodyHandle d2 = dirty.add_dynamic_box({0.0f, 0.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+        require(dirty.add_joint(JointDesc::make_fixed(d1, d2)).valid(), "dirty setup joint failed");
+    }
+    require(fresh.restore_snapshot(snap60, nullptr, true), "fresh joint rebuild restore failed");
+    require(dirty.restore_snapshot(snap60, nullptr, true), "dirty joint rebuild restore failed");
+    require(inplace.restore_snapshot(snap60, nullptr, true), "inplace initial joint restore failed");
+
+    // Same-topology motor mutation + strict fast-path rollback AND legacy backup rollback
+    require(inplace.try_set_joint_motor(j_hng, JointMotorMode::Velocity, -7.0f, 0.0f), "mutate hinge motor failed");
+    for (int t = 0; t < 15; ++t) require(inplace.try_step(1.0f / 60.0f), "inplace mutated motor step failed");
+    require(inplace.restore_snapshot(snap60, nullptr, false), "strict same-topology joint motor rollback failed");
+    require(inplace.try_set_joint_motor(j_sld, JointMotorMode::Off, 0.0f, 0.0f), "mutate slider motor failed");
+    require(inplace.restore_snapshot_legacy_backup(snap60), "legacy backup joint motor rollback failed");
+
+    // Step 120 ticks to tick 180 on all 4 worlds and assert 0-bit parity!
+    for (int t = 60; t < 180; ++t) {
+        require(oracle.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f) &&
+                dirty.try_step(1.0f / 60.0f) && inplace.try_step(1.0f / 60.0f),
+                "joints post-restore step failed at tick " + std::to_string(t));
+        const uint64_t h = oracle.compute_layer_a_hash();
+        require(h == fresh.compute_layer_a_hash() && h == dirty.compute_layer_a_hash() &&
+                h == inplace.compute_layer_a_hash(),
+                "joint_restore_order 0-bit parity diverged at tick " + std::to_string(t));
+    }
+
+    float ang_o = 0.0f, ang_f = 0.0f, pos_o = 0.0f, pos_f = 0.0f, len_o = 0.0f, len_f = 0.0f;
+    require(oracle.try_get_hinge_angle(j_hng, ang_o) && fresh.try_get_hinge_angle(j_hng, ang_f) &&
+            ae::core::f32_to_bits(ang_o) == ae::core::f32_to_bits(ang_f), "hinge angle parity mismatch");
+    require(oracle.try_get_slider_position(j_sld, pos_o) && fresh.try_get_slider_position(j_sld, pos_f) &&
+            ae::core::f32_to_bits(pos_o) == ae::core::f32_to_bits(pos_f), "slider pos parity mismatch");
+    require(oracle.try_get_distance_length(j_dst, len_o) && fresh.try_get_distance_length(j_dst, len_f) &&
+            ae::core::f32_to_bits(len_o) == ae::core::f32_to_bits(len_f), "distance length parity mismatch");
+    require(std::fabs(ang_o) > 0.05f && std::fabs(pos_o) > 0.05f && len_o > 0.5f,
+            "joints did not actively articulate during 180 ticks");
+
+    // 3. Automatic joint detachment in remove_body() (no dangling UAF!)
+    require(oracle.joint_count() == 4u, "expected 4 joints before removing jointed body");
+    require(oracle.remove_body(b_dst), "remove_body on body with 2 attached joints failed");
+    require(oracle.joint_count() == 2u, "remove_body must auto-detach both incident distance joints");
+    require(!oracle.remove_joint(j_dst) && !oracle.remove_joint(j_dst2),
+            "auto-detached joints must reject subsequent remove_joint");
+    require(!oracle.try_get_distance_length(j_dst, len_o), "auto-detached joint query must fail");
+    for (int t = 0; t < 30; ++t) require(oracle.try_step(1.0f / 60.0f), "post-detach step failed");
+
+    std::printf("[PASS] 4 fundamental joints + restore order + motor rollback + remove_body auto-detach (hash=0x%016llx)\n",
+                static_cast<unsigned long long>(fresh.compute_layer_a_hash()));
+}
+
+void testPhysicsCombined1Tvs4TFullParity() {
+    using namespace ae::physics;
+
+    const std::array<ae::core::Vec3, 8> hull_pts{{
+        {-0.4f, -0.3f, -0.2f},
+        { 0.5f, -0.3f, -0.2f},
+        { 0.4f, -0.3f,  0.45f},
+        {-0.3f, -0.3f,  0.35f},
+        {-0.2f,  0.5f, -0.25f},
+        { 0.35f, 0.55f, 0.0f},
+        { 0.0f,  0.7f,  0.3f},
+        {-0.35f, 0.2f, -0.4f},
+    }};
+
+    struct SceneHandles {
+        BodyHandle  hull{};
+        BodyHandle  cap{};
+        BodyHandle  b_dst{};
+        JointHandle j_fix{};
+        JointHandle j_hng{};
+    };
+
+    auto build_scene = [&](PhysicsWorld& w, uint32_t threads) -> SceneHandles {
+        PhysicsWorldConfig cfg{};
+        cfg.num_threads = threads;
+        require(w.init(cfg), "combined parity init failed");
+        const BodyHandle floor = w.add_static_box({0.0f, -0.5f, 0.0f}, {20.0f, 0.5f, 20.0f});
+        const BodyHandle anchor = w.add_static_box({0.0f, 4.5f, 0.0f}, {0.3f, 0.3f, 0.3f});
+        const BodyHandle sens_a = w.add_sensor_box({0.0f, 1.0f, 0.0f}, {1.8f, 1.2f, 1.8f},
+                                                   {0.0f, 0.0f, 0.0f, 1.0f}, 501u);
+        BodyDesc sens_k_desc{};
+        sens_k_desc.position    = {2.5f, 1.5f, 0.0f};
+        sens_k_desc.radius      = 1.1f;
+        sens_k_desc.shape_kind  = BodyShapeKind::Sphere;
+        sens_k_desc.motion_type = BodyMotionType::Kinematic;
+        sens_k_desc.is_sensor   = 1u;
+        sens_k_desc.user_id     = 502u;
+        sens_k_desc.entity_id   = 502u;
+        const BodyHandle sens_k = w.add_body(sens_k_desc);
+
+        const BodyHandle hull = w.add_dynamic_convex_hull(
+            {-0.5f, 2.8f, 0.0f}, hull_pts.data(), hull_pts.size(), 2.0f,
+            BodyMaterialOptions::dynamic_box_default(),
+            {0.8f, 0.0f, -0.3f}, {1.5f, -2.0f, 1.0f});
+        const BodyHandle cap = w.add_dynamic_capsule(
+            {2.0f, 3.2f, 0.0f}, 0.28f, 0.45f, 1.6f, false,
+            BodyMaterialOptions::dynamic_box_default(),
+            {0.3f, 0.0f, 0.2f}, {-1.0f, 1.2f, 0.8f});
+        const BodyHandle b_fix = w.add_dynamic_box({-3.0f, 3.5f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.2f, false);
+        const BodyHandle b_hng = w.add_dynamic_box({ 0.0f, 3.5f, 0.0f}, {0.5f, 0.15f, 0.15f}, 1.5f, false);
+        const BodyHandle b_sld = w.add_dynamic_box({ 3.0f, 3.5f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.4f, false);
+        const BodyHandle b_dst = w.add_dynamic_sphere({5.0f, 2.6f, 0.0f}, 0.3f, 1.3f, false);
+        require(floor.valid() && anchor.valid() && sens_a.valid() && sens_k.valid() &&
+                hull.valid() && cap.valid() && b_fix.valid() && b_hng.valid() &&
+                b_sld.valid() && b_dst.valid(), "combined scene body creation failed");
+
+        const JointHandle j_fix = w.add_joint(JointDesc::make_fixed(anchor, b_fix));
+        JointDesc hd = JointDesc::make_hinge(anchor, b_hng, {0.0f, 4.0f, 0.0f},
+                                             {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f},
+                                             -1.0f, 1.0f, true);
+        hd.motor.mode = JointMotorMode::Velocity;
+        hd.motor.target_velocity = 1.8f;
+        hd.motor.min_torque_limit = -20.0f;
+        hd.motor.max_torque_limit =  20.0f;
+        const JointHandle j_hng = w.add_joint(hd);
+
+        JointDesc sd = JointDesc::make_slider(anchor, b_sld, {3.0f, 3.5f, 0.0f},
+                                              {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                                              -0.8f, 0.8f, true);
+        sd.motor.mode = JointMotorMode::Position;
+        sd.motor.target_position = 0.5f;
+        sd.motor.min_force_limit = -30.0f;
+        sd.motor.max_force_limit =  30.0f;
+        const JointHandle j_sld = w.add_joint(sd);
+
+        const JointHandle j_dst = w.add_joint(
+            JointDesc::make_distance(anchor, b_dst, {5.0f, 4.2f, 0.0f}, {5.0f, 2.6f, 0.0f}, 1.0f, 2.0f));
+        require(j_fix.valid() && j_hng.valid() && j_sld.valid() && j_dst.valid(),
+                "combined scene joint creation failed");
+        return SceneHandles{hull, cap, b_dst, j_fix, j_hng};
+    };
+
+    PhysicsWorld w1t, w4t, restored_1t, restored_4t;
+    const SceneHandles h1 = build_scene(w1t, 1u);
+    const SceneHandles h4 = build_scene(w4t, 4u);
+    {
+        PhysicsWorldConfig c1{}; c1.num_threads = 1u;
+        PhysicsWorldConfig c4{}; c4.num_threads = 4u;
+        require(restored_1t.init(c1) && restored_4t.init(c4), "combined restored worlds init failed");
+    }
+
+    PhysicsSnapshot snap60{};
+    uint64_t combined_digest = 0xCBF29CE484222325ULL;
+    auto mix = [&](uint64_t v) {
+        combined_digest = ae::core::xxh3_64(&v, sizeof(v), combined_digest);
+    };
+
+    for (int t = 1; t <= 180; ++t) {
+        if (t == 25) {
+            require(w1t.remove_joint(h1.j_fix) && w4t.remove_joint(h4.j_fix), "mid-run remove_joint failed");
+            require(w1t.try_set_angular_velocity(h1.hull, {-2.2f, 1.4f, 3.1f}) &&
+                    w4t.try_set_angular_velocity(h4.hull, {-2.2f, 1.4f, 3.1f}), "mid-run set_angvel failed");
+        }
+        if (t == 120) {
+            require(w1t.remove_body(h1.b_dst) && w4t.remove_body(h4.b_dst) &&
+                    restored_1t.remove_body(h1.b_dst) && restored_4t.remove_body(h1.b_dst),
+                    "mid-run remove jointed body failed");
+        }
+
+        require(w1t.try_step(1.0f / 60.0f) && w4t.try_step(1.0f / 60.0f), "combined unbroken step failed");
+        if (t == 60) {
+            require(w1t.save_snapshot(snap60), "combined save snap60 failed");
+            require(restored_1t.restore_snapshot(snap60, nullptr, true) &&
+                    restored_4t.restore_snapshot(snap60, nullptr, true),
+                    "combined restore snap60 failed");
+        } else if (t > 60) {
+            require(restored_1t.try_step(1.0f / 60.0f) && restored_4t.try_step(1.0f / 60.0f),
+                    "combined restored step failed");
+        }
+
+        const uint64_t sh1 = w1t.compute_layer_a_hash();
+        const uint64_t ch1 = w1t.compute_contact_events_hash();
+        const uint64_t eh1 = w1t.compute_sensor_events_hash();
+        require(sh1 == w4t.compute_layer_a_hash() &&
+                ch1 == w4t.compute_contact_events_hash() &&
+                eh1 == w4t.compute_sensor_events_hash(),
+                "1T vs 4T unbroken parity diverged at tick " + std::to_string(t));
+        if (t >= 60) {
+            require(sh1 == restored_1t.compute_layer_a_hash() &&
+                    sh1 == restored_4t.compute_layer_a_hash(),
+                    "1T/4T restored state hash diverged at tick " + std::to_string(t));
+            if (t > 60) {
+                require(ch1 == restored_1t.compute_contact_events_hash() &&
+                        ch1 == restored_4t.compute_contact_events_hash() &&
+                        eh1 == restored_1t.compute_sensor_events_hash() &&
+                        eh1 == restored_4t.compute_sensor_events_hash(),
+                        "1T/4T restored contact/sensor hash diverged at tick " + std::to_string(t));
+            }
+        }
+        mix(sh1);
+        mix(ch1);
+        mix(eh1);
+    }
+
+    std::printf("[PASS] Combined sensor+capsule+convex+4-joints 1T==4T==restore 0-bit parity\n");
+    std::printf("[PARITY_V032_B2] final_state=0x%016llx snap60_xxh3=0x%016llx digest180=0x%016llx\n",
+                static_cast<unsigned long long>(w1t.compute_layer_a_hash()),
+                static_cast<unsigned long long>(snap60.xxh3_hash),
+                static_cast<unsigned long long>(combined_digest));
+}
+
+void testPhysicsV5SnapshotCorruptionAndLayerBIsolation() {
+    using namespace ae::physics;
+
+    auto reseal_v5 = [](PhysicsSnapshot& s, uint32_t new_topo_len) {
+        const uint64_t total_len = s.bytes.size();
+        uint64_t snap_tick = 0ULL, topo_hash = 0ULL, nav_hash = 0ULL;
+        {
+            ae::core::LeReader r1(s.bytes.data() + 8u, 8u);
+            ae::core::LeReader r2(s.bytes.data() + 32u, 8u);
+            ae::core::LeReader r3(s.bytes.data() + 80u, 8u);
+            require(r1.read_u64(snap_tick) && r2.read_u64(topo_hash) && r3.read_u64(nav_hash),
+                    "reseal_v5 header read failed");
+        }
+        auto patch_u32 = [&](size_t off, uint32_t v) {
+            s.bytes[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            s.bytes[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            s.bytes[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            s.bytes[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        auto patch_u64 = [&](size_t off, uint64_t v) {
+            for (size_t b = 0; b < 8; ++b) s.bytes[off + b] = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
+        };
+        patch_u32(52u, new_topo_len);
+        patch_u64(56u, total_len);
+        const uint8_t* payload = s.bytes.data() + 88u;
+        const size_t payload_len = s.bytes.size() - 88u;
+        const uint64_t xxh = ae::core::xxh3_64(payload, payload_len, snap_tick ^ topo_hash ^ nav_hash);
+        const uint64_t sec = ae::core::xxh3_64(
+            payload, payload_len,
+            0x9E3779B97F4A7C15ULL ^ xxh ^ (snap_tick * 0xBF58476D1CE4E5B9ULL));
+        patch_u64(64u, xxh);
+        patch_u64(72u, sec);
+    };
+
+    // (1) Corrupt / truncated AEP5 trailer & tampered dynamic ConvexHull vertex fail closed with 0-bit mutation
+    {
+        const std::array<ae::core::Vec3, 5> hull_pts{{
+            {-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f},
+            { 0.5f, -0.5f,  0.5f}, {-0.5f, -0.5f, 0.5f},
+            { 0.0f,  0.75f, 0.0f},
+        }};
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "v5 corrupt init failed");
+        const BodyHandle anchor = w.add_static_box({0.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+        const BodyHandle hull   = w.add_dynamic_convex_hull({0.0f, 2.0f, 0.0f}, hull_pts.data(), hull_pts.size(), 1.5f);
+        const BodyHandle sens   = w.add_sensor_box({0.0f, 2.0f, 0.0f}, {1.2f, 1.2f, 1.2f});
+        const JointHandle jh    = w.add_joint(JointDesc::make_fixed(anchor, hull));
+        require(anchor.valid() && hull.valid() && sens.valid() && jh.valid(), "v5 corrupt setup failed");
+        for (int t = 0; t < 10; ++t) require(w.try_step(1.0f / 60.0f), "v5 corrupt step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "v5 corrupt save failed");
+        require(snap.schema_version == kPhysicsSnapVersionV5, "expected v5 snapshot");
+        const uint64_t live_before = w.compute_layer_a_hash();
+
+        uint32_t jolt_len = 0u, char_len = 0u, nav_len = 0u, topo_len = 0u;
+        ae::core::LeReader hr(snap.bytes.data() + 40u, 16u);
+        require(hr.read_u32(jolt_len) && hr.read_u32(char_len) && hr.read_u32(nav_len) && hr.read_u32(topo_len),
+                "v5 header read failed");
+        const size_t topo_start = 88u + jolt_len + char_len + nav_len;
+
+        const uint8_t aep5_le[4] = {0x35u, 0x50u, 0x45u, 0x41u}; // 0x41455035 "AEP5" LE
+        size_t aep5_pos = snap.bytes.size();
+        for (size_t p = topo_start; p + 8u <= snap.bytes.size(); ++p) {
+            if (std::memcmp(snap.bytes.data() + p, aep5_le, 4u) == 0) {
+                aep5_pos = p;
+                break;
+            }
+        }
+        require(aep5_pos < snap.bytes.size(), "expected AEP5 trailer in v5 snapshot");
+
+        // (1a) Truncated AEP5 trailer
+        {
+            PhysicsSnapshot trunc = snap;
+            const size_t cut = 12u;
+            trunc.bytes.resize(snap.bytes.size() - cut);
+            reseal_v5(trunc, topo_len - static_cast<uint32_t>(cut));
+            require(!w.restore_snapshot(trunc, nullptr, false), "truncated AEP5 must fail same-topo restore");
+            require(w.compute_layer_a_hash() == live_before, "truncated AEP5 mutated live world");
+            require(!fresh.restore_snapshot(trunc, nullptr, true), "truncated AEP5 must fail rebuild restore");
+        }
+        // (1b) Bad AEP5 version
+        {
+            PhysicsSnapshot bad_ver = snap;
+            bad_ver.bytes[aep5_pos + 4u] = 99u;
+            reseal_v5(bad_ver, topo_len);
+            require(!w.restore_snapshot(bad_ver, nullptr, false), "bad AEP5 version must fail same-topo");
+            require(w.compute_layer_a_hash() == live_before, "bad AEP5 version mutated live world");
+            require(!fresh.restore_snapshot(bad_ver, nullptr, true), "bad AEP5 version must fail rebuild");
+        }
+        // (1c) Tampered dynamic ConvexHull vertex inside topology bytes (shape_hash mismatch)
+        {
+            const uint32_t needle_bits = ae::core::f32_to_bits(0.75f);
+            const uint8_t needle[4]{
+                static_cast<uint8_t>(needle_bits & 0xFFu),
+                static_cast<uint8_t>((needle_bits >> 8) & 0xFFu),
+                static_cast<uint8_t>((needle_bits >> 16) & 0xFFu),
+                static_cast<uint8_t>((needle_bits >> 24) & 0xFFu),
+            };
+            size_t vpos = aep5_pos;
+            for (size_t p = topo_start; p + 4u <= aep5_pos; ++p) {
+                if (std::memcmp(snap.bytes.data() + p, needle, 4u) == 0) {
+                    vpos = p;
+                    break;
+                }
+            }
+            require(vpos < aep5_pos, "expected dynamic hull vertex 0.75f in topology bytes");
+            PhysicsSnapshot bad_hull = snap;
+            const uint32_t tampered = ae::core::f32_to_bits(1.25f);
+            bad_hull.bytes[vpos + 0] = static_cast<uint8_t>(tampered & 0xFFu);
+            bad_hull.bytes[vpos + 1] = static_cast<uint8_t>((tampered >> 8) & 0xFFu);
+            bad_hull.bytes[vpos + 2] = static_cast<uint8_t>((tampered >> 16) & 0xFFu);
+            bad_hull.bytes[vpos + 3] = static_cast<uint8_t>((tampered >> 24) & 0xFFu);
+            reseal_v5(bad_hull, topo_len);
+            require(!w.restore_snapshot(bad_hull, nullptr, false), "tampered v5 hull vertex must fail same-topo");
+            require(w.compute_layer_a_hash() == live_before, "tampered v5 hull vertex mutated live world");
+            require(!fresh.restore_snapshot(bad_hull, nullptr, true), "tampered v5 hull vertex must fail rebuild");
+        }
+    }
+
+    // (2) Rollback after joint/sensor add+remove matches fresh-world next_gen & next_joint_seq 0-bit
+    {
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "v5 rollback next_gen init failed");
+        const BodyHandle anchor = w.add_static_box({0.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+        const BodyHandle b1     = w.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+        const BodyHandle s1     = w.add_sensor_box({0.0f, 2.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+        const JointHandle j1    = w.add_joint(JointDesc::make_fixed(anchor, b1));
+        require(anchor.valid() && b1.valid() && s1.valid() && j1.valid(), "v5 rollback setup failed");
+        require(w.try_step(1.0f / 60.0f), "v5 rollback step 1 failed");
+        require(w.remove_joint(j1) && w.remove_body(s1), "v5 rollback initial remove failed");
+        const JointHandle j2    = w.add_joint(JointDesc::make_distance(anchor, b1, {0, 3, 0}, {0, 2, 0}, 0.5f, 1.5f));
+        require(j2.valid() && w.try_step(1.0f / 60.0f), "v5 rollback step 2 failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "v5 rollback save failed");
+
+        // Mutate live world heavily (more bodies, sensors, joints, removals, steps)
+        const BodyHandle tmp_b = w.add_dynamic_sphere({3.0f, 3.0f, 0.0f}, 0.3f, 1.0f, false);
+        const BodyHandle tmp_s = w.add_sensor_box({3.0f, 3.0f, 0.0f}, {0.8f, 0.8f, 0.8f});
+        const JointHandle tmp_j = w.add_joint(JointDesc::make_fixed(anchor, tmp_b));
+        require(tmp_b.valid() && tmp_s.valid() && tmp_j.valid(), "v5 rollback mutation failed");
+        for (int t = 0; t < 10; ++t) require(w.try_step(1.0f / 60.0f), "v5 mutation step failed");
+
+        // Restore snap onto BOTH mutated w and fresh world
+        require(w.restore_snapshot(snap, nullptr, true) && fresh.restore_snapshot(snap, nullptr, true),
+                "v5 rollback restore onto mutated & fresh failed");
+
+        const BodyHandle nb_w  = w.add_dynamic_box({1.5f, 2.0f, 0.0f}, {0.25f, 0.25f, 0.25f}, 1.0f, false);
+        const BodyHandle nb_f  = fresh.add_dynamic_box({1.5f, 2.0f, 0.0f}, {0.25f, 0.25f, 0.25f}, 1.0f, false);
+        const JointHandle nj_w = w.add_joint(JointDesc::make_fixed(anchor, nb_w));
+        const JointHandle nj_f = fresh.add_joint(JointDesc::make_fixed(anchor, nb_f));
+        require(nb_w.index == nb_f.index && nb_w.generation == nb_f.generation,
+                "post-rollback BodyHandle (index, gen) diverged from fresh process");
+        require(nj_w.index == nj_f.index && nj_w.generation == nj_f.generation,
+                "post-rollback JointHandle (index, gen) diverged from fresh process");
+        for (int t = 0; t < 15; ++t) {
+            require(w.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f), "post-rollback step failed");
+        }
+        require(w.compute_topology_hash() == fresh.compute_topology_hash() &&
+                w.compute_layer_a_hash() == fresh.compute_layer_a_hash(),
+                "post-rollback mutated vs fresh world diverged");
+    }
+
+    // (3) Layer-A / Layer-B isolation with sensors & joints + monotonic next_visual_gen_b across v5 rebuild
+    {
+        PhysicsWorld w_pure, w_vis;
+        require(w_pure.init() && w_vis.init(), "v5 layer-b isolation init failed");
+        auto setup_a = [](PhysicsWorld& w) {
+            const BodyHandle fl = w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f});
+            const BodyHandle an = w.add_static_box({0.0f, 3.5f, 0.0f}, {0.25f, 0.25f, 0.25f});
+            const BodyHandle dy = w.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.2f, false);
+            const BodyHandle sn = w.add_sensor_box({0.0f, 1.8f, 0.0f}, {1.0f, 1.0f, 1.0f});
+            const JointHandle j = w.add_joint(JointDesc::make_distance(an, dy, {0, 3.5f, 0}, {0, 2.0f, 0}, 0.5f, 2.0f));
+            require(fl.valid() && an.valid() && dy.valid() && sn.valid() && j.valid(), "layer-a v5 setup failed");
+        };
+        setup_a(w_pure);
+        setup_a(w_vis);
+
+        // Layer-B sensor creation must be rejected fail-closed
+        BodyDesc bad_vis_sensor{};
+        bad_vis_sensor.position       = {0.0f, 2.0f, 0.0f};
+        bad_vis_sensor.half_extents   = {0.5f, 0.5f, 0.5f};
+        bad_vis_sensor.is_sensor      = 1u;
+        bad_vis_sensor.visual_layer_b = 1u;
+        require(!w_vis.add_body(bad_vis_sensor).valid(), "Layer-B sensor must be rejected fail-closed");
+
+        const BodyHandle vb_old = w_vis.add_dynamic_sphere({0.0f, 2.0f, 0.0f}, 0.25f, 1.0f, true);
+        require(vb_old.valid(), "Layer-B dynamic sphere failed");
+        for (int t = 0; t < 20; ++t) {
+            require(w_pure.try_step(1.0f / 60.0f) && w_vis.try_step(1.0f / 60.0f), "layer-b isolation step failed");
+        }
+        PhysicsSnapshot s_pure{}, s_vis{};
+        require(w_pure.save_snapshot(s_pure) && w_vis.save_snapshot(s_vis), "layer-b isolation save failed");
+        require(s_pure.bytes == s_vis.bytes &&
+                w_pure.compute_layer_a_hash() == w_vis.compute_layer_a_hash() &&
+                w_pure.compute_sensor_events_hash() == w_vis.compute_sensor_events_hash(),
+                "Layer-B visual body polluted v5 Layer-A snapshot/sensor state");
+
+        // Trigger a v5 full topology rebuild on w_vis and verify vb_old stays permanently invalidated
+        require(w_vis.add_dynamic_box({4.0f, 2.0f, 0.0f}, {0.2f, 0.2f, 0.2f}, 1.0f, false).valid(),
+                "extra body for rebuild trigger failed");
+        require(w_vis.restore_snapshot(s_vis, nullptr, true), "v5 rebuild restore failed");
+        BodyTransform tr_old{};
+        require(!w_vis.try_get_body_transform(vb_old, tr_old), "pre-rebuild Layer-B handle must remain invalid");
+        const BodyHandle vb_new = w_vis.add_dynamic_sphere({0.0f, 2.0f, 0.0f}, 0.25f, 1.0f, true);
+        require(vb_new.valid() && vb_new.generation > vb_old.generation,
+                "post-v5-rebuild Layer-B generation must advance monotonically");
+        require(!w_vis.try_get_body_transform(vb_old, tr_old), "old Layer-B handle must not alias new handle");
+    }
+
+    // (4) Static non-sensor ConvexHull created via add_body emits pure v4 and restores cleanly
+    {
+        const std::array<ae::core::Vec3, 5> hull_pts{{
+            {-1.0f, 0.0f, -1.0f}, {1.0f, 0.0f, -1.0f},
+            { 1.0f, 0.0f,  1.0f}, {-1.0f, 0.0f, 1.0f},
+            { 0.0f, 1.0f,  0.0f},
+        }};
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "static v4 add_body hull init failed");
+        BodyDesc hd{};
+        hd.position         = {0.0f, 0.0f, 0.0f};
+        hd.shape_kind       = BodyShapeKind::ConvexHull;
+        hd.motion_type      = BodyMotionType::Static;
+        hd.hull_points      = hull_pts.data();
+        hd.hull_point_count = hull_pts.size();
+        const BodyHandle sh = w.add_body(hd);
+        const BodyHandle dy = w.add_dynamic_sphere({0.0f, 3.0f, 0.0f}, 0.3f, 1.0f, false);
+        require(sh.valid() && dy.valid(), "static v4 add_body hull setup failed");
+        for (int t = 0; t < 20; ++t) require(w.try_step(1.0f / 60.0f), "static v4 hull step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "static v4 hull save failed");
+        require(snap.schema_version == kPhysicsSnapVersion, "static non-sensor ConvexHull via add_body must stay v4");
+        require(w.restore_snapshot(snap, nullptr, false), "static v4 hull same-topo restore failed");
+        require(fresh.restore_snapshot(snap, nullptr, true), "static v4 hull full-rebuild restore failed");
+        require(fresh.compute_layer_a_hash() == w.compute_layer_a_hash(), "static v4 hull hash mismatch");
+    }
+
+    std::printf("[PASS] v5 AEP5 corruption fail-closed, rollback next_gen/joint_seq, Layer-B isolation, static v4 hull\n");
+}
+
+// =============================================================================
 // 3. StepperV3 Amend Atomicity, Paused Payload Exposure, Summary Consistency, Hot-Reload
 // =============================================================================
 void testStepperAndSessionLifecycle(const std::string& pluginPath) {
@@ -1471,6 +2434,13 @@ int main(int argc, char** argv) {
         testPhysicsLegacyV4SnapshotCompatibility();
         testPhysicsRollbackFreshProcessDeterminism();
         testPhysicsSnapshotAndLayerBSoundness();
+        testPhysicsOldWorldSnapshotBytesUnchanged();
+        testPhysicsSensorTriggersAndRestoreExit();
+        testPhysicsAngularVelocityAndOffcenterCom();
+        testPhysicsDynamicCapsuleAndCanonicalConvexHull600t();
+        testPhysicsFourJointsAndRestoreOrder();
+        testPhysicsCombined1Tvs4TFullParity();
+        testPhysicsV5SnapshotCorruptionAndLayerBIsolation();
         testStepperAndSessionLifecycle(pluginPath);
         testStateSpaceExplorerScratchDestroy();
         std::printf("[PASS] ae_r2a_physics_session_determinism_test: ALL CHECKS PASSED\n");
