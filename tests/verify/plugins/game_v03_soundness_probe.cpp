@@ -73,7 +73,7 @@ static void pr_get_spec(AeGameSpecV3* out_spec) {
     out_spec->capability_flags     = AE_CAP_BIT_3D_SCENE | AE_CAP_BIT_TEXT_UI;
     out_spec->coords               = ae_coord_contract_default();
     out_spec->clock                = ae_clock_init_60hz_48khz(0ULL);
-    std::snprintf(out_spec->game_id, sizeof(out_spec->game_id), "game_v03_soundness_probe");
+    std::snprintf(out_spec->game_id, sizeof(out_spec->game_id), "game_v03_sound_probe");
     std::snprintf(out_spec->version, sizeof(out_spec->version), "0.3.0");
 }
 

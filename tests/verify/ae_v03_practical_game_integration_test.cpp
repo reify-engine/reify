@@ -15,7 +15,7 @@
 //           post-trigger `separate_ok=true`, `reify deadline --wcet-proved` rejection without cost,
 //           `ae::anim::viscera::SubframeInputIntegrator` 20-event out-of-order exact sort + >256 overflow.
 //   5. [v0.3 Consensus] Two-endpoint `RollbackTimeline` with late input + binary `StatelessWitnessVerifier`
-//           (48B anchor) + `CutDescV1` `ObserverViewFilter` hiding Room B secret seed with 0-bit leak.
+//           (64B anchor) + `CutDescV1` `ObserverViewFilter` hiding Room B secret seed with 0-bit leak.
 //   6. Live GPU pixel observation via `reify inspect --game --assets`, `--sheet motion-strip`,
 //           `reify play --headless-window --assets` on BOTH Linux Vulkan and macOS Metal (visible pixel
 //           delta before vs after wall cleave!), plus honest `--no-gpu` unobserved reporting.
@@ -805,7 +805,7 @@ int main(int argc, char** argv) {
         const uint64_t merkleLo = ae::core::xxh3_64(epA.confirmedRoot().bytes.data(), 32u, 0xC045E45ULL);
         masterHash = mixHash(masterHash, merkleLo);
 
-        // StatelessWitnessVerifier (48-byte anchor!) over binary wire packet
+        // StatelessWitnessVerifier (64-byte anchor!) over binary wire packet
         std::vector<u8> wireState(plugin.stateBytes());
         std::memcpy(wireState.data(), initA.data(), plugin.stateBytes());
         SparseMerkleTree tree;
@@ -838,7 +838,7 @@ int main(int argc, char** argv) {
         check(serializeTransitionWitness(pkt, wireBytes, &berr), "Consensus: serializeTransitionWitness OK");
         const auto vres = verifier.verifyAndAdvanceWire(wireBytes.data(), wireBytes.size(), ovStep);
         check(vres.ok() && verifier.anchor().tick == 1u && verifier.anchor().state_root == tree.root(),
-              "Consensus: StatelessWitnessVerifier verifies binary wire packet & advances 48B anchor");
+              "Consensus: StatelessWitnessVerifier verifies binary wire packet & advances 64B anchor");
 
         // CutDescV1 ObserverViewFilter hiding Room B secret seed (Page 1)
         ObserverViewFilter vfilter;

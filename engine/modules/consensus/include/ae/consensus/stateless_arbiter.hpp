@@ -167,7 +167,7 @@ struct WitnessVerifyResult {
     [[nodiscard]] bool ok() const noexcept { return error == WitnessVerifyError::Ok; }
 };
 
-// Stateless authoritative arbiter holding ONLY a 48-byte SessionAnchor (0 bytes world RAM).
+// Stateless authoritative arbiter holding ONLY a 64-byte SessionAnchor (0 bytes world RAM).
 class StatelessWitnessVerifier {
 public:
     explicit StatelessWitnessVerifier(const SessionAnchor& initial_anchor) noexcept

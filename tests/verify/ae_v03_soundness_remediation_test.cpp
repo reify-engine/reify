@@ -132,7 +132,7 @@ void writeSimpleTape(const fs::path& p, uint64_t seed, uint32_t ticks, const std
     tape.header.event_count = static_cast<uint32_t>(evs.size());
     tape.header.speed_num   = 1u;
     tape.header.speed_den   = 1u;
-    std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "game_v03_soundness_probe");
+    std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "game_v03_sound_probe");
     tape.events = evs;
     tape.write(p.string());
 }

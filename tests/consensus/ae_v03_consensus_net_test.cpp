@@ -3,7 +3,7 @@
 //   1. FIPS 180-4 SHA-256 official test vectors + HW accel == scalar 0-bit parity
 //   2. Domain-separated binary Sparse Merkle tree (4 KiB pages, depth 16 = 256 MiB)
 //      + O(k log N) dirty updates + CowRadixArena integration + deduplicated multi-proofs
-//   3. 48B SessionAnchor StatelessWitnessVerifier: 100% valid transition acceptance
+//   3. 64B SessionAnchor StatelessWitnessVerifier: 100% valid transition acceptance
 //      + 100% exact rejection across all 6 cheating/corruption attack classes (0 false accepts)
 //   4. 0-line game code RollbackTimeline under asymmetric delayed/out-of-order inputs
 //      (0-bit confirmed root parity: Peer A == Peer B == Zero-Delay Oracle)
