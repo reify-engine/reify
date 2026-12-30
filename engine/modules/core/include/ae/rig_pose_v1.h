@@ -26,7 +26,8 @@ extern "C" {
 #define AE_RIG_POSE_V1_SYMBOL           "ae_rig_pose_v1_entry"
 #define AE_RIG_POSE_V1_LAYOUT_SALT      0x4145524947503031ULL /* "AERIGP01" */
 #define AE_RIG_POSE_INVALID_INDEX       0xFFFFFFFFu
-#define AE_RIG_POSE_MAX_MORPH_WEIGHTS   16u
+#define AE_RIG_POSE_MAX_BONES           64u
+#define AE_RIG_POSE_MAX_MORPH_WEIGHTS   64u
 
 /* Structured validation error codes (never silent fallback on mismatched descriptor) */
 #define AE_RIG_POSE_OK                       0
@@ -39,6 +40,8 @@ extern "C" {
 #define AE_RIG_POSE_ERR_BOUNDS              -7
 #define AE_RIG_POSE_ERR_BUFFER_TOO_SMALL    -8
 #define AE_RIG_POSE_ERR_RESERVED_NONZERO    -9
+#define AE_RIG_POSE_ERR_MORPH_CAP          -10
+#define AE_RIG_POSE_ERR_BONE_CAP           -11
 
 /* AeRigInstanceOverrideV1.flags */
 #define AE_RIG_OVERRIDE_HAS_EXPLICIT_PALETTE (1u << 0)
@@ -75,7 +78,7 @@ typedef struct AeRigInstanceOverrideV1 {
     uint32_t             flags;                    /* 12..15 AE_RIG_OVERRIDE_* */
     uint32_t             bone_palette_offset;      /* 16..19 offset into AeRigFrameDescV1.curr_bones */
     uint32_t             prev_bone_palette_offset; /* 20..23 offset into AeRigFrameDescV1.prev_bones */
-    uint32_t             bone_count;               /* 24..27 bone count for explicit palette */
+    uint32_t             bone_count;               /* 24..27 bone count for explicit palette (<= AE_RIG_POSE_MAX_BONES) */
     int32_t              clip_index;               /* 28..31 GLB clip index when HAS_CLIP_PHASE */
     uint32_t             phase_q32;                /* 32..35 normalized clip phase in [0..0xFFFFFFFF] */
     uint32_t             prev_phase_q32;           /* 36..39 previous tick clip phase when HAS_PREV_PHASE */
@@ -254,6 +257,7 @@ static inline int ae_rig_frame_desc_v1_validate(const AeRigFrameDescV1* desc) {
         if (ov->reserved_zero != 0u) return AE_RIG_POSE_ERR_RESERVED_NONZERO;
         if ((ov->flags & AE_RIG_OVERRIDE_HAS_EXPLICIT_PALETTE) != 0u) {
             if (ov->bone_count == 0u) return AE_RIG_POSE_ERR_BOUNDS;
+            if (ov->bone_count > AE_RIG_POSE_MAX_BONES) return AE_RIG_POSE_ERR_BONE_CAP;
             const uint64_t end = (uint64_t)ov->bone_palette_offset + (uint64_t)ov->bone_count;
             if (end > (uint64_t)desc->curr_bone_count) return AE_RIG_POSE_ERR_BOUNDS;
             if ((ov->flags & AE_RIG_OVERRIDE_HAS_PREV_PALETTE) != 0u) {
@@ -265,8 +269,9 @@ static inline int ae_rig_frame_desc_v1_validate(const AeRigFrameDescV1* desc) {
             if (ov->clip_index < 0) return AE_RIG_POSE_ERR_BOUNDS;
         }
         if ((ov->flags & AE_RIG_OVERRIDE_HAS_MORPH_WEIGHTS) != 0u) {
-            if (ov->morph_count == 0u || ov->morph_count > AE_RIG_POSE_MAX_MORPH_WEIGHTS) {
-                return AE_RIG_POSE_ERR_BOUNDS;
+            if (ov->morph_count == 0u) return AE_RIG_POSE_ERR_BOUNDS;
+            if (ov->morph_count > AE_RIG_POSE_MAX_MORPH_WEIGHTS) {
+                return AE_RIG_POSE_ERR_MORPH_CAP;
             }
             const uint64_t mend = (uint64_t)ov->morph_offset + (uint64_t)ov->morph_count;
             if (mend > (uint64_t)desc->morph_weight_count) return AE_RIG_POSE_ERR_BOUNDS;
