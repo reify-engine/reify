@@ -3699,8 +3699,8 @@ bool T1Renderer::render_frame(
                     asi.instanceCustomIndex                    = rt_idx & 0x00FFFFFFu;
                     asi.mask                                   = (((m.flags & T1_INST_FLAG_CAST_SHADOW) != 0u) ? 0x01u : 0x00u) | 0x02u;
                     asi.instanceShaderBindingTableRecordOffset = 0u;
-                    asi.flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
+                    asi.flags                                  = static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) |
+                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) : 0u);
                     asi.accelerationStructureReference         = blases_[mesh.blas_index].as.address;
                     scratch_tlas_insts_.push_back(asi);
                 }
@@ -4006,8 +4006,8 @@ bool T1Renderer::render_frame(
                     asi.instanceCustomIndex                    = rt_idx & 0x00FFFFFFu;
                     asi.mask                                   = (((flags & T1_INST_FLAG_CAST_SHADOW) != 0u) ? 0x01u : 0x00u) | 0x02u;
                     asi.instanceShaderBindingTableRecordOffset = 0u;
-                    asi.flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
+                    asi.flags                                  = static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) |
+                                                                 (!t1_mat_is_alpha_mask(mat_ref) ? static_cast<uint32_t>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) : 0u);
                     asi.accelerationStructureReference         = blases_[mesh.blas_index].as.address;
                     scratch_tlas_insts_.push_back(asi);
                 }
