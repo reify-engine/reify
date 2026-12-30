@@ -9,15 +9,20 @@
 //   6. C12 Why-Invisible & translucent pixel causal reverse query (`inspect_pixel` entity_id/cause_event_id)
 //   7. 2048x1152 2x2 visual verification contact sheet (`vfx_sheet.png`)
 
+#include "ae/vfx_batch_v1.h"
+#include "ae/vfx/vfx_renderer.hpp"
 #include "ae/vfx/vfx_sim.hpp"
 #include "ae/vfx/vfx_why.hpp"
 #include "vfx_test_scenes.hpp"
 
 #if defined(AE_VFX_HAS_VULKAN)
-#include "ae/vfx/vfx_renderer.hpp"
 #include "ae/gfx/inspect_causal.hpp"
 #include "ae/gfx/t1_renderer.hpp"
 #include "ae/gfx/t1_rhi.hpp"
+#endif
+
+#if defined(AE_VFX_HAS_METAL)
+#include "ae/gfx/t1_metal.hpp"
 #endif
 
 #include <algorithm>
@@ -180,6 +185,55 @@ int run_cpu_tests(bool print_cross_arch_only) {
     std::printf("CROSS_ARCH_60TICK_SHA256=%s\n", sha_8t.c_str());
     std::printf("[CPU BENCH] 100k particles + 256 ribbons + 1024 decals (8T, n=%zu): p50=%.3f ms, p95=%.3f ms, heap_allocs=%llu\n",
                 tick_ms_8t.size(), p50_ms, p95_ms, static_cast<unsigned long long>(zero_alloc_violations));
+
+    // 4. Sidecar `ae/vfx_batch_v1.h` ABI validation & deterministic hashing (C23/C++23 zero-padding)
+    {
+        auto dummy_query = +[](const void*, const void*, double, AeVfxFrameDescV1*, void*, uint32_t) -> int {
+            return AE_VFX_BATCH_OK;
+        };
+        AeVfxBatchV1 api{};
+        api.vfx_version     = AE_VFX_BATCH_V1_VERSION;
+        api.struct_size     = static_cast<uint32_t>(sizeof(AeVfxBatchV1));
+        api.layout_hash     = AE_VFX_BATCH_V1_LAYOUT_HASH;
+        api.v3_layout_hash  = ae_abi_v3_compute_layout_hash();
+        api.max_particles   = kDefaultMaxParticles;
+        api.scratch_bytes   = 0u;
+        api.query_frame_vfx = dummy_query;
+        CHECK(api.layout_hash != 0ULL, "AE_VFX_BATCH_V1_LAYOUT_HASH must be non-zero");
+        CHECK(ae_vfx_batch_v1_validate(&api) == AE_VFX_BATCH_OK, "valid AeVfxBatchV1 must pass validation");
+
+        AeVfxBatchV1 bad = api;
+        bad.struct_size = 4u;
+        CHECK(ae_vfx_batch_v1_validate(&bad) == AE_VFX_BATCH_ERR_SIZE, "bad struct_size must fail closed");
+        bad = api; bad.layout_hash ^= 1ULL;
+        CHECK(ae_vfx_batch_v1_validate(&bad) == AE_VFX_BATCH_ERR_LAYOUT_HASH, "bad layout_hash must fail closed");
+        bad = api; bad.v3_layout_hash ^= 1ULL;
+        CHECK(ae_vfx_batch_v1_validate(&bad) == AE_VFX_BATCH_ERR_V3_LAYOUT_MISMATCH, "bad v3_layout_hash must fail closed");
+        bad = api; bad.query_frame_vfx = nullptr;
+        CHECK(ae_vfx_batch_v1_validate(&bad) == AE_VFX_BATCH_ERR_NULL_QUERY, "null query fn must fail closed");
+
+        AeVfxFrameDescV1 desc = make_vfx_frame_desc_v1(w_8t, 1.0f, 0u);
+        CHECK(ae_vfx_frame_desc_v1_validate(&desc) == AE_VFX_BATCH_OK, "valid VfxWorld batch desc must pass validation");
+        CHECK(desc.batch_hash_64 == ae_vfx_frame_desc_v1_hash(&desc), "AeVfxFrameDescV1 hash must be deterministic");
+
+        AeVfxFrameDescV1 bad_desc = desc;
+        bad_desc.reserved_zero = 1u;
+        CHECK(ae_vfx_frame_desc_v1_validate(&bad_desc) == AE_VFX_BATCH_ERR_RESERVED_NONZERO, "non-zero reserved_zero must fail closed");
+        bad_desc = desc;
+        bad_desc.ribbon_index_count = 5u; // Not multiple of 3
+        CHECK(ae_vfx_frame_desc_v1_validate(&bad_desc) == AE_VFX_BATCH_ERR_BOUNDS, "non-tri-aligned ribbon_index_count must fail closed");
+
+        const AeVfxRibbonVertV1 dummy_rv[2]{};
+        const uint32_t oob_ri[3] = {0u, 1u, 99u};
+        AeVfxFrameDescV1 oob_desc{};
+        oob_desc.ribbon_vertex_count = 2u;
+        oob_desc.ribbon_index_count  = 3u;
+        oob_desc.ribbon_vertices     = dummy_rv;
+        oob_desc.ribbon_indices      = oob_ri;
+        CHECK(ae_vfx_frame_desc_v1_validate(&oob_desc) == AE_VFX_BATCH_ERR_INDEX_OOB, "OOB ribbon index must fail closed");
+        std::printf("[PASS] ae/vfx_batch_v1.h sidecar ABI validation & layout_hash=0x%016llx\n",
+                    static_cast<unsigned long long>(api.layout_hash));
+    }
 #if !AE_C22_HAS_ASAN
     if (!print_cross_arch_only && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
         CHECK(p50_ms <= 1.20, "CPU 8T 1-tick simulation must be <= 1.20 ms");
@@ -867,6 +921,255 @@ int run_gpu_tests(const std::string& sheet_out_path) {
 
 #endif // AE_VFX_HAS_VULKAN
 
+#if defined(AE_VFX_HAS_METAL)
+
+int run_metal_gpu_tests() {
+    using namespace ae::vfx;
+    using namespace ae::gfx;
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 360u;
+    constexpr float kDt = 1.0f / 60.0f;
+
+    T1MetalRenderer t1;
+    T1MetalConfig tcfg{};
+    tcfg.width = kW;
+    tcfg.height = kH;
+    tcfg.csm_resolution = 512u;
+    tcfg.local_shadow_atlas_res = 2048u;
+    tcfg.enable_validation = true;
+    std::string err;
+    CHECK(t1.init(tcfg, err), ("T1MetalRenderer init failed: " + err).c_str());
+
+    VfxMetalRenderer vfx;
+    VfxRendererConfig vcfg{};
+    vcfg.width = kW;
+    vcfg.height = kH;
+    vcfg.max_particles = 32768u;
+    vcfg.max_ribbon_vertices = 32768u;
+    vcfg.max_ribbon_indices = 98304u;
+    vcfg.max_decals = 256u;
+    CHECK(vfx.init(t1, vcfg, err), ("VfxMetalRenderer init failed: " + err).c_str());
+
+    T1PbrMaterial mat_stone{}, mat_wall{}, mat_black{};
+    mat_stone.base_color_factor[0] = 0.28f; mat_stone.base_color_factor[1] = 0.30f; mat_stone.base_color_factor[2] = 0.34f; mat_stone.pbr_factors[1] = 0.72f;
+    mat_wall.base_color_factor[0]  = 0.38f; mat_wall.base_color_factor[1]  = 0.36f; mat_wall.base_color_factor[2]  = 0.33f; mat_wall.pbr_factors[1]  = 0.80f;
+    mat_black.base_color_factor[0] = 0.0f;  mat_black.base_color_factor[1] = 0.0f;  mat_black.base_color_factor[2] = 0.0f;  mat_black.pbr_factors[1] = 1.0f;
+    const uint32_t m_stone = t1.register_material(mat_stone);
+    const uint32_t m_wall  = t1.register_material(mat_wall);
+    const uint32_t m_black = t1.register_material(mat_black);
+
+    const uint32_t mesh_floor = test_scenes::register_box_mesh(t1, 14.0f, 0.25f, 14.0f, m_stone);
+    const uint32_t mesh_wall  = test_scenes::register_box_mesh(t1, 3.6f, 2.2f, 0.35f, m_wall);
+    const uint32_t mesh_black = test_scenes::register_box_mesh(t1, 16.0f, 0.25f, 16.0f, m_black);
+
+    T1SceneAtmosphere atm{};
+    atm.exposure = 1.15f;
+    atm.sky_horizon[0] = 0.09f; atm.sky_horizon[1] = 0.12f; atm.sky_horizon[2] = 0.18f;
+    atm.sky_zenith[0]  = 0.03f; atm.sky_zenith[1]  = 0.05f; atm.sky_zenith[2]  = 0.10f;
+
+    // 1. Projected Decal Anti-Wall-Stretch (Metal Y-up NDC + oct world normal)
+    {
+        T1MetalFrameRecorder rec;
+        rec.reset(kW, kH);
+        rec.set_atmosphere(atm);
+        const AeFrameCameraV3 cam = test_scenes::make_camera(0.4f, 4.4f, 7.6f, 0.0f, 0.7f, -0.4f, kW, kH, 46.0f);
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        v3.set_camera(&rec, &cam);
+        const auto i_fl = test_scenes::make_inst(mesh_floor, m_stone, 1201u, 0.0f, -0.25f, 0.0f);
+        const auto i_wl = test_scenes::make_inst(mesh_wall,  m_wall,  1202u, 0.0f,  2.2f, -2.2f); // front face at z = -1.85
+        v3.push_instance_3d(&rec, &i_fl);
+        v3.push_instance_3d(&rec, &i_wl);
+
+        T1FrameStats t1st{};
+        T1ReadbackData base_rb{};
+        CHECK(t1.render_frame(rec, true, t1st, &base_rb), "Metal decal baseline render failed");
+
+        VfxWorld w_dec(1024u);
+        w_dec.reset(0xDECA1C22ULL);
+        DecalDesc d_overlap{};
+        d_overlap.entity_id = 7301u; d_overlap.pattern = DecalPattern::Scorch;
+        d_overlap.center[0] = 0.0f; d_overlap.center[1] = 0.45f; d_overlap.center[2] = -1.55f;
+        d_overlap.normal[0] = 0.0f; d_overlap.normal[1] = 1.0f;  d_overlap.normal[2] = 0.0f;
+        d_overlap.half_extents[0] = 1.35f; d_overlap.half_extents[1] = 1.25f; d_overlap.half_extents[2] = 1.35f;
+        d_overlap.normal_fade_cos = 0.65f;
+        d_overlap.albedo_rgba[0] = 0.03f; d_overlap.albedo_rgba[1] = 0.02f; d_overlap.albedo_rgba[2] = 0.02f; d_overlap.albedo_rgba[3] = 0.95f;
+        d_overlap.emissive_rgb[0] = 2.4f; d_overlap.emissive_rgb[1] = 0.75f; d_overlap.emissive_rgb[2] = 0.12f;
+        w_dec.decals().spawn_decal(d_overlap);
+        w_dec.step(kDt, 1u, nullptr);
+
+        VfxRenderOptions ro{};
+        ro.request_readback = true;
+        VfxRenderStats vst{};
+        VfxReadbackData rb{};
+        CHECK(vfx.render_on_t1(t1, cam, T1CameraProjection{}, w_dec, ro, vst, &rb), "Metal Pass 1 decal render failed");
+
+        float v_m[16], p_m[16], vp_m[16], ivp_m[16];
+        T1MetalRenderer::compute_camera_matrices(cam, v_m, p_m, vp_m, ivp_m);
+        int fx = 0, fy = 0, wx = 0, wy = 0;
+        const float fp[3] = {0.0f, 0.02f, -1.30f};
+        const float wp[3] = {0.0f, 0.85f, -1.85f};
+        CHECK(T1MetalRenderer::project_world_to_pixel(vp_m, kW, kH, fp, fx, fy), "floor point must project on-screen");
+        CHECK(T1MetalRenderer::project_world_to_pixel(vp_m, kW, kH, wp, wx, wy), "wall point must project on-screen");
+        auto px_delta = [&](int x, int y) {
+            const size_t i = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
+            return (std::abs(int(rb.rgba8[i]) - int(base_rb.rgba8[i])) +
+                    std::abs(int(rb.rgba8[i + 1]) - int(base_rb.rgba8[i + 1])) +
+                    std::abs(int(rb.rgba8[i + 2]) - int(base_rb.rgba8[i + 2]))) / 3.0;
+        };
+        const double floor_delta = px_delta(fx, fy);
+        const double wall_delta  = px_delta(wx, wy);
+        std::printf("[METAL DECAL ANTI-STRETCH] floor(%d,%d) delta=%.2f vs vertical_wall(%d,%d) delta=%.2f\n",
+                    fx, fy, floor_delta, wx, wy, wall_delta);
+        CHECK(floor_delta > 15.0 && wall_delta < 1.5,
+              "Metal projected decal must modulate floor strongly while suppressing vertical wall stretching");
+    }
+
+    // 2. WBOIT Order-Independence (Forward vs Reverse vs Shuffled) + 3x 0-bit Determinism + Sidecar Batch Parity
+    {
+        T1MetalFrameRecorder rec;
+        rec.reset(kW, kH);
+        rec.set_atmosphere(atm);
+        const AeFrameCameraV3 cam = test_scenes::make_camera(0.0f, 3.0f, 8.8f, 0.0f, 1.3f, 0.0f, kW, kH, 46.0f);
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        v3.set_camera(&rec, &cam);
+        const auto i_fl = test_scenes::make_inst(mesh_floor, m_stone, 1301u, 0.0f, -0.25f, 0.0f);
+        v3.push_instance_3d(&rec, &i_fl);
+
+        VfxWorld w_oi(16384u);
+        w_oi.reset(0x017C22ULL);
+        ForceFieldDesc ff{};
+        ff.gravity[1] = 0.6f; ff.linear_drag = 0.55f; ff.vortex_strength = 4.0f; ff.curl_strength = 2.6f;
+        w_oi.particles().set_force_field(ff);
+
+        EmitterDesc e1{};
+        e1.entity_id = 5001u; e1.seed_salt = 1u; e1.shape = EmitterShape::Sphere; e1.style = ParticleStyle::Fire;
+        e1.position[0] = -1.2f; e1.position[1] = 1.1f; e1.position[2] = 0.5f;
+        e1.shape_extents[0] = 0.65f; e1.speed_min = 0.5f; e1.speed_max = 1.8f;
+        e1.lifetime_min = 3.0f; e1.lifetime_max = 4.0f; e1.size_scale = 1.1f; e1.burst_count = 3000u;
+        w_oi.particles().add_emitter(e1);
+
+        EmitterDesc e2 = e1;
+        e2.entity_id = 5002u; e2.seed_salt = 2u; e2.style = ParticleStyle::MagicGlow;
+        e2.position[0] = -0.3f; e2.position[1] = 1.3f; e2.position[2] = 0.0f;
+        e2.curve.stops[0] = {0.0f, 0.35f, 1.85f, 2.95f, 0.55f, 0.28f};
+        e2.curve.stops[1] = {0.4f, 0.55f, 0.95f, 2.60f, 0.50f, 0.34f};
+        e2.curve.stops[2] = {0.8f, 1.45f, 0.35f, 2.10f, 0.35f, 0.40f};
+        e2.curve.stops[3] = {1.0f, 0.20f, 0.20f, 0.80f, 0.00f, 0.45f};
+        w_oi.particles().add_emitter(e2);
+
+        RibbonDesc rd{};
+        rd.entity_id = 5003u; rd.lifetime_sec = 2.0f; rd.base_width = 0.45f; rd.subdivisions = 5u;
+        rd.head_rgba[0] = 0.35f; rd.head_rgba[1] = 2.4f; rd.head_rgba[2] = 1.6f; rd.head_rgba[3] = 0.90f;
+        const uint32_t rid = w_oi.ribbons().create_ribbon(rd);
+        for (int k = 0; k < 18; ++k) {
+            const float u = static_cast<float>(k) / 17.0f;
+            float sn = 0.0f, cs = 1.0f;
+            ae::core::det_sincos(-1.2f + u * 2.4f, sn, cs);
+            const float p[3] = {sn * 2.2f - 0.3f, 2.1f + 0.45f * cs, 1.2f + 0.5f * cs};
+            const float s[3] = {0.0f, 1.0f, 0.0f};
+            w_oi.ribbons().push_sample(rid, p, s, 1.0f);
+        }
+        DecalDesc dd{};
+        dd.entity_id = 5004u; dd.pattern = DecalPattern::RuneRing;
+        dd.center[0] = -0.8f; dd.center[1] = 0.0f; dd.center[2] = 2.0f;
+        dd.half_extents[0] = 1.5f; dd.half_extents[1] = 0.5f; dd.half_extents[2] = 1.5f;
+        dd.emissive_rgb[0] = 1.4f; dd.emissive_rgb[1] = 0.7f; dd.emissive_rgb[2] = 3.2f;
+        w_oi.decals().spawn_decal(dd);
+
+        for (int t = 0; t < 16; ++t) w_oi.step(kDt, 1u, nullptr);
+
+        auto render_order = [&](bool rev, uint32_t shuf_seed, VfxReadbackData& out_rb, std::string& out_sha) -> int {
+            T1FrameStats st{};
+            CHECK(t1.render_frame(rec, false, st), "Metal WBOIT T1 render failed");
+            VfxRenderOptions ro{};
+            ro.request_readback = true;
+            ro.reverse_particle_order = rev;
+            ro.shuffle_particle_seed = shuf_seed;
+            VfxRenderStats vst{};
+            CHECK(vfx.render_on_t1(t1, cam, T1CameraProjection{}, w_oi, ro, vst, &out_rb), "Metal WBOIT VFX render failed");
+            out_sha = vst.frame_sha256;
+            return 0;
+        };
+
+        VfxReadbackData rb_fwd{}, rb_fwd2{}, rb_rev{}, rb_shuf{};
+        std::string sha_f1, sha_f2, sha_rev, sha_shuf;
+        if (render_order(false, 0u, rb_fwd, sha_f1) != 0) return 1;
+        if (render_order(false, 0u, rb_fwd2, sha_f2) != 0) return 1;
+        if (render_order(true,  0u, rb_rev, sha_rev) != 0) return 1;
+        if (render_order(false, 0xCAFE1234u, rb_shuf, sha_shuf) != 0) return 1;
+        CHECK(sha_f1 == sha_f2, "Metal 3-pass VFX must be 0-bit deterministic across repeated frames");
+
+        const auto diff_rev  = test_scenes::compute_rgb_diff(rb_fwd.rgba8, rb_rev.rgba8);
+        const auto diff_shuf = test_scenes::compute_rgb_diff(rb_fwd.rgba8, rb_shuf.rgba8);
+        std::printf("[METAL WBOIT ORDER-INDEP] Fwd vs Rev: MAE=%.4f/255 PSNR=%.2f dB | Fwd vs Shuf: MAE=%.4f/255 PSNR=%.2f dB\n",
+                    diff_rev.mae_u8, diff_rev.psnr_db, diff_shuf.mae_u8, diff_shuf.psnr_db);
+        CHECK(diff_rev.mae_u8  <= 0.5 && diff_rev.psnr_db  >= 52.0, "Metal WBOIT Reverse order must achieve MAE<=0.5/255 & PSNR>=52 dB");
+        CHECK(diff_shuf.mae_u8 <= 0.5 && diff_shuf.psnr_db >= 52.0, "Metal WBOIT Shuffled order must achieve MAE<=0.5/255 & PSNR>=52 dB");
+
+        // Direct sidecar `AeVfxFrameDescV1` batch parity & fail-closed validation
+        T1FrameStats st{};
+        CHECK(t1.render_frame(rec, false, st), "Metal batch T1 render failed");
+        AeVfxFrameDescV1 batch = make_vfx_frame_desc_v1(w_oi, 0.0f, 0u);
+        VfxRenderOptions ro{};
+        ro.request_readback = true;
+        VfxRenderStats bst{};
+        VfxReadbackData brb{};
+        std::string berr;
+        CHECK(vfx.render_batch_on_t1(t1, cam, T1CameraProjection{}, batch, ro, bst, &brb, &berr),
+              ("Metal render_batch_on_t1 failed: " + berr).c_str());
+        CHECK(bst.frame_sha256 == sha_f1, "Metal render_batch_on_t1 must match render_on_t1 0-bit!");
+
+        batch.reserved_zero = 1u;
+        berr.clear();
+        CHECK(!vfx.render_batch_on_t1(t1, cam, T1CameraProjection{}, batch, ro, bst, nullptr, &berr) && !berr.empty(),
+              "Metal render_batch_on_t1 must fail closed on invalid AeVfxFrameDescV1");
+        std::printf("[PASS METAL VFX] 3-pass parity, WBOIT order-independence & AeVfxFrameDescV1 batch sha=%s\n",
+                    sha_f1.substr(0, 16).c_str());
+    }
+
+    // 3. Dark-room zero-NaN decal guard on Metal
+    {
+        T1MetalFrameRecorder rec;
+        rec.reset(kW, kH);
+        const AeFrameCameraV3 cam = test_scenes::make_camera(0.0f, 3.0f, 0.01f, 0.0f, 0.0f, 0.0f, kW, kH, 45.0f);
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        v3.set_camera(&rec, &cam);
+        const auto i_bl = test_scenes::make_inst(mesh_black, m_black, 1401u, 0.0f, -0.25f, 0.0f);
+        v3.push_instance_3d(&rec, &i_bl);
+        T1FrameStats st{};
+        CHECK(t1.render_frame(rec, false, st), "Metal dark-room T1 render failed");
+
+        VfxWorld w_dark(64u);
+        w_dark.reset(1u);
+        DecalDesc dec{};
+        dec.entity_id = 50u; dec.pattern = DecalPattern::Scorch;
+        dec.half_extents[0] = 1.5f; dec.half_extents[1] = 0.5f; dec.half_extents[2] = 1.5f;
+        dec.albedo_rgba[0] = 0.8f; dec.albedo_rgba[1] = 0.8f; dec.albedo_rgba[2] = 0.8f; dec.albedo_rgba[3] = 0.9f;
+        w_dark.decals().spawn_decal(dec);
+        w_dark.step(kDt);
+
+        VfxRenderOptions ro{};
+        ro.request_readback = true;
+        ro.sun_dir[0] = 0.0f; ro.sun_dir[1] = 0.0f; ro.sun_dir[2] = 0.0f;
+        ro.sun_intensity = 0.0f;
+        VfxRenderStats dst{};
+        VfxReadbackData drb{};
+        CHECK(vfx.render_on_t1(t1, cam, T1CameraProjection{}, w_dark, ro, dst, &drb), "Metal dark-room decal render failed");
+        uint32_t bright = 0u;
+        for (size_t i = 0u; i < kW * kH; ++i) {
+            if (drb.rgba8[i * 4u] > 16u || drb.rgba8[i * 4u + 1u] > 16u || drb.rgba8[i * 4u + 2u] > 16u) ++bright;
+        }
+        CHECK(bright == 0u, "Metal dark-room decal with sun=0 & ambient=0 must stay black (0 NaN)");
+    }
+
+    CHECK(t1.validation_error_count() == 0u, "Metal validation error count must be 0");
+    vfx.shutdown();
+    t1.shutdown();
+    return 0;
+}
+
+#endif // AE_VFX_HAS_METAL
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -885,6 +1188,11 @@ int main(int argc, char** argv) {
 #if defined(AE_VFX_HAS_VULKAN)
     if (!cpu_only) {
         if (run_gpu_tests(sheet_out) != 0) return 1;
+    }
+#elif defined(AE_VFX_HAS_METAL)
+    (void)sheet_out;
+    if (!cpu_only) {
+        if (run_metal_gpu_tests() != 0) return 1;
     }
 #else
     (void)sheet_out;

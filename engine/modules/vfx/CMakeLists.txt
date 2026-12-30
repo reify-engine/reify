@@ -3,8 +3,11 @@
 # and conditionally builds Vulkan GPU decal/WBOIT/soft-particle passes when `ae_gfx` (non-Apple) is active.
 
 set(_ae_vfx_has_vk OFF)
+set(_ae_vfx_has_metal OFF)
 if(TARGET ae_gfx AND NOT APPLE)
   set(_ae_vfx_has_vk ON)
+elseif(TARGET ae_gfx AND APPLE)
+  set(_ae_vfx_has_metal ON)
 endif()
 
 set(_ae_vfx_srcs
@@ -12,6 +15,16 @@ set(_ae_vfx_srcs
   "${CMAKE_CURRENT_SOURCE_DIR}/src/vfx_ribbon_decal.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/vfx_why.cpp"
 )
+
+if(_ae_vfx_has_metal)
+  find_package(PNG REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  find_library(AE_VFX_METAL_FRAMEWORK Metal REQUIRED)
+  find_library(AE_VFX_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+  list(APPEND _ae_vfx_srcs
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfx_renderer_metal.mm"
+  )
+endif()
 
 if(_ae_vfx_has_vk)
   find_package(Vulkan REQUIRED)
@@ -96,6 +109,25 @@ if(_ae_vfx_has_vk)
       $<BUILD_INTERFACE:AE_VFX_SHADER_SPV_DIR="${_vfx_spv_dir}">
   )
   set_property(GLOBAL PROPERTY REIFY_VFX_SHADER_SPV_DIR "${_vfx_spv_dir}")
+endif()
+
+if(_ae_vfx_has_metal)
+  set_target_properties(ae_vfx PROPERTIES
+    OBJCXX_STANDARD 20
+    OBJCXX_STANDARD_REQUIRED ON
+    OBJCXX_EXTENSIONS OFF
+  )
+  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/vfx_renderer_metal.mm" PROPERTIES
+    COMPILE_OPTIONS "-fobjc-arc"
+  )
+  target_link_libraries(ae_vfx PUBLIC
+    ae_gfx
+    PNG::PNG
+    OpenSSL::Crypto
+    ${AE_VFX_METAL_FRAMEWORK}
+    ${AE_VFX_FOUNDATION_FRAMEWORK}
+  )
+  target_compile_definitions(ae_vfx PUBLIC AE_VFX_HAS_METAL=1)
 endif()
 
 if(AE_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/tests/vfx/ae_c22_vfx_test.cpp")

@@ -244,6 +244,9 @@ public:
     void               reclaim_completed_uploads();  // Non-blocking poll of timeline semaphore -> free completed ring/deferred items
     void               wait_async_uploads();         // Explicit wait (for test teardown / readback sync)
     void               reset_sync_stall_counter() noexcept { sync_fence_stall_count_ = 0u; }
+    [[nodiscard]] uint64_t completed_timeline() const noexcept { return query_completed_timeline(); }
+    [[nodiscard]] uint64_t submitted_timeline() const noexcept { return submitted_timeline_; }
+    void               wait_idle() const noexcept { if (dev_ != VK_NULL_HANDLE) vkDeviceWaitIdle(dev_); }
 
     // Legacy synchronous upload helpers (kept for setup-time compatibility; records sync_fence_stall_count)
     bool upload_buffer_sync(BufferHandle dst_h, const void* data, uint64_t bytes, uint64_t dst_offset = 0);

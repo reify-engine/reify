@@ -5,6 +5,7 @@
 // - Pass 3: Single-Pass Fullscreen WBOIT + Decal Composite onto opaque color target + deterministic front-most
 //           translucent causal ID (`trans_packed_id`) integration with C12 `InspectCapture` & `Why-Invisible`.
 
+#include "ae/vfx_batch_v1.h"
 #include "ae/vfx/vfx_sim.hpp"
 #include "ae/vfx/vfx_types.hpp"
 #include "ae/vfx/vfx_why.hpp"
@@ -16,12 +17,66 @@
 #include <vulkan/vulkan.h>
 #endif
 
+#if defined(AE_VFX_HAS_METAL)
+#include "ae/gfx/t1_metal.hpp"
+#endif
+
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace ae::vfx {
+
+// Compile-time 1:1 binary layout parity between C23 sidecar `ae/vfx_batch_v1.h` and GPU VFX structs
+static_assert(sizeof(AeVfxParticleV1) == sizeof(VfxParticleInstanceGpu));
+static_assert(alignof(AeVfxParticleV1) == alignof(VfxParticleInstanceGpu));
+static_assert(offsetof(AeVfxParticleV1, pos_size) == offsetof(VfxParticleInstanceGpu, pos_size));
+static_assert(offsetof(AeVfxParticleV1, color_rgba) == offsetof(VfxParticleInstanceGpu, color_rgba));
+static_assert(offsetof(AeVfxParticleV1, anim_soft) == offsetof(VfxParticleInstanceGpu, anim_soft));
+static_assert(offsetof(AeVfxParticleV1, meta) == offsetof(VfxParticleInstanceGpu, meta));
+
+static_assert(sizeof(AeVfxRibbonVertV1) == sizeof(VfxRibbonVertexGpu));
+static_assert(alignof(AeVfxRibbonVertV1) == alignof(VfxRibbonVertexGpu));
+static_assert(offsetof(AeVfxRibbonVertV1, pos_u) == offsetof(VfxRibbonVertexGpu, pos_u));
+static_assert(offsetof(AeVfxRibbonVertV1, color_rgba) == offsetof(VfxRibbonVertexGpu, color_rgba));
+static_assert(offsetof(AeVfxRibbonVertV1, params) == offsetof(VfxRibbonVertexGpu, params));
+static_assert(offsetof(AeVfxRibbonVertV1, meta) == offsetof(VfxRibbonVertexGpu, meta));
+
+static_assert(sizeof(AeVfxDecalV1) == sizeof(VfxDecalGpu));
+static_assert(alignof(AeVfxDecalV1) == alignof(VfxDecalGpu));
+static_assert(offsetof(AeVfxDecalV1, world_from_decal) == offsetof(VfxDecalGpu, world_from_decal));
+static_assert(offsetof(AeVfxDecalV1, world_to_decal) == offsetof(VfxDecalGpu, world_to_decal));
+static_assert(offsetof(AeVfxDecalV1, decal_normal_fade) == offsetof(VfxDecalGpu, decal_normal_fade));
+static_assert(offsetof(AeVfxDecalV1, albedo_rgba) == offsetof(VfxDecalGpu, albedo_rgba));
+static_assert(offsetof(AeVfxDecalV1, emissive_rough) == offsetof(VfxDecalGpu, emissive_rough));
+static_assert(offsetof(AeVfxDecalV1, meta) == offsetof(VfxDecalGpu, meta));
+
+// Zero-copy view of a `VfxWorld`'s GPU arrays as an `AeVfxFrameDescV1` sidecar descriptor.
+inline AeVfxFrameDescV1 make_vfx_frame_desc_v1(const VfxWorld& world,
+                                               float time_sec = 0.0f,
+                                               uint32_t flags = 0u) noexcept {
+    AeVfxFrameDescV1 desc{};
+    const auto& p = world.particles().gpu_instances();
+    const auto& rv = world.ribbons().gpu_vertices();
+    const auto& ri = world.ribbons().gpu_indices();
+    const auto& d = world.decals().gpu_decals();
+    desc.particle_count      = static_cast<uint32_t>(p.size());
+    desc.ribbon_vertex_count = static_cast<uint32_t>(rv.size());
+    desc.ribbon_index_count  = static_cast<uint32_t>(ri.size());
+    desc.decal_count         = static_cast<uint32_t>(d.size());
+    desc.flags               = flags;
+    desc.reserved_zero       = 0u;
+    desc.time_sec            = time_sec;
+    desc.reserved_pad0       = 0u;
+    desc.particles           = p.empty()  ? nullptr : reinterpret_cast<const AeVfxParticleV1*>(p.data());
+    desc.ribbon_vertices     = rv.empty() ? nullptr : reinterpret_cast<const AeVfxRibbonVertV1*>(rv.data());
+    desc.ribbon_indices      = ri.empty() ? nullptr : ri.data();
+    desc.decals              = d.empty()  ? nullptr : reinterpret_cast<const AeVfxDecalV1*>(d.data());
+    desc.batch_hash_64       = ae_vfx_frame_desc_v1_hash(&desc);
+    return desc;
+}
 
 struct VfxRendererConfig {
     uint32_t    width               = 1920u;
@@ -194,5 +249,51 @@ private:
 };
 
 #endif // AE_VFX_HAS_VULKAN
+
+#if defined(AE_VFX_HAS_METAL)
+
+// Apple Metal T1 3-Pass VFX Renderer:
+//   - Pass 1: Reversed-Z Depth-Projected Decals (world pos reconstruction + oct world normal / depth-deriv fallback)
+//   - Pass 2: Weighted Blended OIT (McGuire & Bavoil) + Soft Particles (Particles + Spline Ribbons)
+//   - Pass 3: Fullscreen Compute Composite matching Vulkan `vfx_wboit_comp.comp:50-87` 1:1
+class VfxMetalRenderer {
+public:
+    VfxMetalRenderer();
+    ~VfxMetalRenderer();
+
+    VfxMetalRenderer(const VfxMetalRenderer&) = delete;
+    VfxMetalRenderer& operator=(const VfxMetalRenderer&) = delete;
+
+    // Initializes Metal VFX targets & 3-pass pipelines bound to `t1`'s device/queue and enables
+    // world-normal storage on `t1` for exact decal normal-angle anti-stretch attenuation.
+    [[nodiscard]] bool init(ae::gfx::T1MetalRenderer& t1, const VfxRendererConfig& cfg, std::string& out_error);
+    void shutdown();
+
+    [[nodiscard]] bool render_on_t1(
+        const ae::gfx::T1MetalRenderer& t1,
+        const AeFrameCameraV3& cam,
+        const ae::gfx::T1CameraProjection& proj,
+        const VfxWorld& world,
+        const VfxRenderOptions& opts,
+        VfxRenderStats& out_stats,
+        VfxReadbackData* out_readback = nullptr);
+
+    // Direct zero-copy sidecar ABI batch submission (validates `batch` fail-closed via `ae_vfx_frame_desc_v1_validate`).
+    [[nodiscard]] bool render_batch_on_t1(
+        const ae::gfx::T1MetalRenderer& t1,
+        const AeFrameCameraV3& cam,
+        const ae::gfx::T1CameraProjection& proj,
+        const AeVfxFrameDescV1& batch,
+        const VfxRenderOptions& opts,
+        VfxRenderStats& out_stats,
+        VfxReadbackData* out_readback = nullptr,
+        std::string* out_error = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+#endif // AE_VFX_HAS_METAL
 
 } // namespace ae::vfx

@@ -34,6 +34,80 @@
 
 namespace ae::gfx {
 
+#ifndef AE_GFX_ASSET_HANDLE_DEFINED
+#define AE_GFX_ASSET_HANDLE_DEFINED
+
+// 32-bit generational asset handle (20-bit slot index + 12-bit generation in [1..4095], 0 = invalid).
+// Shared identically between Vulkan T1Renderer and Apple Metal T1MetalRenderer.
+struct T1MeshHandle {
+    uint32_t raw = 0u;
+
+    [[nodiscard]] static constexpr T1MeshHandle make(uint32_t slot, uint32_t gen) noexcept {
+        if (slot >= 0x00100000u || gen == 0u) return T1MeshHandle{0u};
+        const uint32_t g12 = ((gen - 1u) % 4095u) + 1u;
+        return T1MeshHandle{(g12 << 20) | (slot & 0x000FFFFFu)};
+    }
+    [[nodiscard]] constexpr uint32_t slot() const noexcept { return raw & 0x000FFFFFu; }
+    [[nodiscard]] constexpr uint32_t generation() const noexcept { return (raw >> 20) & 0x0FFFu; }
+    [[nodiscard]] constexpr bool     valid() const noexcept {
+        return raw != 0u && raw != T1_INVALID_INDEX && generation() != 0u;
+    }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] constexpr bool operator==(const T1MeshHandle& o) const noexcept { return raw == o.raw; }
+    [[nodiscard]] constexpr bool operator!=(const T1MeshHandle& o) const noexcept { return raw != o.raw; }
+};
+static_assert(sizeof(T1MeshHandle) == 4u, "T1MeshHandle must be 32 bits");
+
+struct T1TextureHandle {
+    uint32_t raw = 0u;
+
+    [[nodiscard]] static constexpr T1TextureHandle make(uint32_t slot, uint32_t gen) noexcept {
+        if (slot >= 0x00100000u || gen == 0u) return T1TextureHandle{0u};
+        const uint32_t g12 = ((gen - 1u) % 4095u) + 1u;
+        return T1TextureHandle{(g12 << 20) | (slot & 0x000FFFFFu)};
+    }
+    [[nodiscard]] constexpr uint32_t slot() const noexcept { return raw & 0x000FFFFFu; }
+    [[nodiscard]] constexpr uint32_t generation() const noexcept { return (raw >> 20) & 0x0FFFu; }
+    [[nodiscard]] constexpr bool     valid() const noexcept {
+        return raw != 0u && raw != T1_INVALID_INDEX && generation() != 0u;
+    }
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] constexpr bool operator==(const T1TextureHandle& o) const noexcept { return raw == o.raw; }
+    [[nodiscard]] constexpr bool operator!=(const T1TextureHandle& o) const noexcept { return raw != o.raw; }
+};
+static_assert(sizeof(T1TextureHandle) == 4u, "T1TextureHandle must be 32 bits");
+
+struct T1AssetLifecycleStats {
+    uint32_t live_static_meshes        = 0u;
+    uint32_t live_skinned_meshes       = 0u;
+    uint32_t live_material_textures    = 0u;
+    uint32_t pending_deferred_reclaims = 0u;
+    uint64_t total_deferred_enqueued   = 0u;
+    uint64_t total_deferred_reclaimed  = 0u;
+    uint64_t stale_handle_rejections   = 0u;
+    uint32_t vbo_used_verts            = 0u;
+    uint32_t ibo_used_indices          = 0u;
+    uint32_t skin_bind_used_verts      = 0u;
+    uint32_t skin_prev_used_verts      = 0u;
+    uint32_t morph_delta_used_elems    = 0u;
+    uint32_t vbo_high_water_verts      = 0u;
+    uint32_t ibo_high_water_indices    = 0u;
+    uint32_t deferred_frame_window     = 3u;
+};
+
+#endif // AE_GFX_ASSET_HANDLE_DEFINED
+
+// Opaque ARC-unowned Objective-C/Metal handles for independent post/VFX modules (pure C++ header safe).
+struct T1MetalExternalTargets {
+    void*    device     = nullptr; // id<MTLDevice>
+    void*    queue      = nullptr; // id<MTLCommandQueue>
+    void*    color_out  = nullptr; // id<MTLTexture> (RGBA8Unorm)
+    void*    depth      = nullptr; // id<MTLTexture> (Depth32Float, Reversed-Z)
+    void*    octn_flags = nullptr; // id<MTLTexture> (R32Uint, optional oct-encoded world normal)
+    uint32_t width      = 0u;
+    uint32_t height     = 0u;
+};
+
 struct T1MetalConfig {
     uint32_t width                     = 1920u;
     uint32_t height                    = 1080u;
@@ -132,6 +206,7 @@ struct T1MetalMemoryBreakdown {
 
 struct T1MetalMeshAllocation {
     uint32_t mesh_id          = 0u;
+    uint32_t generation       = 1u;
     uint32_t vertex_offset    = 0u;
     uint32_t vertex_count     = 0u;
     uint32_t vertex_capacity  = 0u;
@@ -139,10 +214,12 @@ struct T1MetalMeshAllocation {
     uint32_t index_count      = 0u;
     uint32_t index_capacity   = 0u;
     bool     alive            = true;
+    bool     pending_retire   = false;
     bool     is_skinned       = false;
     uint32_t skin_slot        = T1_INVALID_INDEX;
     uint32_t default_mat_id   = 0u;
     float    bound_sphere[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
+    uint64_t created_frame    = 0u;
 };
 
 using T1MetalTextExpandCallback = std::function<void(
@@ -161,6 +238,7 @@ public:
     [[nodiscard]] AeFrameRecorderV3 make_v3_table() const noexcept;
 
     uint32_t push_skin_pose(const T1DualQuat* curr_bones, const T1DualQuat* prev_bones, uint32_t bone_count);
+    [[nodiscard]] bool lookup_skin_palette_bone_count(uint32_t offset, uint32_t& out_bone_count) const noexcept;
     void     set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count);
     void     set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t count, const float* prev_weights);
     void     set_skinned_morph_weights(uint32_t mesh_id, std::span<const float> weights);
@@ -270,6 +348,11 @@ private:
     std::vector<T1LightExtDesc>      light_exts_;
     std::vector<T1DualQuat>          curr_bones_;
     std::vector<T1DualQuat>          prev_bones_;
+    struct SkinPaletteRange {
+        uint32_t offset     = 0u;
+        uint32_t bone_count = 0u;
+    };
+    std::vector<SkinPaletteRange>    skin_palette_ranges_;
     std::unordered_map<uint32_t, std::vector<float>> morph_weights_by_mesh_;
     std::unordered_map<uint32_t, std::vector<float>> prev_morph_weights_by_mesh_;
     std::vector<T1UiDrawCmdGpu>      ui_cmds_;
@@ -322,6 +405,30 @@ public:
                                           std::string* out_error = nullptr);
     [[nodiscard]] bool unregister_static_mesh(uint32_t mesh_id,
                                               std::string* out_error = nullptr);
+    [[nodiscard]] bool unregister_skinned_mesh(uint32_t mesh_id,
+                                               std::string* out_error = nullptr);
+    // Generational 32-bit asset handles (20-bit slot + 12-bit generation) with 3-frame deferred GPU reclaim
+    [[nodiscard]] T1MeshHandle    mesh_handle(uint32_t mesh_id) const noexcept;
+    [[nodiscard]] bool            is_valid_mesh_handle(T1MeshHandle handle) const noexcept;
+    [[nodiscard]] bool            unload_mesh(T1MeshHandle handle, std::string* out_error = nullptr);
+    [[nodiscard]] bool            update_static_mesh(T1MeshHandle handle,
+                                                     const ReifyVertex* verts, uint32_t vert_count,
+                                                     const uint32_t* indices, uint32_t index_count,
+                                                     std::string* out_error = nullptr);
+    [[nodiscard]] bool            unregister_skinned_mesh(T1MeshHandle handle,
+                                                          std::string* out_error = nullptr);
+    [[nodiscard]] T1TextureHandle texture_handle(uint32_t tex_slot) const noexcept;
+    [[nodiscard]] bool            is_valid_texture_handle(T1TextureHandle handle) const noexcept;
+    [[nodiscard]] bool            unload_texture(T1TextureHandle handle, std::string* out_error = nullptr);
+    [[nodiscard]] bool            unload_material_texture(uint32_t tex_slot, std::string* out_error = nullptr);
+    void                          reclaim_deferred_resources(bool force_wait_idle = false);
+    [[nodiscard]] T1AssetLifecycleStats asset_lifecycle_stats() const noexcept;
+    [[nodiscard]] uint64_t        velocity_cut_count() const noexcept;
+
+    // External target handles for independent post/VFX modules (e.g. VfxMetalRenderer)
+    void                                 set_store_world_normal_enabled(bool enabled);
+    [[nodiscard]] bool                   store_world_normal_enabled() const noexcept;
+    [[nodiscard]] T1MetalExternalTargets external_target_handles() const noexcept;
     uint32_t register_skinned_mesh(const T1SkinBindVertex* bind_verts, uint32_t vert_count,
                                    const uint32_t* indices, uint32_t index_count,
                                    uint32_t bone_count,
