@@ -69,6 +69,7 @@ const char* rollbackErrorName(RollbackError err) noexcept {
         case RollbackError::ConflictingConfirmedInput: return "ConflictingConfirmedInput";
         case RollbackError::SnapshotRestoreFailed:     return "SnapshotRestoreFailed";
         case RollbackError::NotInitialized:            return "NotInitialized";
+        case RollbackError::RulesFailed:               return "RULES_FAILED";
     }
     return "Unknown";
 }
@@ -117,6 +118,42 @@ RollbackError RollbackTimeline::init(const void* initial_state,
                                      usize state_bytes,
                                      const RollbackConfig& config,
                                      RollbackStepFn step_fn) {
+    return init(initial_state, state_bytes, config, std::move(step_fn), config.base_tick);
+}
+
+RollbackError RollbackTimeline::init(const void* initial_state,
+                                     usize state_bytes,
+                                     const RollbackConfig& config,
+                                     RollbackStepFn step_fn,
+                                     u64 base_tick) {
+    if (!step_fn) {
+        releaseAllSnapshots();
+        initialized_ = false;
+        return RollbackError::InvalidConfig;
+    }
+    RollbackCheckedStepFn wrapped = [fn = std::move(step_fn)](void* state,
+                                                              usize bytes,
+                                                              u64 tick,
+                                                              const PeerInput* peer_inputs,
+                                                              u32 peer_count) -> bool {
+        fn(state, bytes, tick, peer_inputs, peer_count);
+        return true;
+    };
+    return initChecked(initial_state, state_bytes, config, std::move(wrapped), base_tick);
+}
+
+RollbackError RollbackTimeline::initChecked(const void* initial_state,
+                                            usize state_bytes,
+                                            const RollbackConfig& config,
+                                            RollbackCheckedStepFn step_fn) {
+    return initChecked(initial_state, state_bytes, config, std::move(step_fn), config.base_tick);
+}
+
+RollbackError RollbackTimeline::initChecked(const void* initial_state,
+                                            usize state_bytes,
+                                            const RollbackConfig& config,
+                                            RollbackCheckedStepFn step_fn,
+                                            u64 base_tick) {
     releaseAllSnapshots();
     initialized_ = false;
 
@@ -124,12 +161,14 @@ RollbackError RollbackTimeline::init(const void* initial_state,
         state_bytes > static_cast<usize>(kMaxPages) * kPageBytes ||
         config.peer_count == 0u || config.peer_count > kMaxRollbackPeers ||
         config.window_ticks < 2u || config.window_ticks > kMaxRollbackWindow ||
+        base_tick > UINT64_MAX - static_cast<u64>(config.window_ticks) ||
         !step_fn) {
         return RollbackError::InvalidConfig;
     }
 
-    config_  = config;
-    step_fn_ = std::move(step_fn);
+    config_           = config;
+    config_.base_tick = base_tick;
+    step_fn_          = std::move(step_fn);
 
     work_state_.assign(static_cast<const u8*>(initial_state), state_bytes);
 
@@ -137,15 +176,18 @@ RollbackError RollbackTimeline::init(const void* initial_state,
     for (auto& m : actual_inputs_) m.clear();
     for (auto& li : last_confirmed_inputs_) li = PeerInput{};
 
-    current_tick_   = 0u;
-    confirmed_tick_ = 0u;
-    stats_          = RollbackStats{};
+    base_tick_            = base_tick;
+    current_tick_         = base_tick;
+    confirmed_tick_       = base_tick;
+    stats_                = RollbackStats{};
+    stats_.current_tick   = current_tick_;
+    stats_.confirmed_tick = confirmed_tick_;
 
-    confirmed_snap_ = arena_.createBaseSnapshot(work_state_.data(), work_state_.size(), 0u);
+    confirmed_snap_ = arena_.createBaseSnapshot(work_state_.data(), work_state_.size(), base_tick_);
     if (confirmed_snap_ == ae::core::kCowInvalidId) {
         return RollbackError::SnapshotRestoreFailed;
     }
-    tip_snap_ = arena_.forkSnapshot(confirmed_snap_, 0u);
+    tip_snap_ = arena_.forkSnapshot(confirmed_snap_, base_tick_);
     if (tip_snap_ == ae::core::kCowInvalidId) {
         releaseAllSnapshots();
         return RollbackError::SnapshotRestoreFailed;
@@ -159,6 +201,18 @@ RollbackError RollbackTimeline::init(const void* initial_state,
 
     initialized_ = true;
     return RollbackError::Ok;
+}
+
+RollbackError RollbackTimeline::reset(const void* initial_state,
+                                      usize state_bytes,
+                                      u64 base_tick) {
+    if (!initialized_ || !step_fn_) {
+        return RollbackError::NotInitialized;
+    }
+    RollbackConfig cfg = config_;
+    cfg.base_tick      = base_tick;
+    RollbackCheckedStepFn saved_fn = step_fn_;
+    return initChecked(initial_state, state_bytes, cfg, std::move(saved_fn), base_tick);
 }
 
 PeerInput RollbackTimeline::resolveInputForTick(u32 peer_id, u64 tick, bool& out_was_actual) const {
@@ -178,37 +232,54 @@ PeerInput RollbackTimeline::resolveInputForTick(u32 peer_id, u64 tick, bool& out
     return last_confirmed_inputs_[peer_id];
 }
 
-void RollbackTimeline::stepSingleTickLocked(u64 tick, ae::core::SnapshotId pre_snap, TickSlot& slot) {
-    if (slot.pre_snap != ae::core::kCowInvalidId) {
-        arena_.releaseSnapshot(slot.pre_snap);
-        slot.pre_snap = ae::core::kCowInvalidId;
-    }
-    slot.pre_snap = arena_.forkSnapshot(pre_snap, tick);
-    slot.tick     = tick;
-    slot.valid    = true;
-
+bool RollbackTimeline::executeStepChecked(u64 tick,
+                                          std::array<PeerInput, kMaxRollbackPeers>& out_used_inputs) {
+    out_used_inputs.fill(PeerInput{});
     for (u32 p = 0u; p < config_.peer_count; ++p) {
         bool was_actual = false;
-        slot.used_inputs[p] = resolveInputForTick(p, tick, was_actual);
+        out_used_inputs[p] = resolveInputForTick(p, tick, was_actual);
     }
-
-    step_fn_(work_state_.data(), work_state_.size(), tick, slot.used_inputs.data(), config_.peer_count);
+    return step_fn_(work_state_.data(), work_state_.size(), tick, out_used_inputs.data(), config_.peer_count);
 }
 
 RollbackError RollbackTimeline::advanceTick() {
     if (!initialized_) return RollbackError::NotInitialized;
-    if (current_tick_ - confirmed_tick_ >= config_.window_ticks) {
+    if (current_tick_ == UINT64_MAX || current_tick_ - confirmed_tick_ >= config_.window_ticks) {
         return RollbackError::InputOutsideWindow;
     }
 
     const u64   t   = current_tick_;
     const usize idx = static_cast<usize>(t % config_.window_ticks);
-    stepSingleTickLocked(t, tip_snap_, ring_[idx]);
+
+    std::array<PeerInput, kMaxRollbackPeers> used_inputs{};
+    if (!executeStepChecked(t, used_inputs)) {
+        // Restore work_state_ atomically from last valid tip snapshot so no partial state leaks.
+        (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
+        return RollbackError::RulesFailed;
+    }
 
     const ae::core::SnapshotId new_tip = arena_.commitOpaqueSnapshot(tip_snap_, work_state_.data(), t + 1u);
     if (new_tip == ae::core::kCowInvalidId) {
+        (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
         return RollbackError::SnapshotRestoreFailed;
     }
+
+    const ae::core::SnapshotId pre_snap = arena_.forkSnapshot(tip_snap_, t);
+    if (pre_snap == ae::core::kCowInvalidId) {
+        arena_.releaseSnapshot(new_tip);
+        (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
+        return RollbackError::SnapshotRestoreFailed;
+    }
+
+    TickSlot& slot = ring_[idx];
+    if (slot.pre_snap != ae::core::kCowInvalidId) {
+        arena_.releaseSnapshot(slot.pre_snap);
+    }
+    slot.pre_snap    = pre_snap;
+    slot.tick        = t;
+    slot.valid       = true;
+    slot.used_inputs = used_inputs;
+
     arena_.releaseSnapshot(tip_snap_);
     tip_snap_ = new_tip;
 
@@ -227,6 +298,10 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
     }
     if (peer_id >= config_.peer_count) {
         res.error = RollbackError::InvalidPeerId;
+        return res;
+    }
+    if (tick < base_tick_) {
+        res.error = RollbackError::InputOutsideWindow;
         return res;
     }
 
@@ -254,7 +329,7 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
         return res;
     }
 
-    // Record authoritative input
+    // Record authoritative input (rolled back on resimulation failure to keep timeline atomic).
     mp[tick] = input;
 
     // Future input (not yet simulated): stored cleanly for upcoming advanceTick()
@@ -263,15 +338,14 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
         return res;
     }
 
-    // Check prediction hit/miss at `tick`
+    // Inspect prediction hit/miss at `tick` (committed to stats_ only after rollback succeeds)
+    bool has_pred_stat = false;
+    bool pred_hit      = false;
     {
         const TickSlot& s = ring_[static_cast<usize>(tick % config_.window_ticks)];
         if (s.valid && s.tick == tick) {
-            if (s.used_inputs[peer_id] == input) {
-                ++stats_.prediction_hits;
-            } else {
-                ++stats_.prediction_misses;
-            }
+            has_pred_stat = true;
+            pred_hit      = (s.used_inputs[peer_id] == input);
         }
     }
 
@@ -281,6 +355,7 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
     for (u64 t = tick; t < current_tick_; ++t) {
         const TickSlot& s = ring_[static_cast<usize>(t % config_.window_ticks)];
         if (!s.valid || s.tick != t) {
+            mp.erase(tick);
             res.error = RollbackError::InputOutsideWindow;
             return res;
         }
@@ -298,35 +373,88 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
         const ae::core::SnapshotId restore_id = ring_[div_idx].pre_snap;
         if (restore_id == ae::core::kCowInvalidId ||
             !arena_.restoreFullStateChecked(restore_id, work_state_.data())) {
+            mp.erase(tick);
+            (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
             res.error = RollbackError::SnapshotRestoreFailed;
             return res;
         }
 
-        // Reset tip_snap_ to restored pre-state at t_div
-        const ae::core::SnapshotId forked = arena_.forkSnapshot(restore_id, t_div);
-        if (forked == ae::core::kCowInvalidId) {
+        // Execute resimulation transactionally so any step failure leaves tip_snap_, ring_,
+        // actual_inputs_, and work_state_ 100% intact at their pre-call values.
+        ae::core::SnapshotId sim_snap = arena_.forkSnapshot(restore_id, t_div);
+        if (sim_snap == ae::core::kCowInvalidId) {
+            mp.erase(tick);
+            (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
             res.error = RollbackError::SnapshotRestoreFailed;
             return res;
-        }
-        arena_.releaseSnapshot(tip_snap_);
-        tip_snap_ = forked;
-
-        // Re-simulate [t_div, current_tick_ - 1] deterministically with updated inputs
-        for (u64 t = t_div; t < current_tick_; ++t) {
-            const usize slot_idx = static_cast<usize>(t % config_.window_ticks);
-            stepSingleTickLocked(t, tip_snap_, ring_[slot_idx]);
-
-            const ae::core::SnapshotId new_tip =
-                arena_.commitOpaqueSnapshot(tip_snap_, work_state_.data(), t + 1u);
-            if (new_tip == ae::core::kCowInvalidId) {
-                res.error = RollbackError::SnapshotRestoreFailed;
-                return res;
-            }
-            arena_.releaseSnapshot(tip_snap_);
-            tip_snap_ = new_tip;
         }
 
         const u64 depth = current_tick_ - t_div;
+        std::vector<TickSlot> pending_slots;
+        pending_slots.reserve(static_cast<usize>(depth));
+
+        auto abort_resim = [&]() noexcept {
+            for (auto& ps : pending_slots) {
+                if (ps.pre_snap != ae::core::kCowInvalidId) {
+                    arena_.releaseSnapshot(ps.pre_snap);
+                    ps.pre_snap = ae::core::kCowInvalidId;
+                }
+            }
+            if (sim_snap != ae::core::kCowInvalidId) {
+                arena_.releaseSnapshot(sim_snap);
+                sim_snap = ae::core::kCowInvalidId;
+            }
+            mp.erase(tick);
+            (void)arena_.restoreFullStateChecked(tip_snap_, work_state_.data());
+        };
+
+        for (u64 t = t_div; t < current_tick_; ++t) {
+            TickSlot next_slot{};
+            next_slot.valid = true;
+            next_slot.tick  = t;
+
+            if (!executeStepChecked(t, next_slot.used_inputs)) {
+                abort_resim();
+                res.error = RollbackError::RulesFailed;
+                return res;
+            }
+
+            next_slot.pre_snap = arena_.forkSnapshot(sim_snap, t);
+            if (next_slot.pre_snap == ae::core::kCowInvalidId) {
+                abort_resim();
+                res.error = RollbackError::SnapshotRestoreFailed;
+                return res;
+            }
+
+            const ae::core::SnapshotId next_sim =
+                arena_.commitOpaqueSnapshot(sim_snap, work_state_.data(), t + 1u);
+            if (next_sim == ae::core::kCowInvalidId) {
+                arena_.releaseSnapshot(next_slot.pre_snap);
+                abort_resim();
+                res.error = RollbackError::SnapshotRestoreFailed;
+                return res;
+            }
+
+            arena_.releaseSnapshot(sim_snap);
+            sim_snap = next_sim;
+            pending_slots.push_back(next_slot);
+        }
+
+        // All resimulated ticks succeeded: commit ring slots and tip snapshot atomically.
+        for (const TickSlot& ps : pending_slots) {
+            const usize slot_idx = static_cast<usize>(ps.tick % config_.window_ticks);
+            if (ring_[slot_idx].pre_snap != ae::core::kCowInvalidId) {
+                arena_.releaseSnapshot(ring_[slot_idx].pre_snap);
+            }
+            ring_[slot_idx] = ps;
+        }
+        arena_.releaseSnapshot(tip_snap_);
+        tip_snap_ = sim_snap;
+
+        if (has_pred_stat) {
+            if (pred_hit) ++stats_.prediction_hits;
+            else ++stats_.prediction_misses;
+        }
         ++stats_.rollback_count;
         stats_.resimulated_ticks += depth;
         if (depth > stats_.max_rollback_depth) {
@@ -336,6 +464,9 @@ RollbackSubmitResult RollbackTimeline::submitPeerInput(u32 peer_id, u64 tick, co
         res.rolled_back       = true;
         res.divergent_tick    = t_div;
         res.resimulated_ticks = depth;
+    } else if (has_pred_stat) {
+        if (pred_hit) ++stats_.prediction_hits;
+        else ++stats_.prediction_misses;
     }
 
     advanceConfirmedWatermark();
@@ -420,8 +551,9 @@ void RollbackTimeline::advanceConfirmedWatermark() {
         stats_.confirmed_tick = confirmed_tick_;
 
         // Prune very old actual inputs beyond 2 * window_ticks to keep memory bounded
-        if (confirmed_tick_ > static_cast<u64>(config_.window_ticks) * 2u) {
-            const u64 cutoff = confirmed_tick_ - static_cast<u64>(config_.window_ticks) * 2u;
+        const u64 prune_horizon = static_cast<u64>(config_.window_ticks) * 2u;
+        if (confirmed_tick_ - base_tick_ > prune_horizon) {
+            const u64 cutoff = confirmed_tick_ - prune_horizon;
             for (u32 p = 0u; p < config_.peer_count; ++p) {
                 auto& mp = actual_inputs_[p];
                 mp.erase(mp.begin(), mp.lower_bound(cutoff));

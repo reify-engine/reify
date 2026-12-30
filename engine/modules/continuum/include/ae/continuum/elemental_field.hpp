@@ -158,8 +158,16 @@ public:
     [[nodiscard]] u32  last_step_substeps() const noexcept { return last_substeps_; }
     [[nodiscard]] u32  total_cfl_clamped_steps() const noexcept { return cfl_clamped_steps_; }
 
-    // Sync `next_` = `curr_` for all allocated bricks (call after manual bulk edits before stepping).
+    // Sync `next_` = `curr_` and reconcile canonical brick state counts (call after manual bulk edits).
     void sync_buffers() noexcept;
+
+    // Deterministic binary snapshot serialization/deserialization (0-bit hash equality on restore
+    // and across subsequent steps, atomic fail-closed validation).
+    [[nodiscard]] bool save_snapshot(std::vector<u8>& out_bytes) const;
+    [[nodiscard]] bool load_snapshot(const u8* data, usize len);
+    [[nodiscard]] bool load_snapshot(const std::vector<u8>& bytes) {
+        return load_snapshot(bytes.data(), bytes.size());
+    }
 
     [[nodiscard]] FieldTelemetry measure() const noexcept;
     [[nodiscard]] u64 state_hash() const noexcept;

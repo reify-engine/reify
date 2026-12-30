@@ -1,7 +1,7 @@
 // engine/modules/verify/src/cli/query_causal_cli.cpp
 // Self-registering `reify query-causal` CLI subcommand (`reify.query_causal/1`) via CliCommandRegistrar
 // (0 edits to main.cpp). Queries binary (.aelg) or JSON spacetime ledgers, or deterministic demo multiverses,
-// returning bit-exact temporal causal hits, O(1) pre-window sensitivity rankings, and parallel-universe bifurcation maps.
+// returning bit-exact temporal causal hits, columnar superblock pre-window sensitivity rankings, and parallel-universe bifurcation maps.
 
 #include "ae/verify/cli_registry.hpp"
 #include "ae/verify/spacetime_ledger.hpp"
@@ -383,7 +383,7 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
 
 const CliCommandRegistrar kRegQueryCausal(
     "query-causal",
-    "Run sub-millisecond temporal causal queries, O(1) sensitivity ranking, and bifurcation maps on spacetime ledgers",
+    "Run sub-millisecond temporal causal queries, columnar superblock sensitivity ranking, and bifurcation maps on spacetime ledgers",
     "reify query-causal (--ledger <file.aelg> | --input <file.json> | --demo-multiverse) [--onset <p>] [--within-ticks <d>] [--target <p>] [--window <W>]",
     handleQueryCausalCommand);
 

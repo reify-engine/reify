@@ -13,6 +13,7 @@
 #include "ae/abi_v3.h"
 #include "ae/anim/kinematics.hpp"
 #include "ae/core/canonical_timeline.hpp"
+#include "ae/core/hash.hpp"
 #include "ae/cut_desc_v1.h"
 #include "ae/json.hpp"
 #include "ae/plugin_loader.hpp"
@@ -893,9 +894,323 @@ void testObligationsVerifier(const std::string& game_so) {
             require(!vr_p.ok && vr_p.lost_distinction_count == 1ULL,
                     "0/1 paused history must not fabricate 1/1 ticks in ObligationsVerifier");
         }
+
+        // 3i. obligations_rejects_foreign_config_hash: reject foreign config_hash, data_pack_hash, game_id & tick_hz
+        {
+            const std::vector<uint8_t> cfg_a = {'c', 'f', 'g', '_', 'a'};
+            const std::vector<uint8_t> dp_a  = {'p', 'a', 'c', 'k', '_', 'a'};
+            const uint64_t cfg_a_hash = ae::core::xxh3_64(cfg_a.data(), cfg_a.size(), 0ULL);
+            const uint64_t dp_a_hash  = ae::core::xxh3_64(dp_a.data(), dp_a.size(), 0ULL);
+
+            auto makeV3Tape = [&](uint64_t cfg_h, uint64_t dp_h, uint32_t tick_hz,
+                                  const std::string& gid, const std::vector<AeInputEventV3>& evs) {
+                const auto raw = serializeInputTapeV3(
+                    20261227ULL, tick_hz, gid, cfg_h, dp_h, 1u, 1u, 4u, evs, {});
+                InputTapeV3Data td{};
+                readInputTapeV3FromBytes(raw.data(), raw.size(), "mem_tape", td);
+                return td;
+            };
+
+            const std::string gid = plugin.v3Spec().game_id;
+            const uint32_t hz     = plugin.tickHz();
+            ObligationPairSpec pinned_pair = pair;
+            pinned_pair.pair_id   = "pinned_hashes_ok";
+            pinned_pair.history_a = makeV3Tape(cfg_a_hash, dp_a_hash, hz, gid, {});
+            pinned_pair.history_b = makeV3Tape(cfg_a_hash, dp_a_hash, hz, gid, {ev});
+
+            FollowUpPolicySpec pinned_idle = idle;
+            pinned_idle.tape = makeV3Tape(cfg_a_hash, dp_a_hash, hz, gid, {});
+
+            ObligationsRunOptions ropts{};
+            ropts.config_bytes    = cfg_a;
+            ropts.data_pack_bytes = dp_a;
+
+            // Matching hashes must pass
+            const ObligationsVerifyResult ok_res = ObligationsVerifier::verifyPlugins(
+                plugin, &plugin, {pinned_pair}, {pinned_idle}, ropts);
+            require(ok_res.ok && ok_res.matched_count == 1ULL,
+                    "Matching config_hash and data_pack_hash traces must pass obligations");
+
+            // Foreign config_hash on history_a must reject with CONFIG_HASH_MISMATCH
+            {
+                ObligationPairSpec bad_cfg = pinned_pair;
+                bad_cfg.history_a = makeV3Tape(cfg_a_hash ^ 0x1234ULL, dp_a_hash, hz, gid, {});
+                const ObligationsVerifyResult r_cfg = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {bad_cfg}, {pinned_idle}, ropts);
+                require(!r_cfg.ok && r_cfg.error_code == "CONFIG_HASH_MISMATCH",
+                        "Foreign config_hash on history_a must reject with CONFIG_HASH_MISMATCH, got: " + r_cfg.error_code);
+            }
+
+            // Foreign config_hash when opts.config_bytes is empty (0 vs non-zero) must reject with CONFIG_HASH_MISMATCH
+            {
+                const ObligationsVerifyResult r_empty = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {pinned_pair}, {pinned_idle}, ObligationsRunOptions{});
+                require(!r_empty.ok && r_empty.error_code == "CONFIG_HASH_MISMATCH",
+                        "Non-zero tape config_hash against empty runtime config must reject with CONFIG_HASH_MISMATCH");
+            }
+
+            // Foreign data_pack_hash on policy_tape must reject with DATA_PACK_HASH_MISMATCH
+            {
+                FollowUpPolicySpec bad_dp = pinned_idle;
+                bad_dp.tape = makeV3Tape(cfg_a_hash, dp_a_hash ^ 0x5678ULL, hz, gid, {});
+                const ObligationsVerifyResult r_dp = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {pinned_pair}, {bad_dp}, ropts);
+                require(!r_dp.ok && r_dp.error_code == "DATA_PACK_HASH_MISMATCH",
+                        "Foreign data_pack_hash on policy_tape must reject with DATA_PACK_HASH_MISMATCH, got: " + r_dp.error_code);
+            }
+
+            // Foreign game_id must reject with GAME_ID_MISMATCH
+            {
+                ObligationPairSpec bad_gid = pinned_pair;
+                bad_gid.history_b = makeV3Tape(cfg_a_hash, dp_a_hash, hz, "foreign_game_id", {ev});
+                const ObligationsVerifyResult r_gid = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {bad_gid}, {pinned_idle}, ropts);
+                require(!r_gid.ok && r_gid.error_code == "GAME_ID_MISMATCH",
+                        "Foreign game_id must reject with GAME_ID_MISMATCH, got: " + r_gid.error_code);
+            }
+
+            // Foreign tick_hz must reject with TICK_HZ_MISMATCH
+            {
+                ObligationPairSpec bad_hz = pinned_pair;
+                bad_hz.history_a = makeV3Tape(cfg_a_hash, dp_a_hash, hz + 30u, gid, {});
+                const ObligationsVerifyResult r_hz = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {bad_hz}, {pinned_idle}, ropts);
+                require(!r_hz.ok && r_hz.error_code == "TICK_HZ_MISMATCH",
+                        "Foreign tick_hz must reject with TICK_HZ_MISMATCH, got: " + r_hz.error_code);
+            }
+        }
     }
 
     std::cout << "  PASS: matched, lost_distinction (4-run), leak_detected, greedy set-cover & game_v3_full verified.\n";
+}
+
+// =========================================================================
+// Test 3b: CutDescV1 SECRET > PUBLIC Precedence on Overlapping Byte Intervals
+// =========================================================================
+void testOverlappingPublicSecretPrecedence(const fs::path& repo_root,
+                                           const std::string& c_compiler,
+                                           const fs::path& tmp_dir) {
+    if (c_compiler.empty()) return;
+    std::cout << "[3b/4] Verifying CutDescV1 SECRET > PUBLIC precedence on overlapping byte intervals...\n";
+
+    const std::string inc_core = (repo_root / "engine" / "modules" / "core" / "include").string();
+#if defined(__APPLE__)
+    const std::string so_ext = ".dylib";
+#else
+    const std::string so_ext = ".so";
+#endif
+
+    // Compile two tiny C23 plugins identical except for field declaration order in AeCutDescV1:
+    //   order 0: PUBLIC [0..16) declared BEFORE SECRET [4..12)
+    //   order 1: SECRET [4..12) declared BEFORE PUBLIC [0..16)
+    for (int order = 0; order < 2; ++order) {
+        const fs::path c_src = tmp_dir / ("cut_overlap_plugin_" + std::to_string(order) + ".c");
+        const fs::path so_p  = tmp_dir / ("libcut_overlap_" + std::to_string(order) + so_ext);
+        {
+            std::ofstream ofs(c_src, std::ios::binary | std::ios::trunc);
+            ofs << "#include \"ae/abi_v3.h\"\n"
+                << "#include \"ae/cut_desc_v1.h\"\n"
+                << "#include <string.h>\n"
+                << "typedef struct OverlapState {\n"
+                << "    alignas(64) uint32_t pub_head;\n"    // bytes 0..3   (PUBLIC)
+                << "    uint32_t sec_lo;\n"                  // bytes 4..7   (SECRET carve-out)
+                << "    uint32_t sec_hi;\n"                  // bytes 8..11  (SECRET carve-out)
+                << "    uint32_t pub_tail;\n"                // bytes 12..15 (PUBLIC)
+                << "    uint64_t tick;\n"                    // bytes 16..23
+                << "    uint8_t  pad[40];\n"                 // total 64 bytes
+                << "} OverlapState;\n"
+                << "static void get_spec(AeGameSpecV3* out) {\n"
+                << "    memset(out, 0, sizeof(*out));\n"
+                << "    out->abi_version = AE_ABI_VERSION_3;\n"
+                << "    out->struct_size = (uint32_t)sizeof(AeGameSpecV3);\n"
+                << "    out->layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                << "    out->state_schema_version = 1u;\n"
+                << "    out->state_bytes = (uint32_t)sizeof(OverlapState);\n"
+                << "    out->state_align = 64u;\n"
+                << "    out->default_seed = 1ULL;\n"
+                << "    out->max_entities = 4u;\n"
+                << "    out->max_hud_slots = 4u;\n"
+                << "    out->max_events_per_tick = 16u;\n"
+                << "    out->hash_algorithm = AE_HASH_ALGO_XXH3_64;\n"
+                << "    out->endianness = AE_ENDIAN_LITTLE;\n"
+                << "    out->coords = ae_coord_contract_default();\n"
+                << "    out->clock = ae_clock_init_60hz_48khz(0ULL);\n"
+                << "    memcpy(out->game_id, \"cut_overlap_test\", 17);\n"
+                << "    memcpy(out->version, \"1.0.0\", 6);\n"
+                << "}\n"
+                << "static int create_v3(uint64_t seed, const uint8_t* cfg, uint32_t cfg_len,\n"
+                << "                     const uint8_t* dp, uint32_t dp_len, void* st) {\n"
+                << "    (void)seed; (void)cfg; (void)cfg_len; (void)dp; (void)dp_len;\n"
+                << "    memset(st, 0, sizeof(OverlapState));\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static void destroy_v3(void* st) { (void)st; }\n"
+                << "static int step_v3(void* state, const AeInputEventV3* evs, uint32_t n,\n"
+                << "                   const uint8_t* pl, uint32_t pl_len, const AeHostSpeedV3* spd,\n"
+                << "                   AeStepSummaryV3* sum, AeCommandResultV3* cr, uint32_t* cr_n) {\n"
+                << "    (void)pl; (void)pl_len; (void)cr;\n"
+                << "    OverlapState* s = (OverlapState*)state;\n"
+                << "    for (uint32_t i = 0; i < n; ++i) {\n"
+                << "        if (evs[i].action == 1u) { s->sec_lo = (uint32_t)evs[i].v[0]; s->sec_hi = (uint32_t)evs[i].v[1]; }\n"
+                << "        else if (evs[i].action == 2u) { s->pub_tail = s->sec_lo ^ s->sec_hi; }\n"
+                << "        else if (evs[i].action == 3u) { s->pub_head = (uint32_t)evs[i].v[0]; }\n"
+                << "    }\n"
+                << "    if (!spd || spd->speed_num > 0u) ++s->tick;\n"
+                << "    if (cr_n) *cr_n = 0u;\n"
+                << "    if (sum) {\n"
+                << "        memset(sum, 0, sizeof(*sum));\n"
+                << "        sum->tick = s->tick;\n"
+                << "        sum->elapsed_ms = (int32_t)((s->tick * 1000ULL) / 60ULL);\n"
+                << "        sum->state_hash_64 = ((uint64_t)s->pub_head << 32) ^ (uint64_t)s->pub_tail ^ (uint64_t)s->sec_lo ^ ((uint64_t)s->sec_hi << 16);\n"
+                << "        sum->exec_state = 1u;\n"
+                << "        sum->entity_count = 1u;\n"
+                << "    }\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static int build_frame_v3(const void* cur, const void* prev, double alpha,\n"
+                << "                          const AeFrameRecorderV3* rec, void* ctx) {\n"
+                << "    (void)cur; (void)prev; (void)alpha; (void)rec; (void)ctx;\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static int extract_entities_v3(const void* st, AeEntityObsHeader* hdr,\n"
+                << "                               AeEntityObsRecord* recs, uint32_t cap) {\n"
+                << "    (void)recs; (void)cap;\n"
+                << "    const OverlapState* s = (const OverlapState*)st;\n"
+                << "    memset(hdr, 0, sizeof(*hdr));\n"
+                << "    hdr->tick = s->tick;\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static int save_v3(const void* st, uint8_t* out, uint32_t cap, uint32_t* out_len) {\n"
+                << "    *out_len = (uint32_t)sizeof(OverlapState);\n"
+                << "    if (!out || cap < sizeof(OverlapState)) return AE_V3_ERR_BUFFER_TOO_SMALL;\n"
+                << "    memcpy(out, st, sizeof(OverlapState));\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static int load_v3(void* st, const uint8_t* in, uint32_t len) {\n"
+                << "    if (len != sizeof(OverlapState)) return AE_V3_ERR_INVALID_ARG;\n"
+                << "    memcpy(st, in, sizeof(OverlapState));\n"
+                << "    return AE_V3_OK;\n"
+                << "}\n"
+                << "static const char* outcome_name_v3(uint32_t id) { (void)id; return \"running\"; }\n"
+                << "static AeGameV3 g_game;\n"
+                << "__attribute__((visibility(\"default\"))) const AeGameV3* ae_game_v3_entry(void) {\n"
+                << "    memset(&g_game, 0, sizeof(g_game));\n"
+                << "    g_game.abi_version = AE_ABI_VERSION_3;\n"
+                << "    g_game.struct_size = (uint32_t)sizeof(AeGameV3);\n"
+                << "    g_game.layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                << "    g_game.state_bytes = (uint32_t)sizeof(OverlapState);\n"
+                << "    g_game.state_align = 64u;\n"
+                << "    g_game.state_schema_version = 1u;\n"
+                << "    g_game.max_entities = 4u;\n"
+                << "    g_game.max_events_per_tick = 16u;\n"
+                << "    g_game.get_spec = get_spec;\n"
+                << "    g_game.create_v3 = create_v3;\n"
+                << "    g_game.destroy = destroy_v3;\n"
+                << "    g_game.step_v3 = step_v3;\n"
+                << "    g_game.build_frame = build_frame_v3;\n"
+                << "    g_game.extract_entities = extract_entities_v3;\n"
+                << "    g_game.save_state = save_v3;\n"
+                << "    g_game.load_state = load_v3;\n"
+                << "    g_game.get_outcome_name = outcome_name_v3;\n"
+                << "    return &g_game;\n"
+                << "}\n"
+                << "static AeStateFieldDescV1 g_fields[2];\n"
+                << "static AeCutPortDescV1 g_ports[1];\n"
+                << "static AeCutDescV1 g_cut;\n"
+                << "__attribute__((visibility(\"default\"))) const AeCutDescV1* ae_cut_v1_entry(void) {\n"
+                << "    memset(g_fields, 0, sizeof(g_fields));\n"
+                << "    memset(g_ports, 0, sizeof(g_ports));\n"
+                << "    memset(&g_cut, 0, sizeof(g_cut));\n"
+                << "    AeStateFieldDescV1 f_pub = {1u, 0u, 4u, 4u, AE_SCALAR_U32, 0u, AE_FIELD_FLAG_PUBLIC_VIEW, 0.0f, 0.0f};\n"
+                << "    AeStateFieldDescV1 f_sec = {2u, 4u, 2u, 4u, AE_SCALAR_U32, 0u, AE_FIELD_FLAG_SECRET_STATE, 0.0f, 0.0f};\n";
+            if (order == 0) {
+                ofs << "    g_fields[0] = f_pub; g_fields[1] = f_sec;\n";
+            } else {
+                ofs << "    g_fields[0] = f_sec; g_fields[1] = f_pub;\n";
+            }
+            ofs << "    g_ports[0].port_id = 0u;\n"
+                << "    g_ports[0].channel_kind = AE_CUT_CHANNEL_STATE_FIELD;\n"
+                << "    g_ports[0].zone = AE_CUT_ZONE_A;\n"
+                << "    g_ports[0].flags = AE_CUT_PORT_FLAG_PUBLIC_OBSERVABLE;\n"
+                << "    g_cut.cut_version = AE_CUT_DESC_VERSION_1;\n"
+                << "    g_cut.struct_size = sizeof(AeCutDescV1);\n"
+                << "    g_cut.layout_hash = ae_cut_v1_compute_layout_hash();\n"
+                << "    g_cut.v3_layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                << "    g_cut.rules_identity_hash = 0x51525354ULL;\n"
+                << "    g_cut.state_schema_version = 1u;\n"
+                << "    g_cut.state_bytes = sizeof(OverlapState);\n"
+                << "    g_cut.field_count = 2u;\n"
+                << "    g_cut.port_count = 1u;\n"
+                << "    g_cut.default_confidence = AE_CUT_CONF_PROVED;\n"
+                << "    g_cut.fields = g_fields;\n"
+                << "    g_cut.ports = g_ports;\n"
+                << "    return &g_cut;\n"
+                << "}\n";
+        }
+
+        const CmdResult cres = runCmd({
+            c_compiler, "-std=c2x", "-shared", "-fPIC", "-O2",
+            "-I", inc_core, c_src.string(), "-o", so_p.string()
+        });
+        require(cres.rc == 0, "Failed compiling overlapping CutDescV1 test plugin:\n" + cres.out);
+
+        GamePlugin plug;
+        plug.load(so_p.string());
+
+        // Case A: Histories differ ONLY in secret carve-out [4..12); reveal copies secret into pub_tail [12..16).
+        // With SECRET > PUBLIC precedence, keep MUST pass (no leak) and reveal MUST separate (Matched)!
+        ObligationPairSpec secret_pair{};
+        secret_pair.pair_id       = "overlapping_secret_ok";
+        secret_pair.history_ticks = 2u;
+        secret_pair.history_a.header.tick_count = 2u;
+        secret_pair.history_a.header.speed_num  = 1u;
+        secret_pair.history_a.header.speed_den  = 1u;
+        secret_pair.history_b = secret_pair.history_a;
+
+        AeInputEventV3 set_sec_a{}; set_sec_a.tick = 0ULL; set_sec_a.action = 1u; set_sec_a.v[0] = 111; set_sec_a.v[1] = 7;
+        AeInputEventV3 set_sec_b{}; set_sec_b.tick = 0ULL; set_sec_b.action = 1u; set_sec_b.v[0] = 222; set_sec_b.v[1] = 9;
+        secret_pair.history_a.events.push_back(set_sec_a);
+        secret_pair.history_a.header.event_count = 1u;
+        secret_pair.history_b.events.push_back(set_sec_b);
+        secret_pair.history_b.header.event_count = 1u;
+
+        // Default keep & separate channels use cut_public_ranges automatically!
+        secret_pair.keep.enabled    = true;
+        secret_pair.keep.keep_ticks = 1u;
+        secret_pair.separate.enabled       = true;
+        secret_pair.separate.horizon_ticks = 2u;
+
+        FollowUpPolicySpec reveal{};
+        reveal.policy_id = "reveal_secret";
+        reveal.cost      = 2ULL;
+        reveal.tape.header.tick_count = 2u;
+        reveal.tape.header.speed_num  = 1u;
+        reveal.tape.header.speed_den  = 1u;
+        AeInputEventV3 rev_ev{}; rev_ev.tick = 0ULL; rev_ev.action = 2u;
+        reveal.tape.events.push_back(rev_ev);
+        reveal.tape.header.event_count = 1u;
+
+        const ObligationsVerifyResult r_ok = ObligationsVerifier::verifyPlugins(
+            plug, nullptr, {secret_pair}, {reveal});
+        require(r_ok.ok && r_ok.matched_count == 1ULL && r_ok.leak_detected_count == 0ULL,
+                "SECRET carve-out inside PUBLIC_VIEW span must NOT trigger false leak_detected (order=" +
+                std::to_string(order) + ")");
+
+        // Case B: Histories differ in non-carved public prefix [0..4) -> MUST trigger LeakDetected!
+        ObligationPairSpec pub_leak = secret_pair;
+        pub_leak.pair_id = "overlapping_public_leak";
+        AeInputEventV3 leak_ev{}; leak_ev.tick = 1ULL; leak_ev.action = 3u; leak_ev.v[0] = 999;
+        pub_leak.history_b.events.push_back(leak_ev);
+        pub_leak.history_b.header.event_count = 2u;
+
+        const ObligationsVerifyResult r_leak = ObligationsVerifier::verifyPlugins(
+            plug, nullptr, {pub_leak}, {reveal});
+        require(!r_leak.ok && r_leak.leak_detected_count == 1ULL &&
+                r_leak.pairs[0].verdict == ObligationVerdict::LeakDetected,
+                "Public bytes outside SECRET carve-out must still detect leaks (order=" +
+                std::to_string(order) + ")");
+    }
+    std::cout << "  PASS: CutDescV1 SECRET > PUBLIC precedence verified in both field declaration orders.\n";
 }
 
 // =========================================================================
@@ -1148,6 +1463,50 @@ void testCliEndToEnd(const std::string& reify_bin, const std::string& game_so, c
         }
         const CmdResult ob_mtb = runCmd({reify_bin, "obligations", "--spec", missing_tb_spec.string()});
         require(ob_mtb.rc != 0, "Missing trace_b in obligations --spec must fail closed (rc != 0)");
+
+        // (vii) CLI `reify obligations --game` rejects foreign config_hash & data_pack_hash with exact error_code
+        {
+            const fs::path ha_ok   = tmp_dir / "ob_ha_ok.aei3";
+            const fs::path hb_ok   = tmp_dir / "ob_hb_ok.aei3";
+            const fs::path ha_bad  = tmp_dir / "ob_ha_bad_cfg.aei3";
+            const fs::path pol_ok  = tmp_dir / "ob_pol_ok.aei3";
+            const fs::path pol_bdp = tmp_dir / "ob_pol_bad_dp.aei3";
+
+            AeInputEventV3 ev{};
+            ev.tick       = 1ULL;
+            ev.source     = 1u;
+            ev.command_id = 10u;
+            ev.action     = 1u;
+            ev.v[0]       = 77;
+
+            writeInputTapeV3(ha_ok.string(),   20261227ULL, 60u, "v3_full_contract", 0ULL,       0ULL,       1u, 1u, 4u, {},   {});
+            writeInputTapeV3(hb_ok.string(),   20261227ULL, 60u, "v3_full_contract", 0ULL,       0ULL,       1u, 1u, 4u, {ev}, {});
+            writeInputTapeV3(ha_bad.string(),  20261227ULL, 60u, "v3_full_contract", 0x1234ULL,  0ULL,       1u, 1u, 4u, {},   {});
+            writeInputTapeV3(pol_ok.string(),  20261227ULL, 60u, "v3_full_contract", 0ULL,       0ULL,       1u, 1u, 2u, {},   {});
+            writeInputTapeV3(pol_bdp.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL,       0x5678ULL,  1u, 1u, 2u, {},   {});
+
+            const CmdResult ob_cfg_bad = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_bad.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_cfg_bad.rc != 0, "CLI obligations must reject foreign config_hash tape");
+            const Json ob_cfg_doc = Json::parse(ob_cfg_bad.out);
+            require(!ob_cfg_doc.at("ok").asBool() &&
+                    ob_cfg_doc.at("error_code").asString() == "CONFIG_HASH_MISMATCH",
+                    "CLI obligations foreign config_hash must emit CONFIG_HASH_MISMATCH");
+
+            const CmdResult ob_dp_bad = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_ok.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_bdp.string(), "--horizon", "2"
+            });
+            require(ob_dp_bad.rc != 0, "CLI obligations must reject foreign data_pack_hash tape");
+            const Json ob_dp_doc = Json::parse(ob_dp_bad.out);
+            require(!ob_dp_doc.at("ok").asBool() &&
+                    ob_dp_doc.at("error_code").asString() == "DATA_PACK_HASH_MISMATCH",
+                    "CLI obligations foreign data_pack_hash must emit DATA_PACK_HASH_MISMATCH");
+        }
     }
 }
 
@@ -1170,6 +1529,7 @@ int main(int argc, char** argv) {
     testCutDescV1(repo_root, c_compiler, tmp_dir);
     testDeadlineAnalyzer(game_so);
     testObligationsVerifier(game_so);
+    testOverlappingPublicSecretPrecedence(repo_root, c_compiler, tmp_dir);
     testCliEndToEnd(reify_bin, game_so, tmp_dir);
 
     std::error_code ec;
