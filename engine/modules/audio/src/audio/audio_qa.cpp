@@ -201,7 +201,7 @@ SpectralWindowMetrics computeWindowSpectral(const StereoBuffer& buf, int startSe
         sideSq += diff * diff;
         midSq += sum * sum;
     }
-    m.lrCorrelation = (varL > 1e-15 && varR > 1e-15) ? (cov / std::sqrt(varL * varR)) : 0.0;
+    m.lrCorrelation = (varL > 1e-15 && varR > 1e-15) ? (cov / detSqrtD(varL * varR)) : 0.0;
     m.sideToMidDb = (midSq > 1e-15 && sideSq > 1e-15) ? (10.0 * detLog10D(sideSq / midSq)) : -120.0;
 
     // Exact 1-second non-overlapping Hann-windowed power spectra summed across [startSec, endSec)
@@ -249,7 +249,7 @@ double computeRmsRangeDb(const StereoBuffer& buf, double t0Sec, double t1Sec) {
     for (size_t i = i0; i < i1; ++i) {
         sq += double(buf.left[i]) * buf.left[i] + double(buf.right[i]) * buf.right[i];
     }
-    return linToDb(std::sqrt(sq / static_cast<double>(2 * (i1 - i0))));
+    return linToDb(detSqrtD(sq / static_cast<double>(2 * (i1 - i0))));
 }
 
 } // namespace
@@ -438,7 +438,7 @@ AudioQaReport evaluateAudioQa(const StereoBuffer& buf,
     r.dcOffsetR = sumR / static_cast<double>(n);
     r.maxAbsDc = std::max(std::abs(r.dcOffsetL), std::abs(r.dcOffsetR));
     r.samplePeakDb = linToDb(samplePeak);
-    r.rmsDb = linToDb(std::sqrt(sqSum / static_cast<double>(2 * n)));
+    r.rmsDb = linToDb(detSqrtD(sqSum / static_cast<double>(2 * n)));
 
     double tp = std::max(computeTruePeak4xChannel(buf.left), computeTruePeak4xChannel(buf.right));
     r.truePeakDb = linToDb(tp);
@@ -523,7 +523,7 @@ CorrelationReport measure16HitCorrelation(SfxKind kind, SurfaceMaterial mat) {
                 nx += double(x[i]) * double(x[i]);
                 ny += double(y[i]) * double(y[i]);
             }
-            double corr = (nx > 1e-12 && ny > 1e-12) ? std::abs(dot / std::sqrt(nx * ny)) : 0.0;
+            double corr = (nx > 1e-12 && ny > 1e-12) ? std::abs(dot / detSqrtD(nx * ny)) : 0.0;
             maxCorr = std::max(maxCorr, corr);
             sumCorr += corr;
             ++pairs;

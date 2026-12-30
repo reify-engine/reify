@@ -17,6 +17,7 @@ using ae::audio::detLogD;
 using ae::audio::detPowD;
 using ae::audio::detRoundI64;
 using ae::audio::detSinF;
+using ae::audio::detSqrtD;
 using ae::audio::detSqrtF;
 using ae::audio::dot3;
 using ae::audio::kPiF;
@@ -451,7 +452,7 @@ void RoomAcousticsProcessor::updateTargets(bool snapDelays, bool snapGains) noex
     // Normalize early reflection cluster energy so early and late diffuse fields join seamlessly
     // without causing a sharp artificial cliff in the Schroeder EDC T20 window.
     const float earlyNorm = (earlyEnergySum > 1e-9)
-        ? static_cast<float>(0.24 / std::sqrt(earlyEnergySum))
+        ? static_cast<float>(0.24 / detSqrtD(earlyEnergySum))
         : 0.0f;
 
     for (int t = 0; t < kEarlyTapCount; ++t) {

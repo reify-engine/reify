@@ -2,11 +2,11 @@
 // Single-pass O(N) static verifier, IEEE-754 sqrt helper, and LE binary codec for Reify-IR v1.
 
 #include "ae/jit/reify_ir.hpp"
+#include "ae/core/det_math.hpp"
 #include "ae/core/hash.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstring>
 
 namespace ae::jit {
@@ -45,7 +45,7 @@ f32 detSqrtIeeeF32(f32 x) noexcept {
 #elif defined(__aarch64__) || defined(_M_ARM64)
     asm("fsqrt %s0, %s1" : "=w"(out) : "w"(x));
 #else
-    out = std::sqrt(x);
+    out = ae::core::det_sqrt(x);
 #endif
     return canonicalizeF32(out);
 }

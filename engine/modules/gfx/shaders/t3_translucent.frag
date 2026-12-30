@@ -51,6 +51,34 @@ layout(r32ui, set = 1, binding = 0) uniform uimage2D uInspectOverdraw;
 layout(r32ui, set = 1, binding = 1) writeonly uniform uimage2D uInspectTransPackedId;
 #endif
 
+// Luminance-preserving proportional firefly clamp (strictly preserves CIE 1931 xy chromaticity & RGB hue).
+vec3 t3_clamp_radiance_preserve_chroma(vec3 rad, float max_luma, float max_peak) {
+    bvec3 bad = bvec3(isnan(rad.r) || isinf(rad.r),
+                      isnan(rad.g) || isinf(rad.g),
+                      isnan(rad.b) || isinf(rad.b));
+    vec3 c = mix(max(rad, vec3(0.0)), vec3(0.0), bad);
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); // Rec.709 / sRGB linear luminance
+    float peak = max(c.r, max(c.g, c.b));
+    float scale = 1.0;
+    if (luma > max_luma) {
+        scale = min(scale, max_luma / luma);
+    }
+    if (peak > max_peak) {
+        scale = min(scale, max_peak / peak);
+    }
+    return c * scale;
+}
+
+bool trace_shadow_ray(vec3 origin, vec3 dir, float max_dist) {
+    if (max_dist <= 0.055) return true;
+    rayQueryEXT sq;
+    rayQueryInitializeEXT(sq, uTlas,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        0x03u, origin, 0.025, dir, max_dist - 0.03);
+    while (rayQueryProceedEXT(sq)) {}
+    return (rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT);
+}
+
 vec3 trace_reflection(vec3 origin, vec3 refl_dir) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0x03u, origin, 0.02, refl_dir, 45.0);
@@ -85,28 +113,61 @@ vec3 trace_reflection(vec3 origin, vec3 refl_dir) {
     vec3 hit_pos = origin + refl_dir * hit_t;
 
     vec3 Lsun = normalize(ubo.sun_dir.xyz);
-    float nol = max(dot(hit_n, Lsun), 0.0);
+    float nol_sun = max(dot(hit_n, Lsun), 0.0);
     float hemi = hit_n.y * 0.5 + 0.5;
     vec3 amb = mix(ubo.ambient_ground.rgb, ubo.ambient_sky.rgb, hemi) * ubo.sun_color.w;
 
-    vec3 rad = hm.emissive_alpha.rgb + hit_alb * (amb * 0.75 + ubo.sun_color.rgb * (ubo.sun_dir.w * nol * 0.35));
+    vec3 rad = hm.emissive_alpha.rgb + hit_alb * (amb * 0.75);
+    vec3 sh_origin = hit_pos + hit_n * 0.025;
+    if (ubo.sun_dir.w > 1e-6 && nol_sun > 0.002) {
+        if (trace_shadow_ray(sh_origin, Lsun, 80.0)) {
+            rad += (hit_alb / T1_PI) * ubo.sun_color.rgb * (ubo.sun_dir.w * nol_sun);
+        }
+    }
 
-    // Include glowing nearby lights in water reflections
+    // Secondary directional + local point/spot/area lights with spot-cone attenuation & shadow rays
     uint lc = min(ubo.dims_counts.z, 24u);
+    bool seen_primary_dir = false;
     for (uint li = 0u; li < lc; ++li) {
         T1LightGpu lg = lights[li];
-        if (lg.light_type == 0u) continue;
+        if (lg.light_type == 0u) {
+            if (!seen_primary_dir) { seen_primary_dir = true; continue; }
+            float dl = length(lg.dir_range.xyz);
+            vec3 Ldir = (dl > 1e-5) ? (-lg.dir_range.xyz / dl) : vec3(0.0, 1.0, 0.0);
+            float nol = max(dot(hit_n, Ldir), 0.0);
+            if (nol > 0.002) {
+                bool lit = ((lg.flags & T1_LIGHT_FLAG_NO_SHADOW) != 0u) || trace_shadow_ray(sh_origin, Ldir, 80.0);
+                if (lit) {
+                    rad += (hit_alb / T1_PI) * lg.color_intensity.rgb * (lg.color_intensity.w * nol);
+                }
+            }
+            continue;
+        }
         vec3 to_l = lg.pos_radius.xyz - hit_pos;
         float d2 = dot(to_l, to_l);
         float r  = max(lg.dir_range.w, 0.1);
         if (d2 < r * r) {
-            float d  = sqrt(max(d2, 1e-4));
-            float sr = max(lg.pos_radius.w, 0.0);
+            float d   = sqrt(max(d2, 1e-4));
+            vec3  L   = to_l / d;
+            float nol = max(dot(hit_n, L), 0.0);
+            if (nol <= 0.002) continue;
+            float sr  = max(lg.pos_radius.w, 0.0);
             float att = t1_range_window(d, r) / max(d2, max(sr * sr, 1e-4));
-            rad += (hit_alb / T1_PI) * lg.color_intensity.rgb * (lg.color_intensity.w * att * max(dot(hit_n, to_l / d), 0.0));
+            if (lg.light_type == 2u) {
+                float dl = length(lg.dir_range.xyz);
+                vec3 sdir = (dl > 1e-5) ? (lg.dir_range.xyz / dl) : vec3(0.0, -1.0, 0.0);
+                float cd = dot(-L, sdir);
+                float sp = clamp((cd - lg.cos_outer) / max(lg.cos_inner - lg.cos_outer, 1e-4), 0.0, 1.0);
+                att *= sp * sp;
+            }
+            if (att <= 1e-6) continue;
+            bool lit = ((lg.flags & T1_LIGHT_FLAG_NO_SHADOW) != 0u) || trace_shadow_ray(sh_origin, L, d);
+            if (lit) {
+                rad += (hit_alb / T1_PI) * lg.color_intensity.rgb * (lg.color_intensity.w * att * nol);
+            }
         }
     }
-    return min(rad, vec3(8.0));
+    return t3_clamp_radiance_preserve_chroma(rad, 8.0, 24.0);
 }
 
 void main() {

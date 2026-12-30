@@ -23,6 +23,7 @@ using ae::audio::detRoundI64;
 using ae::audio::detSinCosD;
 using ae::audio::detSinD;
 using ae::audio::detSinF;
+using ae::audio::detSqrtD;
 using ae::audio::detSqrtF;
 using ae::audio::detTanhF;
 using ae::audio::dot3;
@@ -332,7 +333,7 @@ double computeNormalizedCrossCorrelation(const float* x, const float* y, size_t 
         ny  += b * b;
     }
     if (nx <= 1e-18 || ny <= 1e-18) return 0.0;
-    return std::abs(dot / std::sqrt(nx * ny));
+    return std::abs(dot / detSqrtD(nx * ny));
 }
 
 double computeRms(const float* samples, size_t count) noexcept {
@@ -342,7 +343,7 @@ double computeRms(const float* samples, size_t count) noexcept {
         const double v = static_cast<double>(samples[i]);
         sumSq += v * v;
     }
-    return std::sqrt(sumSq / static_cast<double>(count));
+    return detSqrtD(sumSq / static_cast<double>(count));
 }
 
 // =============================================================================
