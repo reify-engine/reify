@@ -359,6 +359,57 @@ int main(int argc, char** argv) {
                   "S1: reify play --resume-save --replay replays realtime tail tape with 0-bit hash parity: " + rtPlayRep.out);
         }
 
+        // Exact base_tick == --ticks boundary (30 + 30 -> final_tick 60, advanced_ticks 30):
+        // ensures --ticks K with --resume-save advances K additional ticks (neither stopping at 0 nor double-adding to 90).
+        {
+            const fs::path saveT30   = tmpDir / "save_at_tick_30.lss2";
+            const fs::path saveT60   = tmpDir / "save_at_tick_60.lss2";
+            const fs::path tail30    = tmpDir / "tail_30_to_60.aei3";
+            const auto run30 = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--ticks", "30", "--seed", "42", "--save-out", saveT30.string()
+            });
+            const auto run30J = parseFirstJson(run30.out);
+            check(run30.rc == 0 && fs::exists(saveT30) &&
+                  run30J.has("final_tick") && run30J.at("final_tick").asInt() == 30,
+                  "S1: baseline 30-tick save_at_tick_30.lss2 exits 0 at tick 30: " + run30.out);
+
+            const auto unbroken60 = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--ticks", "60", "--seed", "42"
+            });
+            const auto unbroken60J = parseFirstJson(unbroken60.out);
+            const std::string unbroken60Hash = unbroken60J.has("final_state_hash_64")
+                ? unbroken60J.at("final_state_hash_64").asString() : "";
+            check(unbroken60.rc == 0 && !unbroken60Hash.empty() &&
+                  unbroken60J.has("final_tick") && unbroken60J.at("final_tick").asInt() == 60,
+                  "S1: unbroken 60-tick baseline exits 0 at tick 60: " + unbroken60.out);
+
+            const auto resume30Plus30 = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--resume-save", saveT30.string(), "--ticks", "30",
+                "--record", tail30.string(), "--save-out", saveT60.string()
+            });
+            const auto r60J = parseFirstJson(resume30Plus30.out);
+            const std::string r60Hash = r60J.has("final_state_hash_64")
+                ? r60J.at("final_state_hash_64").asString() : "";
+            check(resume30Plus30.rc == 0 && fs::exists(tail30) && fs::exists(saveT60) &&
+                  r60J.has("base_tick") && r60J.at("base_tick").asInt() == 30 &&
+                  r60J.has("advanced_ticks") && r60J.at("advanced_ticks").asInt() == 30 &&
+                  r60J.has("ticks_committed") && r60J.at("ticks_committed").asInt() == 30 &&
+                  r60J.has("final_tick") && r60J.at("final_tick").asInt() == 60 &&
+                  r60Hash == unbroken60Hash,
+                  "S1: --resume-save(tick=30) --ticks 30 advances exact 30 additional ticks to final_tick=60 with 0-bit parity: " + resume30Plus30.out);
+
+            if (fs::exists(saveT60) && fs::exists(tail30)) {
+                const ae::session::SaveV3 sv60 = ae::session::SaveV3::read(saveT60.string());
+                const ae::session::TapeV3 tp30 = ae::session::TapeV3::read(tail30.string());
+                check(sv60.tick == 60u && hexU64(sv60.state_hash_64) == unbroken60Hash &&
+                      tp30.header._pad0 == 30u && tp30.header.tick_count == 30u,
+                      "S1: 30+30 save_out (tick=60) and tail tape (base=30, count=30) match exact unbroken 60-tick hash");
+            }
+        }
+
         // Save-before-record priority (realtime_resume_record_keeps_save):
         // when --record targets an unwritable path (an existing directory), --save-out must ALREADY be persisted intact.
         const fs::path unwritableRecordDir = tmpDir / "unwritable_record_dir";

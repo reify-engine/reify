@@ -365,6 +365,7 @@ struct LimbGaitState {
     float swingProgress   = 0.0f;
     float totalReach      = 0.85f;
     std::array<float, kMaxLimbChainBones> segLen{};
+    std::array<Vec3,  kMaxLimbChainBones> segBindDir{};
 };
 
 // Solve 2-Bone analytical IK on dynamic 64-bone rig
