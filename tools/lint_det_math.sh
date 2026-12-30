@@ -137,10 +137,10 @@ def make_call_regex(funcs):
     # scoped non-std helpers (`Fixed32_32::sqrt`), and `_sqrt` suffixes (`det_sqrt`).
     return re.compile(
         r'(?:'
-        r'(?<![.\w>])::\s*std\s*::\s*'
-        r'|(?<![.\w>])(?<!::)std\s*::\s*'
-        r'|(?<![.\w>])::\s*'
-        r'|(?<![.\w>])(?<!::)'
+        r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
+        r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
+        r'|(?<!->)(?<![.\w])::\s*'
+        r'|(?<!->)(?<![.\w])(?<!::)'
         r')(?:' + alt + r')\b(?:\s*\))*\s*\(',
         re.MULTILINE,
     )
@@ -149,9 +149,9 @@ def make_qualified_ref_regex(funcs):
     alt = '|'.join(funcs)
     return re.compile(
         r'(?:'
-        r'(?<![.\w>])::\s*std\s*::\s*'
-        r'|(?<![.\w>])(?<!::)std\s*::\s*'
-        r'|(?<![.\w>])::\s*'
+        r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
+        r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
+        r'|(?<!->)(?<![.\w])::\s*'
         r')(?:' + alt + r')\b',
         re.MULTILINE,
     )

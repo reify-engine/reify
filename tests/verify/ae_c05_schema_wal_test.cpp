@@ -1577,6 +1577,64 @@ int main(int argc, char** argv) {
                             pBadAei1.out.find("UNSUPPORTED_FLAG_COMBINATION") != std::string::npos,
                         "[5e-vii] run --resume-save --record .aei1 must fail closed (exit 2): " + pBadAei1.out);
 
+                // (5e-vii-b) Untagged full tape (_pad0 == 0, tick_count == 10, events at absolute tick 5 & 9)
+                //            recorded via `run --resume-save s4.lss2 --record out.aei3` MUST stamp _pad0 == 4,
+                //            replay 0-bit identically with --resume-save s4.lss2 to final_tick 10, AND fail closed
+                //            with TAPE_BASE_TICK_MISMATCH when replayed without --resume-save!
+                {
+                    const fs::path full10Tap  = finDir / "full_10tick_untagged.aei3";
+                    const fs::path outTailTap = finDir / "out_tail_from_full10.aei3";
+                    {
+                        ae::session::TapeV3 ft{};
+                        std::memcpy(ft.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                        ft.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                        ft.header.tick_hz     = plugin->tickHz();
+                        ft.header.seed        = 77ULL;
+                        ft.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                        ft.header.tick_count  = 10u;
+                        ft.header.speed_num   = 1u;
+                        ft.header.speed_den   = 1u;
+                        ft.header._pad0       = 0u; // untagged full tape (Absolute mode)
+                        std::snprintf(ft.header.game_id, sizeof(ft.header.game_id), "%.*s",
+                                      static_cast<int>(sizeof(ft.header.game_id) - 1), plugin->spec().game_id);
+                        AeInputEventV3 e5{};
+                        e5.tick = 5u; e5.command_id = 101u; e5.source = 1u; e5.action = 1u; e5.v[0] = 3;
+                        AeInputEventV3 e9{};
+                        e9.tick = 9u; e9.command_id = 102u; e9.source = 1u; e9.action = 1u; e9.v[0] = 5;
+                        ft.events.push_back(e5);
+                        ft.events.push_back(e9);
+                        ft.header.event_count = 2u;
+                        ft.write(full10Tap.string());
+                    }
+                    auto pFullRec = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                            "--resume-save", saveAt4.string(), "--input", full10Tap.string(),
+                                            "--record", outTailTap.string()});
+                    require(pFullRec.rc == 0 && fs::exists(outTailTap),
+                            "[5e-vii-b] run --resume-save --input full10 --record failed: " + pFullRec.out);
+                    Json jFullRec = parseFirstJsonObject(pFullRec.out, "[5e-vii-b-rec]");
+                    const std::string fullRecHash = jFullRec.at("final_state_hash_64").asString();
+                    require(jFullRec.at("final_tick").asU64() == 10u && jFullRec.at("ticks").asU64() == 6u,
+                            "[5e-vii-b] expected final_tick=10, ticks=6: " + pFullRec.out);
+
+                    const ae::session::TapeV3 outRead = ae::session::TapeV3::read(outTailTap.string());
+                    require(outRead.header._pad0 == 4u && outRead.header.tick_count == 6u,
+                            "[5e-vii-b] recorded tail MUST stamp _pad0=4 and tick_count=6");
+
+                    auto pTailRe = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                           "--resume-save", saveAt4.string(), "--input", outTailTap.string()});
+                    require(pTailRe.rc == 0, "[5e-vii-b] replaying recorded tail with --resume-save failed: " + pTailRe.out);
+                    Json jTailRe = parseFirstJsonObject(pTailRe.out, "[5e-vii-b-re]");
+                    require(jTailRe.at("final_tick").asU64() == 10u &&
+                                jTailRe.at("final_state_hash_64").asString() == fullRecHash,
+                            "[5e-vii-b] recorded tail replay hash/tick mismatch: " + pTailRe.out);
+
+                    auto pNoSave = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                           "--input", outTailTap.string()});
+                    require(pNoSave.rc != 0 &&
+                                pNoSave.out.find("TAPE_BASE_TICK_MISMATCH") != std::string::npos,
+                            "[5e-vii-b] replaying _pad0=4 tail without --resume-save MUST fail closed: " + pNoSave.out);
+                }
+
                 // (5e-viii) `reify run --mode replay --ticks 0 --record` (in-process & --sandbox) must NOT
                 //           copy unprocessed tick-0 kTapeFlagWhilePaused commands when tick_count=1 > 0.
                 const fs::path pausedInTap = finDir / "paused_1tick_in.aei3";
@@ -1632,6 +1690,74 @@ int main(int argc, char** argv) {
                                 jZRe.at("final_state_hash_64").asString() == clean0Hash,
                             "[5e-viii] --ticks 0 --record must not copy unprocessed paused command (sb=" +
                                 std::to_string(sb) + "): " + pZRe.out);
+                }
+
+                // (5e-ix) `reify diff --snapshot` and `reify fork-patch --snapshot` MUST reject `.hostcp`-bound
+                //         LSS2 saves with CHECKPOINT_REQUIRED and MUST NOT step standalone AE_EXEC_FINISHED saves!
+                {
+                    const fs::path boundSnapPath = finDir / "bound_fork_snap.lss2";
+                    {
+                        ae::session::StepperV3 bSt(plugin, 77ULL);
+                        (void)bSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                        bSt.saveHostCheckpoint().write(boundSnapPath.string());
+                    }
+                    auto pDiffBound = runCmd({reifyBin, "diff", "--before", gameFullSo, "--after", gameFullSo,
+                                              "--snapshot", boundSnapPath.string(), "--window", "4"});
+                    require(pDiffBound.rc != 0 &&
+                                pDiffBound.out.find("CHECKPOINT_REQUIRED") != std::string::npos,
+                            "[5e-ix] reify diff --snapshot must reject .hostcp-bound LSS2 with CHECKPOINT_REQUIRED: " +
+                                pDiffBound.out);
+
+                    auto pFpBound = runCmd({reifyBin, "fork-patch", "--before", gameFullSo, "--after", gameFullSo,
+                                            "--snapshot", boundSnapPath.string(), "--window", "4"});
+                    require(pFpBound.rc != 0 &&
+                                pFpBound.out.find("CHECKPOINT_REQUIRED") != std::string::npos,
+                            "[5e-ix] reify fork-patch --snapshot must reject .hostcp-bound LSS2 with CHECKPOINT_REQUIRED: " +
+                                pFpBound.out);
+
+                    // Standalone AE_EXEC_FINISHED save at tick 6: diff --snapshot MUST execute 0 ticks (never step past finish)
+                    const fs::path finSnapPath = finDir / "finished_fork_snap.lss2";
+                    auto pMakeFin = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                            "--seed", "77", "--ticks", "10", "--inject-cmd", "5:4:1",
+                                            "--save-out", finSnapPath.string()});
+                    require(pMakeFin.rc == 0 && fs::exists(finSnapPath),
+                            "[5e-ix] failed creating finished snapshot: " + pMakeFin.out);
+
+                    auto pDiffFin = runCmd({reifyBin, "diff", "--before", gameFullSo, "--after", gameFullSo,
+                                            "--snapshot", finSnapPath.string(), "--window", "5"});
+                    require(pDiffFin.rc == 0,
+                            "[5e-ix] reify diff --snapshot on finished save failed: " + pDiffFin.out);
+                    Json jDiffFin = parseFirstJsonObject(pDiffFin.out, "[5e-ix-diff-fin]");
+                    require(jDiffFin.at("ticks_executed").asU64() == 0u,
+                            "[5e-ix] reify diff --snapshot must NOT step past AE_EXEC_FINISHED: " + pDiffFin.out);
+
+                    // Feeding a tape with an executable input at tick 6 into finished snapshot diff MUST fail closed
+                    const fs::path postFinTap = finDir / "post_fin_tick6.aei3";
+                    {
+                        ae::session::TapeV3 pft{};
+                        std::memcpy(pft.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                        pft.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                        pft.header.tick_hz     = plugin->tickHz();
+                        pft.header.seed        = 77ULL;
+                        pft.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                        pft.header.tick_count  = 8u;
+                        pft.header.speed_num   = 1u;
+                        pft.header.speed_den   = 1u;
+                        std::snprintf(pft.header.game_id, sizeof(pft.header.game_id), "%.*s",
+                                      static_cast<int>(sizeof(pft.header.game_id) - 1), plugin->spec().game_id);
+                        AeInputEventV3 e6{};
+                        e6.tick = 6u; e6.command_id = 301u; e6.source = 1u; e6.action = 1u; e6.v[0] = 2;
+                        pft.events.push_back(e6);
+                        pft.header.event_count = 1u;
+                        pft.write(postFinTap.string());
+                    }
+                    auto pDiffFinInput = runCmd({reifyBin, "diff", "--before", gameFullSo, "--after", gameFullSo,
+                                                 "--snapshot", finSnapPath.string(), "--window", "5",
+                                                 "--tape", postFinTap.string()});
+                    require(pDiffFinInput.rc != 0 &&
+                                pDiffFinInput.out.find("INPUT_AFTER_FINISH") != std::string::npos,
+                            "[5e-ix] reify diff --snapshot with post-finish tape input must fail with INPUT_AFTER_FINISH: " +
+                                pDiffFinInput.out);
                 }
             }
         }

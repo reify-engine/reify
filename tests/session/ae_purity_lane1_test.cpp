@@ -643,7 +643,7 @@ void testCoreAndAdapters(const std::string& toySoPath) {
         EXPECT(work[0] == 0x22u);
     }
 
-    // A108: Checked LSS2 encode roundtrip
+    // A108: Checked LSS2 encode roundtrip + v2 vs v3 wire format evolution
     {
         ae::core::SaveContainerData scd{};
         scd.game_identity = "lane1_test 1.0";
@@ -652,8 +652,43 @@ void testCoreAndAdapters(const std::string& toySoPath) {
         std::vector<uint8_t> raw;
         std::string err;
         EXPECT(ae::core::encodeSaveLss2Checked(scd, raw, &err));
+        EXPECT(raw.size() >= ae::core::kSaveLss2Header);
+        // Unbound AE_EXEC_RUNNING saves MUST emit LSS2 format_version == 2 with flags == 0
+        EXPECT(ae::core::detail::getLeU32(raw.data() + 4) == ae::core::kSaveLss2Version);
+        EXPECT(ae::core::detail::getLeU32(raw.data() + 76) == 0u);
         const auto parsed = ae::core::parseSaveContainer(raw.data(), raw.size());
-        EXPECT(parsed.ok() && parsed.data.payload == scd.payload);
+        EXPECT(parsed.ok() && parsed.data.payload == scd.payload &&
+               parsed.data.exec_state == 0u && parsed.data.host_checkpoint_binding_hash == 0ULL);
+
+        // Finished saves MUST emit format_version == 3 with ExecFinished flag and roundtrip cleanly
+        ae::core::SaveContainerData finScd = scd;
+        finScd.exec_state = 2u;
+        std::vector<uint8_t> rawFin;
+        EXPECT(ae::core::encodeSaveLss2Checked(finScd, rawFin, &err));
+        EXPECT(ae::core::detail::getLeU32(rawFin.data() + 4) == ae::core::kSaveLss2VersionV3);
+        EXPECT(ae::core::detail::getLeU32(rawFin.data() + 76) == ae::core::kSaveLss2FlagExecFinished);
+        const auto parsedFin = ae::core::parseSaveContainer(rawFin.data(), rawFin.size());
+        EXPECT(parsedFin.ok() && parsedFin.data.exec_state == 2u);
+
+        // Companion-bound saves MUST emit format_version == 3 with HostCheckpoint flag and roundtrip cleanly
+        ae::core::SaveContainerData boundScd = scd;
+        boundScd.host_checkpoint_binding_hash = 0x123456789ABCDEF0ULL;
+        std::vector<uint8_t> rawBound;
+        EXPECT(ae::core::encodeSaveLss2Checked(boundScd, rawBound, &err));
+        EXPECT(ae::core::detail::getLeU32(rawBound.data() + 4) == ae::core::kSaveLss2VersionV3);
+        EXPECT(ae::core::detail::getLeU32(rawBound.data() + 76) == ae::core::kSaveLss2FlagHostCheckpoint);
+        const auto parsedBound = ae::core::parseSaveContainer(rawBound.data(), rawBound.size());
+        EXPECT(parsedBound.ok() &&
+               parsedBound.data.host_checkpoint_binding_hash == 0x123456789ABCDEF0ULL);
+
+        // Forged format_version == 2 with non-zero flags MUST fail closed with UnsupportedFormat
+        std::vector<uint8_t> forgedV2 = rawFin;
+        forgedV2[4] = 2u;
+        forgedV2[5] = 0u;
+        forgedV2[6] = 0u;
+        forgedV2[7] = 0u;
+        const auto parsedForged = ae::core::parseSaveContainer(forgedV2.data(), forgedV2.size());
+        EXPECT(!parsedForged.ok() && parsedForged.error == ae::core::SaveParseError::UnsupportedFormat);
     }
 
     // A245 & A246: Dual concurrent AeRulesToV2Adapter slot isolation + honest unsupported extract_entities
@@ -1775,6 +1810,119 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                    committedRestored.summary.state_hash_64 == committedLive.summary.state_hash_64);
         }
 
+        // StepperV3::amend() speed transitions (0/1->1/1, 1/1->0/1, failed amend rollback) preserve paused FIFO
+        {
+            AeInputEventV3 aq{};
+            aq.command_id = 881u; aq.v[0] = 77;
+            AeCommandResultV3 acr{};
+
+            // Baseline: direct begin(1/1) -> commit()
+            StepperV3 refSt(ftPlug, 202ULL);
+            EXPECT(!refSt.applyPausedCommand(aq, p1Bytes, 1u, acr));
+            (void)refSt.begin({}, {}, ae_host_speed_v3_make(1u, 1u));
+            const auto refC = refSt.commit();
+            EXPECT(refSt.pendingPausedCount() == 0u);
+
+            // (a) begin(0/1) -> amend(1/1) -> commit() MUST deliver queued paused command bit-identically
+            StepperV3 amUp(ftPlug, 202ULL);
+            EXPECT(!amUp.applyPausedCommand(aq, p1Bytes, 1u, acr));
+            (void)amUp.begin({}, {}, ae_host_speed_v3_make(0u, 1u));
+            EXPECT(amUp.pendingPausedCount() == 1u);
+            // Invalid amend must leave pausedQueue_ untouched
+            bool badAmendThrew = false;
+            try {
+                AeInputEventV3 badSlice{};
+                badSlice.command_id = 882u; badSlice.payload_offset = 10u; badSlice.payload_len = 4u;
+                (void)amUp.amend({badSlice}, {}, ae_host_speed_v3_make(1u, 1u));
+            } catch (const SessionError& e) {
+                badAmendThrew = (e.code == "INPUT_INVALID");
+            }
+            EXPECT(badAmendThrew);
+            EXPECT(amUp.pendingPausedCount() == 1u);
+            (void)amUp.amend({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(amUp.pendingPausedCount() == 1u);
+            const auto amUpC = amUp.commit();
+            EXPECT(amUp.pendingPausedCount() == 0u);
+            EXPECT(amUpC.summary.state_hash_64 == refC.summary.state_hash_64);
+
+            // (b) begin(1/1) -> amend(0/1) -> commit() MUST restore queued command in FIFO order
+            StepperV3 amDown(ftPlug, 202ULL);
+            EXPECT(!amDown.applyPausedCommand(aq, p1Bytes, 1u, acr));
+            (void)amDown.begin({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(amDown.pendingPausedCount() == 1u);
+            (void)amDown.amend({}, {}, ae_host_speed_v3_make(0u, 1u));
+            EXPECT(amDown.pendingPausedCount() == 1u);
+            (void)amDown.commit();
+            EXPECT(amDown.pendingPausedCount() == 1u);
+            const auto amDownResume = amDown.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(amDown.pendingPausedCount() == 0u);
+            // Both ticks ran (paused tick 0 + running tick 1); queued command was delivered on resume tick
+            const auto amDownSave = amDown.save();
+            StepperV3 amDownRef(ftPlug, 202ULL);
+            EXPECT(!amDownRef.applyPausedCommand(aq, p1Bytes, 1u, acr));
+            (void)amDownRef.stepCommitted({}, {}, ae_host_speed_v3_make(0u, 1u));
+            const auto amDownRefResume = amDownRef.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(amDownResume.summary.state_hash_64 == amDownRefResume.summary.state_hash_64 &&
+                   amDownSave.state_hash_64 == amDownRef.save().state_hash_64);
+        }
+
+        // Concurrent SessionV3::save() TSan stress across 0/1 -> pushInput -> setSpeed(1,1) with lateMs > 0
+        // (both without and with a prior snapshot consumer) MUST NEVER emit a pre-step tick-0 standalone save!
+        for (int withObs = 0; withObs < 2; ++withObs) {
+            for (int iter = 0; iter < 10; ++iter) {
+                SessionRequestV3 sreq{};
+                sreq.plugin       = ftPlug;
+                sreq.seed         = 202ULL;
+                sreq.initialSpeed = ae_host_speed_v3_make(0u, 1u);
+                sreq.paced        = true;
+                sreq.lateMs       = 1;
+                sreq.maxSteps     = 3u;
+                auto sess = SessionV3::open(sreq);
+                if (withObs == 1) {
+                    EXPECT(sess->acquireCommittedSnapshot() != nullptr);
+                }
+                sess->start();
+                sess->pushInput(pq1, {5u});
+
+                const fs::path raceSave =
+                    tmpRoot / ("race_save_" + std::to_string(withObs) + "_" + std::to_string(iter) + ".lss2");
+                std::atomic<bool> stopHammer{false};
+                std::atomic<int>  tearErrs{0};
+                std::atomic<int>  savedOk{0};
+                std::thread hammer([&]() {
+                    while (!stopHammer.load(std::memory_order_acquire)) {
+                        try {
+                            sess->save(raceSave.string());
+                            const auto loaded = SaveV3::read(raceSave.string());
+                            if (loaded.tick == 0u) {
+                                // A tick-0 standalone save dropped the queued paused command!
+                                tearErrs.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                            savedOk.fetch_add(1, std::memory_order_relaxed);
+                        } catch (const SessionError& e) {
+                            if (e.code != "SAVE_PENDING_QUEUE_NONEMPTY") {
+                                tearErrs.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        } catch (...) {
+                            tearErrs.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                });
+                sess->setSpeed(1u, 1u);
+                EXPECT(sess->wait(5000.0));
+                stopHammer.store(true, std::memory_order_release);
+                hammer.join();
+                EXPECT(tearErrs.load() == 0);
+                // Final post-step save must succeed with tick >= 1
+                sess->save(raceSave.string());
+                EXPECT(SaveV3::read(raceSave.string()).tick >= 1u);
+                sess->stop();
+            }
+        }
+
         // SessionV3 standalone save refuses when paused queue is non-empty, saveHostCheckpoint succeeds
         {
             SessionRequestV3 sreq{};
@@ -2632,6 +2780,187 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                         const auto c1 = stNoObs.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
                         const auto c2 = stWithObs.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
                         EXPECT(c1.summary.state_hash_64 == c2.summary.state_hash_64);
+
+                        // Canonical state-hash parity: 0-tick AEI3 with terminal while-paused action 7 MUST yield
+                        // the exact same extract_entities state_hash_64 across replayTapeV3, replayTapeFileStreamingV3,
+                        // StepperV3::save(), and restored StepperV3!
+                        TapeV3 t0Paused{};
+                        std::memcpy(t0Paused.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                        t0Paused.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                        t0Paused.header.tick_hz     = pPlug->tickHz();
+                        t0Paused.header.seed        = 123ULL;
+                        t0Paused.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                        t0Paused.header.tick_count  = 0u;
+                        t0Paused.header.speed_num   = 0u;
+                        t0Paused.header.speed_den   = 1u;
+                        std::snprintf(t0Paused.header.game_id, sizeof(t0Paused.header.game_id), "hr_immutable_test");
+                        AeInputEventV3 t0Ev = rejEv;
+                        t0Ev.flags |= kFlagWhilePaused;
+                        t0Paused.events.push_back(t0Ev);
+                        t0Paused.header.event_count = 1u;
+                        const fs::path t0Path = tmpRoot / "hr_paused_0tick.aei3";
+                        t0Paused.write(t0Path.string());
+
+                        const auto repDirect = replayTapeV3(pPlug, t0Paused);
+                        const auto repStream = replayTapeFileStreamingV3(pPlug, t0Path.string());
+                        EXPECT(repDirect.finalStateHash == postSaveNoObs.state_hash_64);
+                        EXPECT(repStream.finalStateHash == postSaveNoObs.state_hash_64);
+                        EXPECT(repDirect.finalStateHash == restoredRej.lastCommitted().state_hash_64);
+                    }
+                }
+
+                // applyPausedCommand save_state resize-retry (64B -> 4097B) and observer-invariant rollback on save_state error
+                {
+                    const fs::path growSrc = tmpRoot / "save_grow_test.cpp";
+                    const fs::path growSo  = tmpRoot / "libsave_grow_test.so";
+                    {
+                        std::ofstream ofs(growSrc, std::ios::binary | std::ios::trunc);
+                        ofs << "#include \"ae/abi_v3.h\"\n"
+                            << "#include <cstdint>\n"
+                            << "#include <cstdio>\n"
+                            << "#include <cstring>\n"
+                            << "struct alignas(64) GrowState {\n"
+                            << "    uint64_t tick;\n"
+                            << "    uint32_t flag;\n"
+                            << "    uint32_t pad;\n"
+                            << "    uint8_t  reserved[48];\n"
+                            << "};\n"
+                            << "static void get_spec(AeGameSpecV3* out) {\n"
+                            << "    std::memset(out, 0, sizeof(*out));\n"
+                            << "    out->abi_version          = AE_ABI_VERSION_3;\n"
+                            << "    out->struct_size          = sizeof(AeGameSpecV3);\n"
+                            << "    out->layout_hash          = ae_abi_v3_compute_layout_hash();\n"
+                            << "    out->state_schema_version = 1u;\n"
+                            << "    out->default_seed         = 1u;\n"
+                            << "    out->state_bytes          = sizeof(GrowState);\n"
+                            << "    out->state_align          = alignof(GrowState);\n"
+                            << "    out->max_entities         = 1u;\n"
+                            << "    out->max_hud_slots        = 1u;\n"
+                            << "    out->max_events_per_tick  = 4u;\n"
+                            << "    out->render_width         = 64u;\n"
+                            << "    out->render_height        = 64u;\n"
+                            << "    out->hash_algorithm       = AE_HASH_ALGO_XXH3_64;\n"
+                            << "    out->endianness           = AE_ENDIAN_LITTLE;\n"
+                            << "    out->coords               = ae_coord_contract_default();\n"
+                            << "    out->clock                = ae_clock_init_60hz_48khz(0ULL);\n"
+                            << "    std::snprintf(out->game_id, sizeof(out->game_id), \"save_grow_test\");\n"
+                            << "    std::snprintf(out->version, sizeof(out->version), \"1.0\");\n"
+                            << "}\n"
+                            << "static int create_v3(uint64_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* buf) {\n"
+                            << "    std::memset(buf, 0, sizeof(GrowState));\n"
+                            << "    return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static void destroy_v3(void*) {}\n"
+                            << "static int step_v3(void* st, const AeInputEventV3*, uint32_t, const uint8_t*, uint32_t,\n"
+                            << "                   const AeHostSpeedV3* spd, AeStepSummaryV3* outSum, AeCommandResultV3*, uint32_t* ioCnt) {\n"
+                            << "    auto* s = static_cast<GrowState*>(st);\n"
+                            << "    s->tick += 1u;\n"
+                            << "    if (ioCnt) *ioCnt = 0u;\n"
+                            << "    if (outSum) {\n"
+                            << "        std::memset(outSum, 0, sizeof(*outSum));\n"
+                            << "        outSum->tick = s->tick;\n"
+                            << "        outSum->state_schema_version = 1u;\n"
+                            << "        outSum->exec_state = AE_EXEC_RUNNING;\n"
+                            << "        outSum->speed_num = spd ? spd->speed_num : 1u;\n"
+                            << "        outSum->speed_den = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
+                            << "        outSum->state_hash_64 = (s->tick << 8) ^ static_cast<uint64_t>(s->flag + 1u);\n"
+                            << "    }\n"
+                            << "    return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int apply_paused_cmd(void* st, const AeInputEventV3* ev, const uint8_t*, AeCommandResultV3* res) {\n"
+                            << "    auto* s = static_cast<GrowState*>(st);\n"
+                            << "    std::memset(res, 0, sizeof(*res));\n"
+                            << "    res->command_id = ev->command_id;\n"
+                            << "    res->status = AE_CMD_REJECTED;\n"
+                            << "    if (ev->action == 7u) s->flag = 1u;\n"
+                            << "    else if (ev->action == 8u) s->flag = 2u;\n"
+                            << "    return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int save_state(const void* st, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
+                            << "    const auto* s = static_cast<const GrowState*>(st);\n"
+                            << "    if (s->flag == 2u) return AE_V3_ERR_CORRUPT_STATE;\n"
+                            << "    const uint32_t need = (s->flag == 1u) ? 4097u : static_cast<uint32_t>(sizeof(GrowState));\n"
+                            << "    if (outLen) *outLen = need;\n"
+                            << "    if (!dst || cap < need) return AE_V3_ERR_BUFFER_TOO_SMALL;\n"
+                            << "    std::memset(dst, 0x5A, need);\n"
+                            << "    std::memcpy(dst, s, sizeof(GrowState));\n"
+                            << "    return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int load_state(void* st, const uint8_t* src, uint32_t len) {\n"
+                            << "    if (!st || !src || len < sizeof(GrowState)) return AE_V3_ERR_CORRUPT_STATE;\n"
+                            << "    std::memcpy(st, src, sizeof(GrowState));\n"
+                            << "    return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int extract_entities(const void*, AeEntityObsHeader*, AeEntityObsRecord*, uint32_t) { return AE_V3_ERR_INVALID_ARG; }\n"
+                            << "static int extract_step_events(const void*, AeHudSlotV2*, uint32_t* h, AeContactEventV2*, uint32_t* c, AeAudioEventV3*, uint32_t* a) {\n"
+                            << "    if (h) *h = 0; if (c) *c = 0; if (a) *a = 0; return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int synth_audio_block(const void*, uint64_t, uint32_t frames, uint32_t, float* pcm) {\n"
+                            << "    if (pcm && frames) std::memset(pcm, 0, frames * 2u * sizeof(float)); return AE_V3_OK;\n"
+                            << "}\n"
+                            << "static int build_frame(const void*, const void*, double, const AeFrameRecorderV3*, void*) { return AE_V3_OK; }\n"
+                            << "static const char* get_outcome_name(uint32_t) { return \"NONE\"; }\n"
+                            << "static AeGameV3 g_api{};\n"
+                            << "extern \"C\" const AeGameV3* ae_game_v3_entry(void) {\n"
+                            << "    if (g_api.abi_version == 0u) {\n"
+                            << "        g_api.abi_version          = AE_ABI_VERSION_3;\n"
+                            << "        g_api.struct_size          = sizeof(AeGameV3);\n"
+                            << "        g_api.layout_hash          = ae_abi_v3_compute_layout_hash();\n"
+                            << "        g_api.state_schema_version = 1u;\n"
+                            << "        g_api.state_bytes          = sizeof(GrowState);\n"
+                            << "        g_api.state_align          = alignof(GrowState);\n"
+                            << "        g_api.max_entities         = 1u;\n"
+                            << "        g_api.max_events_per_tick  = 4u;\n"
+                            << "        g_api.get_spec             = get_spec;\n"
+                            << "        g_api.create_v3            = create_v3;\n"
+                            << "        g_api.destroy              = destroy_v3;\n"
+                            << "        g_api.step_v3              = step_v3;\n"
+                            << "        g_api.apply_paused_command = apply_paused_cmd;\n"
+                            << "        g_api.save_state           = save_state;\n"
+                            << "        g_api.load_state           = load_state;\n"
+                            << "        g_api.extract_entities     = extract_entities;\n"
+                            << "        g_api.extract_step_events  = extract_step_events;\n"
+                            << "        g_api.synth_audio_block    = synth_audio_block;\n"
+                            << "        g_api.build_frame          = build_frame;\n"
+                            << "        g_api.get_outcome_name     = get_outcome_name;\n"
+                            << "    }\n"
+                            << "    return &g_api;\n"
+                            << "}\n";
+                    }
+                    std::string gLog;
+                    EXPECT(compileTempPluginSo(growSrc, growSo, coreInc, gLog));
+                    if (fs::exists(growSo)) {
+                        auto gPlug = PluginV3::load(growSo.string());
+                        // (a) 64B -> 4097B save_state resize-retry succeeds identically on headless and observed
+                        StepperV3 gHeadless(gPlug, 1ULL);
+                        StepperV3 gObserved(gPlug, 1ULL);
+                        EXPECT(gObserved.acquireCommittedSnapshot() != nullptr);
+                        AeInputEventV3 growEv{};
+                        growEv.command_id = 1u; growEv.action = 7u;
+                        AeCommandResultV3 rH{}, rO{};
+                        EXPECT(gHeadless.applyPausedCommand(growEv, nullptr, 0u, rH) && rH.status == AE_CMD_REJECTED);
+                        EXPECT(gObserved.applyPausedCommand(growEv, nullptr, 0u, rO) && rO.status == AE_CMD_REJECTED);
+                        const SaveV3 sH = gHeadless.save();
+                        const SaveV3 sO = gObserved.saveFromSnapshot();
+                        EXPECT(sH.payload.size() == 4097u && sO.payload.size() == 4097u);
+                        EXPECT(sH.state_hash_64 == sO.state_hash_64);
+
+                        // (b) AE_V3_ERR_INTERNAL in save_state throws AND leaves identical un-mutated pre-call root
+                        StepperV3 fHeadless(gPlug, 1ULL);
+                        StepperV3 fObserved(gPlug, 1ULL);
+                        EXPECT(fObserved.acquireCommittedSnapshot() != nullptr);
+                        AeInputEventV3 failEv{};
+                        failEv.command_id = 2u; failEv.action = 8u;
+                        bool threwH = false, threwO = false;
+                        try { (void)fHeadless.applyPausedCommand(failEv, nullptr, 0u, rH); }
+                        catch (const SessionError& e) { threwH = (e.code == "SAVE_FAILED"); }
+                        try { (void)fObserved.applyPausedCommand(failEv, nullptr, 0u, rO); }
+                        catch (const SessionError& e) { threwO = (e.code == "SAVE_FAILED"); }
+                        EXPECT(threwH && threwO);
+                        const auto nextH = fHeadless.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                        const auto nextO = fObserved.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                        EXPECT(nextH.summary.state_hash_64 == nextO.summary.state_hash_64);
+                        EXPECT(nextH.summary.state_hash_64 == ((1ULL << 8) ^ 1ULL)); // flag stayed 0!
                     }
                 }
 

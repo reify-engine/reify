@@ -4,7 +4,7 @@
 //
 // LSS2 Fixed Header (96 bytes):
 //   [0..4)   magic                 = "LSS2" (0x3253534C LE)
-//   [4..8)   format_version        = 2
+//   [4..8)   format_version        = 2 (baseline, flags == 0) or 3 (extended flags != 0)
 //   [8..16)  total_size            = total encoded byte length
 //   [16..20) header_size           = 96
 //   [20..24) state_schema_version  = game plugin ABI v3 state_schema_version
@@ -15,14 +15,18 @@
 //   [56..64) tick                  = committed simulation tick
 //   [64..72) state_hash_64         = state hash at save tick
 //   [72..76) elapsed_ms            = simulated elapsed milliseconds
-//   [76..80) flags                 = reserved (must be 0)
+//   [76..80) flags                 = 0 in v2 (strictly enforced); bitmask in v3:
+//                                      0x1 = companion host checkpoint binding trailer present
+//                                      0x2 = AE_EXEC_PAUSED
+//                                      0x4 = AE_EXEC_FINISHED
 //   [80..88) payload_xxh3_64       = XXH3-64(payload_bytes)
-//   [88..96) header_xxh3_64        = XXH3-64(header[0..88) || variable_body)
+//   [88..96) header_xxh3_64        = XXH3-64(header[0..88) || identity_and_len_section [|| binding_u64])
 // Variable Body:
 //   [96..100)  identity_len (u32 LE)
 //   [100..100+identity_len) game_identity UTF-8 ("<game_id> <version>")
 //   [..+4)     payload_len  (u32 LE)
 //   [..+payload_len) opaque plugin state payload bytes
+//   [..+8)     host_checkpoint_binding_hash (u64 LE; v3 only, present iff flags & 0x1)
 
 #include "ae/core/hash.hpp"
 
@@ -39,8 +43,9 @@ namespace ae::core {
 
 inline constexpr uint32_t kSaveMagicLss1   = 0x3153534Cu; // "LSS1"
 inline constexpr uint32_t kSaveMagicLss2   = 0x3253534Cu; // "LSS2"
-inline constexpr uint32_t kSaveLss1Version = 2u;
-inline constexpr uint32_t kSaveLss2Version = 2u;
+inline constexpr uint32_t kSaveLss1Version   = 2u;
+inline constexpr uint32_t kSaveLss2Version   = 2u;
+inline constexpr uint32_t kSaveLss2VersionV3 = 3u;
 inline constexpr size_t   kSaveLss1Header  = 24u;
 inline constexpr size_t   kSaveLss2Header  = 96u;
 inline constexpr uint32_t kSaveLss2FlagHostCheckpoint = 0x00000001u;
@@ -203,9 +208,10 @@ inline uint64_t getLeU64(const uint8_t* p) noexcept {
         detail::putLeU64(body, s.host_checkpoint_binding_hash);
     }
 
+    const uint32_t fmtVersion = (flags != 0u) ? kSaveLss2VersionV3 : kSaveLss2Version;
     out.reserve(static_cast<size_t>(totalSize));
     detail::putLeU32(out, kSaveMagicLss2);
-    detail::putLeU32(out, kSaveLss2Version);
+    detail::putLeU32(out, fmtVersion);
     detail::putLeU64(out, totalSize);
     detail::putLeU32(out, static_cast<uint32_t>(kSaveLss2Header));
     detail::putLeU32(out, s.schema_version);
@@ -293,7 +299,7 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         const uint32_t fmtVer    = detail::getLeU32(data + 4);
         const uint64_t totalSize = detail::getLeU64(data + 8);
         const uint32_t hdrSize   = detail::getLeU32(data + 16);
-        if (fmtVer != kSaveLss2Version || hdrSize != kSaveLss2Header) {
+        if ((fmtVer != kSaveLss2Version && fmtVer != kSaveLss2VersionV3) || hdrSize != kSaveLss2Header) {
             res.error = SaveParseError::UnsupportedFormat;
             res.message = "Unsupported LSS2 format/header version (" + std::to_string(fmtVer) + ") in " + label;
             return res;
@@ -313,6 +319,11 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         const uint32_t flags       = detail::getLeU32(data + 76);
         const uint64_t wantPayHash = detail::getLeU64(data + 80);
         const uint64_t wantHdrHash = detail::getLeU64(data + 88);
+        if (fmtVer == kSaveLss2Version && flags != 0u) {
+            res.error = SaveParseError::UnsupportedFormat;
+            res.message = "Unsupported non-zero LSS2 v2 flags in " + label;
+            return res;
+        }
         if ((flags & ~kSaveLss2KnownFlags) != 0u) {
             res.error = SaveParseError::UnsupportedFormat;
             res.message = "Unsupported non-zero LSS2 flags in " + label;

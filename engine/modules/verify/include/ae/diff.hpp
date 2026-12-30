@@ -110,6 +110,7 @@ struct ForkSnapshotData {
     uint64_t             state_hash_64     = 0ULL;
     uint64_t             config_xxh3_64    = 0ULL;
     uint64_t             data_pack_xxh3_64 = 0ULL;
+    uint32_t             exec_state        = AE_EXEC_RUNNING;
     std::vector<uint8_t> payload;
 };
 

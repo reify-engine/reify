@@ -1359,8 +1359,14 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     out.pending_paused         = std::move(finalCp.pending_paused);
     out.final_save             = std::move(finalCp.save);
     if (opts.capture_recorded_tail) {
+        if (baseTick > std::numeric_limits<uint32_t>::max()) {
+            return fail("TAPE_DAMAGED",
+                        "Base tick " + std::to_string(baseTick) +
+                            " exceeds AEI3 uint32 base-tick wire limit");
+        }
         TapeV3 tail{};
         tail.header               = walTape.header;
+        tail.header._pad0         = static_cast<uint32_t>(baseTick);
         tail.header.tick_count    = static_cast<uint32_t>(
             std::min<uint64_t>(executed, std::numeric_limits<uint32_t>::max()));
         tail.header.speed_num     = initialTailSpeed.speed_num;
