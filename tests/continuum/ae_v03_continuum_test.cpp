@@ -919,6 +919,152 @@ void testContinuumHardeningRegressions() {
         CHECK(assembly.total_pinch_vertices == 0u && assembly.all_watertight(),
               "MatterVolume resolve_checkerboard_saddles must eliminate 3D body-diagonal vertex pinches");
     }
+
+    // 6g. field_hash_after_sync_buffers: BrickGrid topology_hash purity & sync_buffers counter reconciliation
+    {
+        ElementalFieldConfig cfg{};
+        cfg.pool.max_active_bricks  = 64u;
+        cfg.pool.dormant_idle_ticks = 3u;
+        cfg.enable_hibernation      = true;
+
+        ElementalField live;
+        live.init(cfg);
+        (void)live.allocate_box_bricks(8, 2, 2, false);
+        {
+            FieldBrick& b0 = live.edit_brick(0u);
+            for (i32 c = 0; c < kBrickCells; ++c) {
+                b0.temperature_k[c] = 700.0f + static_cast<f32>(c % 64);
+                b0.water_mass[c]    = 0.2f;
+            }
+        }
+        live.sync_buffers();
+        for (u32 t = 0u; t < 30u; ++t) {
+            live.step(1.0f / 60.0f, 1u);
+        }
+        CHECK(live.grid().active_count() > 0u && live.grid().dormant_count() > 0u,
+              "Mid-run field must contain both active and dormant bricks");
+
+        // Manually reconstruct all bricks & BrickMeta into a fresh ElementalField and call sync_buffers()
+        ElementalField manual;
+        manual.init(live.config());
+        const u32 n = live.grid().count();
+        for (u32 s = 0u; s < n; ++s) {
+            const BrickMeta& m = live.grid().meta(s);
+            (void)manual.allocate_brick(m.bx, m.by, m.bz);
+        }
+        for (u32 s = 0u; s < n; ++s) {
+            std::memcpy(&manual.edit_brick(s), &live.curr_brick(s), sizeof(FieldBrick));
+        }
+        for (u32 s = 0u; s < n; ++s) {
+            std::memcpy(&manual.grid().meta(s), &live.grid().meta(s), sizeof(BrickMeta));
+        }
+        // Even before sync_buffers(), topology_hash() must derive counts from canonical BrickMeta::state
+        CHECK(manual.state_hash() == live.state_hash(),
+              "ElementalField::state_hash() must depend purely on canonical physical state, never stale counters");
+
+        manual.sync_buffers();
+        CHECK(manual.grid().active_count() == live.grid().active_count() &&
+              manual.grid().dormant_count() == live.grid().dormant_count(),
+              "sync_buffers() must reconcile active_count and dormant_count immediately");
+        CHECK(manual.state_hash() == live.state_hash(),
+              "Manual restore + sync_buffers() must achieve immediate 0-bit state_hash equality");
+
+        for (u32 t = 0u; t < 60u; ++t) {
+            live.step(1.0f / 60.0f, 1u);
+            manual.step(1.0f / 60.0f, 1u);
+        }
+        CHECK(manual.state_hash() == live.state_hash(),
+              "Manual restore + sync_buffers() must remain 0-bit equal across 60 subsequent ticks");
+    }
+
+    // 6h. field_snapshot_roundtrip_60_ticks: binary save_snapshot/load_snapshot 0-bit parity & fail-closed checks
+    {
+        ElementalFieldConfig cfg{};
+        cfg.pool.max_active_bricks  = 64u;
+        cfg.pool.dormant_idle_ticks = 3u;
+        cfg.enable_hibernation      = true;
+
+        ElementalField live;
+        live.init(cfg);
+        (void)live.allocate_box_bricks(8, 2, 2, true); // Enable periodic X seam to verify seam preservation
+        {
+            FieldBrick& b0 = live.edit_brick(0u);
+            for (i32 c = 0; c < kBrickCells; ++c) {
+                b0.temperature_k[c] = 680.0f + static_cast<f32>(c % 32);
+                b0.water_mass[c]    = 0.35f;
+                b0.potential_v[c]   = 120.0f;
+            }
+        }
+        live.sync_buffers();
+        for (u32 t = 0u; t < 30u; ++t) {
+            live.step(1.0f / 60.0f, 1u);
+        }
+        CHECK(live.grid().active_count() > 0u && live.grid().dormant_count() > 0u,
+              "Snapshot test field must have both active and dormant bricks");
+
+        // BrickGrid standalone snapshot roundtrip + fail-closed corruption checks
+        std::vector<u8> grid_snap;
+        CHECK(live.grid().save_snapshot(grid_snap) && !grid_snap.empty(),
+              "BrickGrid::save_snapshot must succeed");
+        BrickGrid grid_restored;
+        CHECK(grid_restored.load_snapshot(grid_snap), "BrickGrid::load_snapshot must succeed");
+        CHECK(grid_restored.topology_hash() == live.grid().topology_hash() &&
+              grid_restored.active_count() == live.grid().active_count() &&
+              grid_restored.dormant_count() == live.grid().dormant_count(),
+              "BrickGrid snapshot restore must match topology_hash and counts 0-bit");
+        {
+            const u64 pre_hash = grid_restored.topology_hash();
+            std::vector<u8> corrupt = grid_snap;
+            corrupt[corrupt.size() / 2u] ^= 0x01u;
+            CHECK(!grid_restored.load_snapshot(corrupt), "Corrupt BrickGrid snapshot must fail closed");
+            CHECK(grid_restored.topology_hash() == pre_hash, "Failed BrickGrid load must leave state unmodified");
+            CHECK(!grid_restored.load_snapshot(grid_snap.data(), grid_snap.size() - 1u),
+                  "Truncated BrickGrid snapshot must fail closed");
+            std::vector<u8> extra = grid_snap;
+            extra.push_back(0xAAu);
+            CHECK(!grid_restored.load_snapshot(extra), "Trailing garbage in BrickGrid snapshot must fail closed");
+        }
+
+        // ElementalField snapshot roundtrip: immediate 0-bit parity + 60 ticks (1T == 8T)
+        std::vector<u8> field_snap;
+        CHECK(live.save_snapshot(field_snap) && !field_snap.empty(),
+              "ElementalField::save_snapshot must succeed");
+
+        ElementalField restored_1t, restored_8t;
+        CHECK(restored_1t.load_snapshot(field_snap) && restored_8t.load_snapshot(field_snap),
+              "ElementalField::load_snapshot must succeed");
+        CHECK(restored_1t.state_hash() == live.state_hash() &&
+              restored_8t.state_hash() == live.state_hash(),
+              "ElementalField::load_snapshot must yield immediate 0-bit state_hash equality");
+        CHECK(restored_1t.grid().active_count() == live.grid().active_count() &&
+              restored_1t.grid().dormant_count() == live.grid().dormant_count(),
+              "ElementalField::load_snapshot must restore exact active/dormant counts");
+
+        // Fail-closed snapshot rejection on corrupt / truncated / trailing garbage
+        {
+            const u64 pre_hash = restored_1t.state_hash();
+            std::vector<u8> corrupt = field_snap;
+            corrupt[corrupt.size() / 2u] ^= 0x80u;
+            CHECK(!restored_1t.load_snapshot(corrupt), "Corrupt ElementalField snapshot must fail closed");
+            CHECK(restored_1t.state_hash() == pre_hash, "Failed ElementalField load must leave state unmodified");
+            CHECK(!restored_1t.load_snapshot(field_snap.data(), field_snap.size() - 1u),
+                  "Truncated ElementalField snapshot must fail closed");
+            std::vector<u8> extra = field_snap;
+            extra.push_back(0x55u);
+            CHECK(!restored_1t.load_snapshot(extra), "Trailing garbage in ElementalField snapshot must fail closed");
+        }
+
+        for (u32 t = 1u; t <= 60u; ++t) {
+            live.step(1.0f / 60.0f, 1u);
+            restored_1t.step(1.0f / 60.0f, 1u);
+            restored_8t.step(1.0f / 60.0f, 8u);
+            if (t == 1u || t == 10u || t == 30u || t == 60u) {
+                CHECK(restored_1t.state_hash() == live.state_hash() &&
+                      restored_8t.state_hash() == live.state_hash(),
+                      "ElementalField snapshot restore must preserve 0-bit hash parity across 60 ticks (1T & 8T)");
+            }
+        }
+    }
 }
 
 } // namespace

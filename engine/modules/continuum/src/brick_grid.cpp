@@ -6,6 +6,71 @@
 
 namespace ae::continuum {
 
+namespace {
+
+inline constexpr u32 kBrickGridSnapMagic   = 0x47424541u; // "AEBG" little-endian
+inline constexpr u32 kBrickGridSnapVersion = 1u;
+
+void appendU32Le(std::vector<u8>& dst, u32 v) {
+    dst.push_back(static_cast<u8>(v & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 8u) & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 16u) & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 24u) & 0xFFu));
+}
+
+void appendI32Le(std::vector<u8>& dst, i32 v) {
+    appendU32Le(dst, std::bit_cast<u32>(v));
+}
+
+void appendU64Le(std::vector<u8>& dst, u64 v) {
+    appendU32Le(dst, static_cast<u32>(v & 0xFFFFFFFFULL));
+    appendU32Le(dst, static_cast<u32>(v >> 32u));
+}
+
+bool readU32Le(const u8* data, usize len, usize& cursor, u32& out) noexcept {
+    if (cursor > len || len - cursor < 4u) return false;
+    out = static_cast<u32>(data[cursor + 0u]) |
+          (static_cast<u32>(data[cursor + 1u]) << 8u) |
+          (static_cast<u32>(data[cursor + 2u]) << 16u) |
+          (static_cast<u32>(data[cursor + 3u]) << 24u);
+    cursor += 4u;
+    return true;
+}
+
+bool readI32Le(const u8* data, usize len, usize& cursor, i32& out) noexcept {
+    u32 raw = 0u;
+    if (!readU32Le(data, len, cursor, raw)) return false;
+    out = std::bit_cast<i32>(raw);
+    return true;
+}
+
+bool readU64Le(const u8* data, usize len, usize& cursor, u64& out) noexcept {
+    u32 lo = 0u, hi = 0u;
+    if (!readU32Le(data, len, cursor, lo) || !readU32Le(data, len, cursor, hi)) return false;
+    out = static_cast<u64>(lo) | (static_cast<u64>(hi) << 32u);
+    return true;
+}
+
+u64 hashBytesCanonical(const u8* data, usize len) noexcept {
+    DetHasher64 h;
+    h.mix_u64(static_cast<u64>(len));
+    usize i = 0u;
+    while (i + 4u <= len) {
+        const u32 w = static_cast<u32>(data[i + 0u]) |
+                      (static_cast<u32>(data[i + 1u]) << 8u) |
+                      (static_cast<u32>(data[i + 2u]) << 16u) |
+                      (static_cast<u32>(data[i + 3u]) << 24u);
+        h.mix_u32(w);
+        i += 4u;
+    }
+    while (i < len) {
+        h.mix_u32(static_cast<u32>(data[i++]));
+    }
+    return h.h;
+}
+
+} // namespace
+
 void BrickGrid::init(const BrickPoolConfig& cfg) {
     cfg_ = cfg;
     if (cfg_.max_active_bricks == 0u) {
@@ -251,10 +316,20 @@ void BrickGrid::recount_states() noexcept {
 }
 
 u64 BrickGrid::topology_hash() const noexcept {
+    // Derive active/dormant counts directly from canonical per-brick state so topology_hash()
+    // never depends on lazily updated cached counters.
+    u32 act = 0u;
+    u32 dor = 0u;
+    for (u32 oi = 0u; oi < count_; ++oi) {
+        const u32 st = meta_[ordered_[oi].slot].state;
+        if (st == static_cast<u32>(BrickState::Active)) ++act;
+        else if (st == static_cast<u32>(BrickState::Dormant)) ++dor;
+    }
+
     DetHasher64 h;
     h.mix_u32(count_);
-    h.mix_u32(active_count_);
-    h.mix_u32(dormant_count_);
+    h.mix_u32(act);
+    h.mix_u32(dor);
     for (u32 oi = 0u; oi < count_; ++oi) {
         const u32 slot = ordered_[oi].slot;
         const BrickMeta& bm = meta_[slot];
@@ -274,6 +349,158 @@ u64 BrickGrid::topology_hash() const noexcept {
         }
     }
     return h.h;
+}
+
+bool BrickGrid::save_snapshot(std::vector<u8>& out_bytes) const {
+    out_bytes.clear();
+    if (cfg_.max_active_bricks == 0u || count_ > cfg_.max_active_bricks ||
+        meta_.size() < count_ || ordered_.size() < count_) {
+        return false;
+    }
+
+    // Build slot -> canonical Morton-order index mapping so snapshot bytes are slot-order independent.
+    std::vector<i32> slot_to_order(meta_.size(), -1);
+    for (u32 oi = 0u; oi < count_; ++oi) {
+        const u32 slot = ordered_[oi].slot;
+        if (slot >= count_) return false;
+        slot_to_order[slot] = static_cast<i32>(oi);
+    }
+
+    constexpr usize kHeaderBytes = 28u;
+    constexpr usize kBrickBytes  = (3u + 5u + 6u + 26u) * 4u; // 160 B per brick
+    out_bytes.reserve(kHeaderBytes + static_cast<usize>(count_) * kBrickBytes + 8u);
+
+    appendU32Le(out_bytes, kBrickGridSnapMagic);
+    appendU32Le(out_bytes, kBrickGridSnapVersion);
+    appendU32Le(out_bytes, cfg_.max_active_bricks);
+    appendU32Le(out_bytes, std::bit_cast<u32>(cfg_.cell_size_m));
+    appendU32Le(out_bytes, cfg_.dormant_idle_ticks);
+    appendU32Le(out_bytes, std::bit_cast<u32>(cfg_.activity_epsilon));
+    appendU32Le(out_bytes, count_);
+
+    auto remap_nbr = [&](i32 nb) noexcept -> i32 {
+        if (nb < 0 || static_cast<u32>(nb) >= count_) return -1;
+        return slot_to_order[static_cast<u32>(nb)];
+    };
+
+    for (u32 oi = 0u; oi < count_; ++oi) {
+        const u32 slot = ordered_[oi].slot;
+        const BrickMeta& bm = meta_[slot];
+        appendI32Le(out_bytes, bm.bx);
+        appendI32Le(out_bytes, bm.by);
+        appendI32Le(out_bytes, bm.bz);
+        appendU32Le(out_bytes, bm.state);
+        appendU32Le(out_bytes, bm.idle_ticks);
+        appendU32Le(out_bytes, bm.dirty_epoch);
+        appendU32Le(out_bytes, bm.wake_pending);
+        appendU32Le(out_bytes, bm.forced_active);
+        for (u32 f = 0u; f < 6u; ++f) {
+            appendI32Le(out_bytes, remap_nbr(bm.nbr6[f]));
+        }
+        for (u32 k = 0u; k < 26u; ++k) {
+            appendI32Le(out_bytes, remap_nbr(bm.nbr26[k]));
+        }
+    }
+
+    const u64 checksum = hashBytesCanonical(out_bytes.data(), out_bytes.size());
+    appendU64Le(out_bytes, checksum);
+    return true;
+}
+
+bool BrickGrid::load_snapshot(const u8* data, usize len) {
+    constexpr usize kHeaderBytes = 28u;
+    constexpr usize kBrickBytes  = (3u + 5u + 6u + 26u) * 4u;
+    if (data == nullptr || len < kHeaderBytes + 8u) return false;
+
+    const usize payload_len = len - 8u;
+    usize tail_cursor = payload_len;
+    u64 want_checksum = 0ULL;
+    if (!readU64Le(data, len, tail_cursor, want_checksum)) return false;
+    if (hashBytesCanonical(data, payload_len) != want_checksum) return false;
+
+    usize cursor = 0u;
+    u32 magic = 0u, version = 0u;
+    u32 max_bricks = 0u, cell_bits = 0u, dorm_ticks = 0u, eps_bits = 0u, count = 0u;
+    if (!readU32Le(data, payload_len, cursor, magic) ||
+        !readU32Le(data, payload_len, cursor, version) ||
+        !readU32Le(data, payload_len, cursor, max_bricks) ||
+        !readU32Le(data, payload_len, cursor, cell_bits) ||
+        !readU32Le(data, payload_len, cursor, dorm_ticks) ||
+        !readU32Le(data, payload_len, cursor, eps_bits) ||
+        !readU32Le(data, payload_len, cursor, count)) {
+        return false;
+    }
+
+    if (magic != kBrickGridSnapMagic || version != kBrickGridSnapVersion) return false;
+    if (max_bricks == 0u || count > max_bricks || dorm_ticks == 0u) return false;
+
+    const f32 cell_size_m = std::bit_cast<f32>(cell_bits);
+    const f32 activity_eps = std::bit_cast<f32>(eps_bits);
+    if (!ae::core::is_finite_f32(cell_size_m) || cell_size_m <= 0.0f ||
+        !ae::core::is_finite_f32(activity_eps) || activity_eps < 0.0f) {
+        return false;
+    }
+
+    const usize remaining = payload_len - cursor;
+    if (static_cast<u64>(count) > static_cast<u64>(remaining / kBrickBytes) ||
+        remaining != static_cast<usize>(count) * kBrickBytes) {
+        return false;
+    }
+
+    BrickPoolConfig cfg{};
+    cfg.max_active_bricks  = max_bricks;
+    cfg.cell_size_m        = cell_size_m;
+    cfg.dormant_idle_ticks = dorm_ticks;
+    cfg.activity_epsilon   = activity_eps;
+
+    BrickGrid tmp;
+    tmp.init(cfg);
+    tmp.count_ = count;
+
+    for (u32 oi = 0u; oi < count; ++oi) {
+        BrickMeta& bm = tmp.meta_[oi];
+        bm = BrickMeta{};
+        if (!readI32Le(data, payload_len, cursor, bm.bx) ||
+            !readI32Le(data, payload_len, cursor, bm.by) ||
+            !readI32Le(data, payload_len, cursor, bm.bz) ||
+            !readU32Le(data, payload_len, cursor, bm.state) ||
+            !readU32Le(data, payload_len, cursor, bm.idle_ticks) ||
+            !readU32Le(data, payload_len, cursor, bm.dirty_epoch) ||
+            !readU32Le(data, payload_len, cursor, bm.wake_pending) ||
+            !readU32Le(data, payload_len, cursor, bm.forced_active)) {
+            return false;
+        }
+        if (bm.bx < kBrickCoordMin || bm.bx > kBrickCoordMax ||
+            bm.by < kBrickCoordMin || bm.by > kBrickCoordMax ||
+            bm.bz < kBrickCoordMin || bm.bz > kBrickCoordMax) {
+            return false;
+        }
+        if (bm.state > static_cast<u32>(BrickState::Dormant)) return false;
+
+        bm.morton = encode_morton64(bm.bx, bm.by, bm.bz);
+        if (oi > 0u && bm.morton <= tmp.ordered_[oi - 1u].morton) {
+            return false; // Must be strictly ascending Morton order
+        }
+        tmp.ordered_[oi] = MortonEntry{bm.morton, oi, 0u};
+
+        for (u32 f = 0u; f < 6u; ++f) {
+            i32 nb = -1;
+            if (!readI32Le(data, payload_len, cursor, nb)) return false;
+            if (nb < -1 || (nb >= 0 && static_cast<u32>(nb) >= count)) return false;
+            bm.nbr6[f] = nb;
+        }
+        for (u32 k = 0u; k < 26u; ++k) {
+            i32 nb = -1;
+            if (!readI32Le(data, payload_len, cursor, nb)) return false;
+            if (nb < -1 || (nb >= 0 && static_cast<u32>(nb) >= count)) return false;
+            bm.nbr26[k] = nb;
+        }
+    }
+
+    if (cursor != payload_len) return false;
+    tmp.recount_states();
+    *this = std::move(tmp);
+    return true;
 }
 
 } // namespace ae::continuum

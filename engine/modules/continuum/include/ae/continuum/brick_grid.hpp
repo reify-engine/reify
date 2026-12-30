@@ -259,12 +259,23 @@ public:
     [[nodiscard]] const BrickMeta& meta(u32 slot) const noexcept { return meta_[slot]; }
     [[nodiscard]] BrickMeta&       meta(u32 slot) noexcept { return meta_[slot]; }
 
-    // Canonical hash of brick topology (Morton order + Active/Dormant states).
+    // Recomputes active_count_ and dormant_count_ deterministically from canonical BrickMeta::state.
+    void recount_states() noexcept;
+
+    // Canonical hash of brick topology (Morton order + Active/Dormant states + 6-face seam topology).
+    // Derived purely from canonical brick metadata (never stale cached counters).
     [[nodiscard]] u64 topology_hash() const noexcept;
+
+    // Deterministic binary snapshot serialization/deserialization (canonical Morton order,
+    // preserves config, active/dormant hibernation metadata, and custom seam neighbor overrides).
+    [[nodiscard]] bool save_snapshot(std::vector<u8>& out_bytes) const;
+    [[nodiscard]] bool load_snapshot(const u8* data, usize len);
+    [[nodiscard]] bool load_snapshot(const std::vector<u8>& bytes) {
+        return load_snapshot(bytes.data(), bytes.size());
+    }
 
 private:
     void link_neighbors_for_slot(u32 slot) noexcept;
-    void recount_states() noexcept;
 
     BrickPoolConfig          cfg_{};
     u32                      count_         = 0u;

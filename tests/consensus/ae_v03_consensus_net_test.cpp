@@ -1008,6 +1008,205 @@ void testConsensusHardeningRegressions() {
               "Rejected equivocation must not mutate timeline state");
         CHECK(step_ptr_aligned_64, "step_fn state pointer must remain 64-byte aligned across all steps/rollbacks");
     }
+
+    // 7d. timeline_step_failure_stops_confirm: checked step callback failure aborts advance & rollback atomically
+    {
+        TestMultiPeerState init{};
+        init.shared_accum = 0x55AA1234u;
+        RollbackConfig cfg{};
+        cfg.peer_count   = 2u;
+        cfg.window_ticks = 16u;
+
+        // (i) Advance failure at tick 2: callback mutates state before returning false -> must abort atomically
+        u64 fail_tick = 2u;
+        RollbackTimeline tl;
+        auto checked_step = [&](void* st, usize bytes, u64 tick, const PeerInput* in, u32 peers) -> bool {
+            pureDeterministicMultiPeerStep(st, bytes, tick, in, peers);
+            if (tick == fail_tick) {
+                static_cast<TestMultiPeerState*>(st)->shared_accum ^= 0xDEADBEEFu;
+                return false;
+            }
+            return true;
+        };
+        CHECK(tl.init(&init, sizeof(init), cfg, checked_step) == RollbackError::Ok,
+              "Checked step init failed");
+        CHECK(std::strcmp(rollbackErrorName(RollbackError::RulesFailed), "RULES_FAILED") == 0,
+              "RulesFailed error name must be RULES_FAILED");
+
+        for (u64 t = 0u; t < 2u; ++t) {
+            PeerInput p0{}; p0.axis_x = static_cast<i32>(t + 1u);
+            PeerInput p1{}; p1.axis_y = static_cast<i32>(t + 2u);
+            CHECK(tl.submitPeerInput(0u, t, p0).ok(), "submit p0 pre-fail");
+            CHECK(tl.submitPeerInput(1u, t, p1).ok(), "submit p1 pre-fail");
+            CHECK(tl.advanceTick() == RollbackError::Ok, "advance pre-fail");
+        }
+        CHECK(tl.currentTick() == 2u && tl.confirmedTick() == 2u, "Ticks 0..1 must be confirmed before failure");
+        const Hash256 root_at_2      = tl.currentRoot();
+        const Hash256 confirmed_at_2 = tl.confirmedRoot();
+        std::vector<u8> bytes_at_2(tl.stateBytesPtr(), tl.stateBytesPtr() + tl.stateSize());
+
+        PeerInput p0_t2{}; p0_t2.axis_x = 3;
+        PeerInput p1_t2{}; p1_t2.axis_y = -1;
+        CHECK(tl.submitPeerInput(0u, 2u, p0_t2).ok(), "submit p0 tick 2");
+        CHECK(tl.submitPeerInput(1u, 2u, p1_t2).ok(), "submit p1 tick 2");
+
+        // Repeated failing advanceTick() calls must return RulesFailed and NEVER advance/confirm tick 2
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const RollbackError err = tl.advanceTick();
+            CHECK(err == RollbackError::RulesFailed, "Failing checked step must return RollbackError::RulesFailed");
+            CHECK(tl.currentTick() == 2u && tl.confirmedTick() == 2u,
+                  "Step failure must stop advance and confirmation atomically");
+            CHECK(tl.currentRoot() == root_at_2 && tl.confirmedRoot() == confirmed_at_2,
+                  "Step failure must preserve exact pre-failure roots");
+            CHECK(std::memcmp(tl.stateBytesPtr(), bytes_at_2.data(), bytes_at_2.size()) == 0,
+                  "Step failure must restore work state atomically without partial mutation");
+        }
+
+        // (ii) Resimulation failure during late peer rollback must abort atomically without corrupting state
+        fail_tick = UINT64_MAX;
+        RollbackTimeline tl_resim;
+        u64 fail_on_param_a = 0xCAFEu;
+        auto resim_checked_step = [&](void* st, usize bytes, u64 tick, const PeerInput* in, u32 peers) -> bool {
+            pureDeterministicMultiPeerStep(st, bytes, tick, in, peers);
+            if (tick == 3u && in[1].param_a == fail_on_param_a) {
+                static_cast<TestMultiPeerState*>(st)->shared_accum = 0xBAD00BADu;
+                return false;
+            }
+            return true;
+        };
+        CHECK(tl_resim.initChecked(&init, sizeof(init), cfg, resim_checked_step) == RollbackError::Ok,
+              "Resim checked init failed");
+
+        for (u64 t = 0u; t < 5u; ++t) {
+            PeerInput p0{}; p0.axis_x = static_cast<i32>(t + 1u);
+            CHECK(tl_resim.submitPeerInput(0u, t, p0).ok(), "resim p0 submit");
+            if (t == 0u) {
+                CHECK(tl_resim.submitPeerInput(1u, 0u, PeerInput{}).ok(), "resim p1 tick 0");
+            }
+            CHECK(tl_resim.advanceTick() == RollbackError::Ok, "resim advance");
+        }
+        const Hash256 pre_fail_root = tl_resim.currentRoot();
+        const u64 pre_fail_confirm  = tl_resim.confirmedTick();
+        const u64 pre_fail_rb_cnt   = tl_resim.stats().rollback_count;
+        std::vector<u8> pre_fail_state(tl_resim.stateBytesPtr(), tl_resim.stateBytesPtr() + tl_resim.stateSize());
+
+        // Late remote input at tick 1 whose repeated prediction causes tick 3 resimulation to fail
+        PeerInput bad_p1{}; bad_p1.axis_x = 4; bad_p1.param_a = fail_on_param_a;
+        const auto bad_rb = tl_resim.submitPeerInput(1u, 1u, bad_p1);
+        CHECK(!bad_rb.ok() && bad_rb.error == RollbackError::RulesFailed && !bad_rb.rolled_back,
+              "Failing resimulation must return RulesFailed with rolled_back=false");
+        CHECK(tl_resim.currentTick() == 5u && tl_resim.confirmedTick() == pre_fail_confirm &&
+              tl_resim.stats().rollback_count == pre_fail_rb_cnt,
+              "Failed resimulation must leave tick watermarks and rollback stats unchanged");
+        CHECK(tl_resim.currentRoot() == pre_fail_root &&
+              std::memcmp(tl_resim.stateBytesPtr(), pre_fail_state.data(), pre_fail_state.size()) == 0,
+              "Failed resimulation must restore exact pre-rollback state");
+
+        // Submitting a valid input for the same (peer 1, tick 1) afterward must succeed (rejected input was rolled back)
+        PeerInput good_p1{}; good_p1.axis_x = 4; good_p1.param_a = 7u;
+        const auto ok_rb = tl_resim.submitPeerInput(1u, 1u, good_p1);
+        CHECK(ok_rb.ok() && ok_rb.rolled_back && ok_rb.divergent_tick == 1u,
+              "Valid input after aborted resimulation must succeed and roll back cleanly");
+    }
+
+    // 7e. timeline_starts_at_restored_tick: restored base_tick > 0 matches uninterrupted timeline 0-bit
+    {
+        TestMultiPeerState init{};
+        init.shared_accum = 0x10203040u;
+
+        constexpr u64 kBaseTick  = 4u;
+        constexpr u64 kTotalTick = 12u;
+        std::vector<std::array<PeerInput, 2>> inputs(static_cast<usize>(kTotalTick));
+        for (u64 t = 0u; t < kTotalTick; ++t) {
+            inputs[static_cast<usize>(t)][0].action_bits = (t * 7u + 1u) & 0x3Fu;
+            inputs[static_cast<usize>(t)][0].axis_x      = static_cast<i32>((t % 5u)) - 2;
+            inputs[static_cast<usize>(t)][1].action_bits = (t * 11u + 3u) & 0x3Fu;
+            inputs[static_cast<usize>(t)][1].axis_y      = static_cast<i32>((t % 7u)) - 3;
+            inputs[static_cast<usize>(t)][0].param_a     = static_cast<u32>(t + 10u);
+            inputs[static_cast<usize>(t)][1].param_b     = static_cast<u32>(t + 20u);
+        }
+
+        // Uninterrupted baseline run 0..12 capturing snapshot at tick 4
+        RollbackConfig base_cfg{};
+        base_cfg.peer_count   = 2u;
+        base_cfg.window_ticks = 16u;
+        RollbackTimeline unbroken;
+        CHECK(unbroken.init(&init, sizeof(init), base_cfg, pureDeterministicMultiPeerStep) == RollbackError::Ok,
+              "unbroken init");
+
+        std::vector<u8> snap_at_4;
+        for (u64 t = 0u; t < kTotalTick; ++t) {
+            CHECK(unbroken.submitPeerInput(0u, t, inputs[static_cast<usize>(t)][0]).ok(), "unbroken p0");
+            CHECK(unbroken.submitPeerInput(1u, t, inputs[static_cast<usize>(t)][1]).ok(), "unbroken p1");
+            CHECK(unbroken.advanceTick() == RollbackError::Ok, "unbroken advance");
+            if (t + 1u == kBaseTick) {
+                CHECK(unbroken.copyConfirmedState(snap_at_4), "capture snapshot at tick 4");
+            }
+        }
+        CHECK(unbroken.confirmedTick() == kTotalTick && snap_at_4.size() == sizeof(init),
+              "unbroken baseline tick 12");
+
+        // Restored timeline starting at base_tick = 4 with delayed remote inputs & rollbacks
+        RollbackConfig restored_cfg = base_cfg;
+        restored_cfg.base_tick      = kBaseTick;
+        u64 first_seen_tick         = UINT64_MAX;
+        RollbackTimeline restored;
+        auto track_checked = [&](void* st, usize bytes, u64 tick, const PeerInput* in, u32 peers) -> bool {
+            if (first_seen_tick == UINT64_MAX) first_seen_tick = tick;
+            pureDeterministicMultiPeerStep(st, bytes, tick, in, peers);
+            return true;
+        };
+        CHECK(restored.init(snap_at_4.data(), snap_at_4.size(), restored_cfg, track_checked) == RollbackError::Ok,
+              "restored init at base_tick=4");
+        CHECK(restored.baseTick() == kBaseTick &&
+              restored.currentTick() == kBaseTick &&
+              restored.confirmedTick() == kBaseTick,
+              "Restored timeline must initialize base/current/confirmed ticks to base_tick");
+
+        // Inputs strictly below base_tick must be rejected cleanly with InputOutsideWindow
+        for (u64 pre_t = 0u; pre_t < kBaseTick; ++pre_t) {
+            const auto pre_res = restored.submitPeerInput(0u, pre_t, inputs[static_cast<usize>(pre_t)][0]);
+            CHECK(!pre_res.ok() && pre_res.error == RollbackError::InputOutsideWindow,
+                  "Peer input below base_tick must reject with InputOutsideWindow");
+        }
+
+        // Step ticks 4..11 delivering peer 1 inputs 2 ticks late so rollback executes above base_tick
+        for (u64 t = kBaseTick; t < kTotalTick; ++t) {
+            CHECK(restored.submitPeerInput(0u, t, inputs[static_cast<usize>(t)][0]).ok(), "restored p0");
+            if (t >= kBaseTick + 2u) {
+                const u64 late_t = t - 2u;
+                CHECK(restored.submitPeerInput(1u, late_t, inputs[static_cast<usize>(late_t)][1]).ok(),
+                      "restored late p1");
+            }
+            CHECK(restored.advanceTick() == RollbackError::Ok, "restored advance");
+        }
+        // Drain final 2 delayed remote inputs
+        for (u64 late_t = kTotalTick - 2u; late_t < kTotalTick; ++late_t) {
+            CHECK(restored.submitPeerInput(1u, late_t, inputs[static_cast<usize>(late_t)][1]).ok(),
+                  "restored drain p1");
+        }
+
+        CHECK(first_seen_tick == kBaseTick, "First step callback tick must equal restored base_tick (4)");
+        CHECK(restored.confirmedTick() == kTotalTick && restored.currentTick() == kTotalTick,
+              "Restored timeline must confirm exact absolute tick 12");
+        CHECK(restored.confirmedRoot() == unbroken.confirmedRoot() &&
+              restored.currentRoot() == unbroken.currentRoot(),
+              "Restored timeline root must match uninterrupted 0..12 run 0-bit");
+
+        std::vector<u8> unbroken_final, restored_final;
+        CHECK(unbroken.copyConfirmedState(unbroken_final) && restored.copyConfirmedState(restored_final),
+              "copyConfirmedState final");
+        CHECK(unbroken_final == restored_final,
+              "Restored timeline confirmed state bytes must match uninterrupted 0..12 run 0-bit");
+
+        // Verify reset(..., base_tick) re-anchors cleanly at another restored tick
+        CHECK(restored.reset(snap_at_4.data(), snap_at_4.size(), 100u) == RollbackError::Ok,
+              "reset at base_tick=100 failed");
+        CHECK(restored.baseTick() == 100u && restored.currentTick() == 100u && restored.confirmedTick() == 100u,
+              "reset must update base/current/confirmed ticks to 100");
+        CHECK(restored.submitPeerInput(0u, 99u, PeerInput{}).error == RollbackError::InputOutsideWindow,
+              "Input below reset base_tick 100 must reject with InputOutsideWindow");
+    }
 }
 
 } // namespace

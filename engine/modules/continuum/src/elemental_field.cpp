@@ -32,6 +32,67 @@ namespace {
     return (2.0f * a * b) / (a + b + 1e-6f);
 }
 
+inline constexpr u32 kFieldSnapMagic   = 0x46454541u; // "AEEF" little-endian
+inline constexpr u32 kFieldSnapVersion = 1u;
+
+void appendU32Le(std::vector<u8>& dst, u32 v) {
+    dst.push_back(static_cast<u8>(v & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 8u) & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 16u) & 0xFFu));
+    dst.push_back(static_cast<u8>((v >> 24u) & 0xFFu));
+}
+
+void appendF32Le(std::vector<u8>& dst, f32 v) {
+    appendU32Le(dst, std::bit_cast<u32>(v));
+}
+
+void appendU64Le(std::vector<u8>& dst, u64 v) {
+    appendU32Le(dst, static_cast<u32>(v & 0xFFFFFFFFULL));
+    appendU32Le(dst, static_cast<u32>(v >> 32u));
+}
+
+bool readU32Le(const u8* data, usize len, usize& cursor, u32& out) noexcept {
+    if (cursor > len || len - cursor < 4u) return false;
+    out = static_cast<u32>(data[cursor + 0u]) |
+          (static_cast<u32>(data[cursor + 1u]) << 8u) |
+          (static_cast<u32>(data[cursor + 2u]) << 16u) |
+          (static_cast<u32>(data[cursor + 3u]) << 24u);
+    cursor += 4u;
+    return true;
+}
+
+bool readF32Le(const u8* data, usize len, usize& cursor, f32& out) noexcept {
+    u32 raw = 0u;
+    if (!readU32Le(data, len, cursor, raw)) return false;
+    out = std::bit_cast<f32>(raw);
+    return true;
+}
+
+bool readU64Le(const u8* data, usize len, usize& cursor, u64& out) noexcept {
+    u32 lo = 0u, hi = 0u;
+    if (!readU32Le(data, len, cursor, lo) || !readU32Le(data, len, cursor, hi)) return false;
+    out = static_cast<u64>(lo) | (static_cast<u64>(hi) << 32u);
+    return true;
+}
+
+u64 hashFieldBytes(const u8* data, usize len) noexcept {
+    DetHasher64 h;
+    h.mix_u64(static_cast<u64>(len));
+    usize i = 0u;
+    while (i + 4u <= len) {
+        const u32 w = static_cast<u32>(data[i + 0u]) |
+                      (static_cast<u32>(data[i + 1u]) << 8u) |
+                      (static_cast<u32>(data[i + 2u]) << 16u) |
+                      (static_cast<u32>(data[i + 3u]) << 24u);
+        h.mix_u32(w);
+        i += 4u;
+    }
+    while (i < len) {
+        h.mix_u32(static_cast<u32>(data[i++]));
+    }
+    return h.h;
+}
+
 } // namespace
 
 void ElementalField::init(const ElementalFieldConfig& cfg) {
@@ -119,6 +180,7 @@ FieldBrick& ElementalField::edit_brick(u32 slot) noexcept {
 }
 
 void ElementalField::sync_buffers() noexcept {
+    grid_.recount_states();
     const u32 n = grid_.count();
     for (u32 oi = 0u; oi < n; ++oi) {
         const u32 slot = grid_.ordered_slot(oi);
@@ -745,6 +807,175 @@ u64 ElementalField::state_hash() const noexcept {
         }
     }
     return h.h;
+}
+
+bool ElementalField::save_snapshot(std::vector<u8>& out_bytes) const {
+    out_bytes.clear();
+    std::vector<u8> grid_bytes;
+    if (!grid_.save_snapshot(grid_bytes)) return false;
+
+    const u32 n = grid_.count();
+    if (curr_.size() < grid_.capacity()) return false;
+
+    constexpr usize kBrickPayloadBytes = static_cast<usize>(kBrickCells) * (7u * 4u + 2u); // 15,360 B
+    out_bytes.reserve(128u + grid_bytes.size() + static_cast<usize>(n) * kBrickPayloadBytes);
+
+    appendU32Le(out_bytes, kFieldSnapMagic);
+    appendU32Le(out_bytes, kFieldSnapVersion);
+
+    // ElementalFieldConfig scalar fields (pool config is stored inside grid_bytes)
+    appendF32Le(out_bytes, cfg_.ambient_temp_k);
+    appendF32Le(out_bytes, cfg_.melt_temp_k);
+    appendF32Le(out_bytes, cfg_.boil_temp_k);
+    appendF32Le(out_bytes, cfg_.latent_melt_k);
+    appendF32Le(out_bytes, cfg_.latent_boil_k);
+    appendF32Le(out_bytes, cfg_.gravity_flow);
+    appendF32Le(out_bytes, cfg_.lateral_flow);
+    appendF32Le(out_bytes, cfg_.vapor_rise);
+    appendF32Le(out_bytes, cfg_.vapor_diffuse);
+    appendF32Le(out_bytes, cfg_.oxygen_diffuse);
+    appendF32Le(out_bytes, cfg_.buoyancy_heat_coeff);
+    appendF32Le(out_bytes, cfg_.ambient_cooling_rate);
+    appendF32Le(out_bytes, cfg_.joule_scale);
+    appendF32Le(out_bytes, cfg_.o2_stoich_ratio);
+    appendF32Le(out_bytes, cfg_.max_water_mass);
+    appendF32Le(out_bytes, cfg_.max_vapor_mass);
+    appendU32Le(out_bytes, cfg_.kcl_subsweeps);
+    const u32 flags = (cfg_.open_top_vent ? 1u : 0u) |
+                      (cfg_.enable_hibernation ? 2u : 0u) |
+                      (last_cfl_clamped_ ? 4u : 0u);
+    appendU32Le(out_bytes, flags);
+    appendU32Le(out_bytes, last_substeps_);
+    appendU32Le(out_bytes, cfl_clamped_steps_);
+
+    appendU32Le(out_bytes, static_cast<u32>(grid_bytes.size()));
+    out_bytes.insert(out_bytes.end(), grid_bytes.begin(), grid_bytes.end());
+
+    // Serialize bricks in strict ascending Morton order (matches restored BrickGrid slot indices 0..n-1)
+    for (u32 oi = 0u; oi < n; ++oi) {
+        const u32 slot = grid_.ordered_slot(oi);
+        const FieldBrick& br = curr_[slot];
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.water_mass[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.ice_mass[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.vapor_mass[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.fuel[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.oxygen[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.temperature_k[c]);
+        for (i32 c = 0; c < kBrickCells; ++c) appendF32Le(out_bytes, br.potential_v[c]);
+        out_bytes.insert(out_bytes.end(), br.mat_id, br.mat_id + kBrickCells);
+        out_bytes.insert(out_bytes.end(), br.dirichlet_flags, br.dirichlet_flags + kBrickCells);
+    }
+
+    const u64 checksum = hashFieldBytes(out_bytes.data(), out_bytes.size());
+    appendU64Le(out_bytes, checksum);
+    return true;
+}
+
+bool ElementalField::load_snapshot(const u8* data, usize len) {
+    constexpr usize kMinHeaderBytes    = (2u + 16u + 5u) * 4u; // 92 B
+    constexpr usize kBrickPayloadBytes = static_cast<usize>(kBrickCells) * (7u * 4u + 2u);
+    if (data == nullptr || len < kMinHeaderBytes + 8u) return false;
+
+    const usize payload_len = len - 8u;
+    usize tail_cursor = payload_len;
+    u64 want_checksum = 0ULL;
+    if (!readU64Le(data, len, tail_cursor, want_checksum)) return false;
+    if (hashFieldBytes(data, payload_len) != want_checksum) return false;
+
+    usize cursor = 0u;
+    u32 magic = 0u, version = 0u;
+    if (!readU32Le(data, payload_len, cursor, magic) ||
+        !readU32Le(data, payload_len, cursor, version)) {
+        return false;
+    }
+    if (magic != kFieldSnapMagic || version != kFieldSnapVersion) return false;
+
+    ElementalFieldConfig cfg{};
+    u32 flags = 0u, last_sub = 0u, cfl_clamped_cnt = 0u, grid_len = 0u;
+    if (!readF32Le(data, payload_len, cursor, cfg.ambient_temp_k) ||
+        !readF32Le(data, payload_len, cursor, cfg.melt_temp_k) ||
+        !readF32Le(data, payload_len, cursor, cfg.boil_temp_k) ||
+        !readF32Le(data, payload_len, cursor, cfg.latent_melt_k) ||
+        !readF32Le(data, payload_len, cursor, cfg.latent_boil_k) ||
+        !readF32Le(data, payload_len, cursor, cfg.gravity_flow) ||
+        !readF32Le(data, payload_len, cursor, cfg.lateral_flow) ||
+        !readF32Le(data, payload_len, cursor, cfg.vapor_rise) ||
+        !readF32Le(data, payload_len, cursor, cfg.vapor_diffuse) ||
+        !readF32Le(data, payload_len, cursor, cfg.oxygen_diffuse) ||
+        !readF32Le(data, payload_len, cursor, cfg.buoyancy_heat_coeff) ||
+        !readF32Le(data, payload_len, cursor, cfg.ambient_cooling_rate) ||
+        !readF32Le(data, payload_len, cursor, cfg.joule_scale) ||
+        !readF32Le(data, payload_len, cursor, cfg.o2_stoich_ratio) ||
+        !readF32Le(data, payload_len, cursor, cfg.max_water_mass) ||
+        !readF32Le(data, payload_len, cursor, cfg.max_vapor_mass) ||
+        !readU32Le(data, payload_len, cursor, cfg.kcl_subsweeps) ||
+        !readU32Le(data, payload_len, cursor, flags) ||
+        !readU32Le(data, payload_len, cursor, last_sub) ||
+        !readU32Le(data, payload_len, cursor, cfl_clamped_cnt) ||
+        !readU32Le(data, payload_len, cursor, grid_len)) {
+        return false;
+    }
+
+    if ((flags & ~7u) != 0u) return false;
+    cfg.open_top_vent      = (flags & 1u) != 0u;
+    cfg.enable_hibernation = (flags & 2u) != 0u;
+
+    if (grid_len == 0u || static_cast<usize>(grid_len) > payload_len - cursor) return false;
+
+    BrickGrid parsed_grid;
+    if (!parsed_grid.load_snapshot(data + cursor, static_cast<usize>(grid_len))) return false;
+    cursor += static_cast<usize>(grid_len);
+    cfg.pool = parsed_grid.config();
+
+    const u32 n = parsed_grid.count();
+    const usize remaining = payload_len - cursor;
+    if (static_cast<u64>(n) > static_cast<u64>(remaining / kBrickPayloadBytes) ||
+        remaining != static_cast<usize>(n) * kBrickPayloadBytes) {
+        return false;
+    }
+
+    ElementalField tmp;
+    tmp.init(cfg);
+    tmp.grid_              = std::move(parsed_grid);
+    tmp.last_substeps_     = last_sub;
+    tmp.cfl_clamped_steps_ = cfl_clamped_cnt;
+    tmp.last_cfl_clamped_  = (flags & 4u) != 0u;
+
+    for (u32 oi = 0u; oi < n; ++oi) {
+        const u32 slot = tmp.grid_.ordered_slot(oi);
+        FieldBrick& br = tmp.curr_[slot];
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.water_mass[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.ice_mass[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.vapor_mass[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.fuel[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.oxygen[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.temperature_k[c])) return false;
+        }
+        for (i32 c = 0; c < kBrickCells; ++c) {
+            if (!readF32Le(data, payload_len, cursor, br.potential_v[c])) return false;
+        }
+        if (payload_len - cursor < static_cast<usize>(kBrickCells) * 2u) return false;
+        std::memcpy(br.mat_id, data + cursor, kBrickCells);
+        cursor += kBrickCells;
+        std::memcpy(br.dirichlet_flags, data + cursor, kBrickCells);
+        cursor += kBrickCells;
+    }
+
+    if (cursor != payload_len) return false;
+    tmp.sync_buffers();
+    *this = std::move(tmp);
+    return true;
 }
 
 } // namespace ae::continuum::field

@@ -7,6 +7,7 @@
 #include "ae/verify/deadline_analyzer.hpp"
 
 #include "ae/core/canonical_timeline.hpp"
+#include "ae/core/hash.hpp"
 #include "ae/sha256.hpp"
 
 #include <algorithm>
@@ -400,61 +401,249 @@ bool initCanonicalTapeSpeed(const AeInputTapeHeaderV3& hdr,
     return true;
 }
 
-bool validateTapeHeaderForPlugin(const GamePlugin& plugin,
-                                 const InputTapeV3Data& tape,
-                                 const char* label,
-                                 std::string& out_error) {
-    const auto& hdr = tape.header;
-    const bool has_magic = (hdr.magic[0] != 0 || hdr.magic[1] != 0 || hdr.magic[2] != 0 || hdr.magic[3] != 0);
-    if (has_magic && std::memcmp(hdr.magic, "AEI3", 4u) != 0) {
-        out_error = std::string(label) + ": invalid tape magic (expected AEI3)";
-        return false;
+struct TapeHeaderCheckResult {
+    bool        ok = true;
+    std::string error_code;
+    std::string error_message;
+
+    static TapeHeaderCheckResult pass() { return TapeHeaderCheckResult{}; }
+    static TapeHeaderCheckResult fail(std::string code, std::string msg) {
+        return TapeHeaderCheckResult{false, std::move(code), std::move(msg)};
     }
-    if (hdr.version != 0u && hdr.version != 3u) {
-        out_error = std::string(label) + ": unsupported tape version " + std::to_string(hdr.version);
-        return false;
-    }
-    if (hdr.tick_hz != 0u && hdr.tick_hz != plugin.tickHz()) {
-        out_error = std::string(label) + ": tape tick_hz (" + std::to_string(hdr.tick_hz) +
-                    ") mismatches plugin tick_hz (" + std::to_string(plugin.tickHz()) + ")";
-        return false;
-    }
-    if (hdr.game_id[0] != '\0') {
-        const char* spec_id = plugin.v3Spec().game_id;
-        if (spec_id && spec_id[0] != '\0' && std::strncmp(hdr.game_id, spec_id, sizeof(hdr.game_id)) != 0) {
-            out_error = std::string(label) + ": tape game_id mismatches plugin game_id";
-            return false;
-        }
-    }
-    if (hdr.event_count != 0u && hdr.event_count != static_cast<uint32_t>(tape.events.size())) {
-        out_error = std::string(label) + ": tape header event_count mismatch";
-        return false;
-    }
-    if (hdr.payload_bytes != 0u && hdr.payload_bytes != static_cast<uint32_t>(tape.payload_bytes.size())) {
-        out_error = std::string(label) + ": tape header payload_bytes mismatch";
-        return false;
-    }
-    AeHostSpeedV3 spd{};
-    return initCanonicalTapeSpeed(hdr, spd, out_error);
+};
+
+uint64_t computeGameIdHash(const char* raw_id, size_t max_len) noexcept {
+    if (!raw_id) return 0ULL;
+    const size_t n = strnlen(raw_id, max_len);
+    return (n == 0u) ? 0ULL : ae::core::xxh3_64(raw_id, n, 0ULL);
 }
 
+TapeHeaderCheckResult validateTapeHeaderForPlugin(const GamePlugin& plugin,
+                                                  const InputTapeV3Data& tape,
+                                                  uint64_t actual_cfg_hash,
+                                                  uint64_t actual_dp_hash,
+                                                  const char* label) {
+    const auto& hdr  = tape.header;
+    const auto& spec = plugin.v3Spec();
+    const bool has_magic =
+        (hdr.magic[0] != 0 || hdr.magic[1] != 0 || hdr.magic[2] != 0 || hdr.magic[3] != 0);
+    if (has_magic && std::memcmp(hdr.magic, "AEI3", 4u) != 0) {
+        return TapeHeaderCheckResult::fail(
+            "INVALID_TAPE_HEADER",
+            std::string(label) + ": invalid tape magic (expected AEI3)");
+    }
+    if (hdr.version != 0u && hdr.version != 3u) {
+        return TapeHeaderCheckResult::fail(
+            "INVALID_TAPE_HEADER",
+            std::string(label) + ": unsupported tape version " + std::to_string(hdr.version));
+    }
+
+    const bool is_v3_container = (!tape.is_legacy_v1) && (has_magic || hdr.version == 3u);
+
+    if (is_v3_container && hdr.layout_hash != 0ULL &&
+        hdr.layout_hash != ae_abi_v3_compute_layout_hash()) {
+        return TapeHeaderCheckResult::fail(
+            "ABI_VERSION_MISMATCH",
+            std::string(label) + ": tape layout_hash (" + ae::hexU64(hdr.layout_hash) +
+                ") mismatches ABI v3 layout_hash (" + ae::hexU64(ae_abi_v3_compute_layout_hash()) + ")");
+    }
+
+    ae::core::RationalClockInfo clk{};
+    if (const auto clk_err = ae::core::validateRationalClock(spec.clock, &clk); !clk_err.ok) {
+        return TapeHeaderCheckResult::fail(
+            clk_err.code.empty() ? "CLOCK_INVALID" : clk_err.code,
+            std::string(label) + ": " + clk_err.formatted());
+    }
+    if ((is_v3_container && hdr.tick_hz == 0u) ||
+        (hdr.tick_hz != 0u && hdr.tick_hz != clk.tick_hz)) {
+        return TapeHeaderCheckResult::fail(
+            "TICK_HZ_MISMATCH",
+            std::string(label) + ": tape tick_hz (" + std::to_string(hdr.tick_hz) +
+                ") mismatches plugin tick_hz (" + std::to_string(clk.tick_hz) + ")");
+    }
+
+    if (std::memchr(spec.game_id, '\0', sizeof(spec.game_id)) == nullptr) {
+        return TapeHeaderCheckResult::fail(
+            "GAME_ID_MISMATCH",
+            std::string(label) + ": plugin game_id is not NUL-terminated within 23 bytes");
+    }
+    if (is_v3_container && std::memchr(hdr.game_id, '\0', sizeof(hdr.game_id)) == nullptr) {
+        return TapeHeaderCheckResult::fail(
+            "GAME_ID_MISMATCH",
+            std::string(label) + ": tape game_id is not NUL-terminated within 23 bytes");
+    }
+    if (hdr.game_id[0] != '\0') {
+        const uint64_t tape_gid_hash = computeGameIdHash(hdr.game_id, sizeof(hdr.game_id));
+        const uint64_t spec_gid_hash = computeGameIdHash(spec.game_id, sizeof(spec.game_id));
+        if (spec.game_id[0] != '\0' &&
+            (tape_gid_hash != spec_gid_hash ||
+             std::strncmp(hdr.game_id, spec.game_id, sizeof(hdr.game_id)) != 0)) {
+            return TapeHeaderCheckResult::fail(
+                "GAME_ID_MISMATCH",
+                std::string(label) + ": tape game_id mismatches plugin game_id");
+        }
+    }
+
+    // Enforce pinned config_hash and data_pack_hash parity for V3 traces.
+    // Unpinned tapes (hash == 0) remain compatible with callers supplying a
+    // runtime config override while cross-trace mismatches are rejected below.
+    if (!tape.is_legacy_v1) {
+        if (hdr.config_xxh3_64 != 0ULL && hdr.config_xxh3_64 != actual_cfg_hash) {
+            return TapeHeaderCheckResult::fail(
+                "CONFIG_HASH_MISMATCH",
+                std::string(label) + ": tape config_xxh3_64 (" + ae::hexU64(hdr.config_xxh3_64) +
+                    ") does not match provided config hash (" + ae::hexU64(actual_cfg_hash) + ")");
+        }
+        if (hdr.data_pack_xxh3_64 != 0ULL && hdr.data_pack_xxh3_64 != actual_dp_hash) {
+            return TapeHeaderCheckResult::fail(
+                "DATA_PACK_HASH_MISMATCH",
+                std::string(label) + ": tape data_pack_xxh3_64 (" + ae::hexU64(hdr.data_pack_xxh3_64) +
+                    ") does not match provided data_pack hash (" + ae::hexU64(actual_dp_hash) + ")");
+        }
+    }
+
+    if (hdr.event_count != 0u && hdr.event_count != static_cast<uint32_t>(tape.events.size())) {
+        return TapeHeaderCheckResult::fail(
+            "INVALID_TAPE_HEADER",
+            std::string(label) + ": tape header event_count mismatch");
+    }
+    if (hdr.payload_bytes != 0u && hdr.payload_bytes != static_cast<uint32_t>(tape.payload_bytes.size())) {
+        return TapeHeaderCheckResult::fail(
+            "INVALID_TAPE_HEADER",
+            std::string(label) + ": tape header payload_bytes mismatch");
+    }
+
+    AeHostSpeedV3 spd{};
+    std::string spd_err;
+    if (!initCanonicalTapeSpeed(hdr, spd, spd_err)) {
+        return TapeHeaderCheckResult::fail("INVALID_TAPE_HEADER", std::move(spd_err));
+    }
+    return TapeHeaderCheckResult::pass();
+}
+
+TapeHeaderCheckResult validatePairTraceConsistency(const InputTapeV3Data& tape_a,
+                                                   const InputTapeV3Data& tape_b) {
+    if (!tape_a.is_legacy_v1 && !tape_b.is_legacy_v1) {
+        if (tape_a.header.config_xxh3_64 != tape_b.header.config_xxh3_64) {
+            return TapeHeaderCheckResult::fail(
+                "CONFIG_HASH_MISMATCH",
+                "history_a config_xxh3_64 (" + ae::hexU64(tape_a.header.config_xxh3_64) +
+                    ") differs from history_b config_xxh3_64 (" + ae::hexU64(tape_b.header.config_xxh3_64) + ")");
+        }
+        if (tape_a.header.data_pack_xxh3_64 != tape_b.header.data_pack_xxh3_64) {
+            return TapeHeaderCheckResult::fail(
+                "DATA_PACK_HASH_MISMATCH",
+                "history_a data_pack_xxh3_64 (" + ae::hexU64(tape_a.header.data_pack_xxh3_64) +
+                    ") differs from history_b data_pack_xxh3_64 (" + ae::hexU64(tape_b.header.data_pack_xxh3_64) + ")");
+        }
+    }
+    if (tape_a.header.tick_hz != 0u && tape_b.header.tick_hz != 0u &&
+        tape_a.header.tick_hz != tape_b.header.tick_hz) {
+        return TapeHeaderCheckResult::fail(
+            "TICK_HZ_MISMATCH",
+            "history_a tick_hz (" + std::to_string(tape_a.header.tick_hz) +
+                ") differs from history_b tick_hz (" + std::to_string(tape_b.header.tick_hz) + ")");
+    }
+    if (tape_a.header.game_id[0] != '\0' && tape_b.header.game_id[0] != '\0') {
+        const uint64_t ga = computeGameIdHash(tape_a.header.game_id, sizeof(tape_a.header.game_id));
+        const uint64_t gb = computeGameIdHash(tape_b.header.game_id, sizeof(tape_b.header.game_id));
+        if (ga != gb || std::strncmp(tape_a.header.game_id, tape_b.header.game_id, sizeof(tape_a.header.game_id)) != 0) {
+            return TapeHeaderCheckResult::fail(
+                "GAME_ID_MISMATCH",
+                "history_a game_id differs from history_b game_id");
+        }
+    }
+    return TapeHeaderCheckResult::pass();
+}
+
+// Computes canonical public byte ranges from AeCutDescV1 with strict SECRET > PUBLIC precedence
+// on overlapping byte intervals (order-independent of field declaration order).
 std::vector<ObligationByteRange> extractCutPublicRanges(const ProbedCutDescriptor& cut_desc) {
     std::vector<ObligationByteRange> out;
     if (!cut_desc.present || !cut_desc.valid) return out;
-    for (const auto& fd : cut_desc.fields) {
-        const bool is_pub = (fd.flags & AE_FIELD_FLAG_PUBLIC_VIEW) != 0u;
-        const bool is_sec = (fd.flags & AE_FIELD_FLAG_SECRET_STATE) != 0u;
-        if (!is_pub || is_sec || fd.element_count == 0u) continue;
+
+    using Interval = std::pair<uint64_t, uint64_t>; // half-open [start, end)
+    std::vector<Interval> public_raw;
+    std::vector<Interval> secret_raw;
+
+    auto collectField = [](const AeStateFieldDescV1& fd, std::vector<Interval>& dst) {
+        if (fd.element_count == 0u) return;
         const uint32_t elem_sz = ae_cut_v1_scalar_byte_size(fd.scalar_type);
-        if (elem_sz == 0u) continue;
+        if (elem_sz == 0u) return;
         if (fd.stride_bytes == elem_sz) {
-            out.push_back(ObligationByteRange{fd.byte_offset, fd.element_count * elem_sz});
+            const uint64_t s = static_cast<uint64_t>(fd.byte_offset);
+            const uint64_t e = s + static_cast<uint64_t>(fd.element_count) * static_cast<uint64_t>(elem_sz);
+            if (e > s) dst.emplace_back(s, e);
         } else {
             for (uint32_t ei = 0u; ei < fd.element_count; ++ei) {
-                out.push_back(ObligationByteRange{fd.byte_offset + ei * fd.stride_bytes, elem_sz});
+                const uint64_t s = static_cast<uint64_t>(fd.byte_offset) +
+                                   static_cast<uint64_t>(ei) * static_cast<uint64_t>(fd.stride_bytes);
+                dst.emplace_back(s, s + static_cast<uint64_t>(elem_sz));
             }
         }
+    };
+
+    for (const auto& fd : cut_desc.fields) {
+        const bool is_sec = (fd.flags & AE_FIELD_FLAG_SECRET_STATE) != 0u;
+        const bool is_pub = (fd.flags & AE_FIELD_FLAG_PUBLIC_VIEW) != 0u;
+        if (is_sec) {
+            // SECRET_STATE strictly dominates PUBLIC_VIEW even when both flags are set on one field.
+            collectField(fd, secret_raw);
+        } else if (is_pub) {
+            collectField(fd, public_raw);
+        }
     }
+
+    if (public_raw.empty()) return out;
+
+    auto mergeIntervals = [](std::vector<Interval>& ivs) {
+        if (ivs.empty()) return;
+        std::sort(ivs.begin(), ivs.end());
+        size_t w = 0u;
+        for (size_t i = 1u; i < ivs.size(); ++i) {
+            if (ivs[i].first <= ivs[w].second) {
+                if (ivs[i].second > ivs[w].second) ivs[w].second = ivs[i].second;
+            } else {
+                ivs[++w] = ivs[i];
+            }
+        }
+        ivs.resize(w + 1u);
+    };
+
+    mergeIntervals(public_raw);
+    mergeIntervals(secret_raw);
+
+    // Compute exact set difference: public_raw \ secret_raw
+    size_t si = 0u;
+    for (const auto& piv : public_raw) {
+        uint64_t cur = piv.first;
+        const uint64_t end = piv.second;
+        while (si < secret_raw.size() && secret_raw[si].second <= cur) {
+            ++si;
+        }
+        size_t k = si;
+        while (k < secret_raw.size() && secret_raw[k].first < end) {
+            if (secret_raw[k].first > cur) {
+                out.push_back(ObligationByteRange{
+                    static_cast<uint32_t>(cur),
+                    static_cast<uint32_t>(secret_raw[k].first - cur)
+                });
+            }
+            if (secret_raw[k].second >= end) {
+                cur = end;
+                break;
+            }
+            cur = secret_raw[k].second;
+            ++k;
+        }
+        if (cur < end) {
+            out.push_back(ObligationByteRange{
+                static_cast<uint32_t>(cur),
+                static_cast<uint32_t>(end - cur)
+            });
+        }
+    }
+
     return out;
 }
 
@@ -1144,28 +1333,112 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         }
     }
 
-    // Validate input tape headers up front against target plugin(s).
-    for (const auto& pair : pairs) {
-        if (pair.retired) continue;
-        std::string hdr_err;
-        const GamePlugin& hist_plugin = four_run ? *old_plugin : new_plugin;
-        if (!validateTapeHeaderForPlugin(hist_plugin, pair.history_a, "history_a", hdr_err) ||
-            !validateTapeHeaderForPlugin(hist_plugin, pair.history_b, "history_b", hdr_err)) {
+    const uint64_t actual_cfg_hash = opts.config_bytes.empty()
+        ? 0ULL
+        : ae::core::xxh3_64(opts.config_bytes.data(), opts.config_bytes.size(), 0ULL);
+    const uint64_t actual_dp_hash = opts.data_pack_bytes.empty()
+        ? 0ULL
+        : ae::core::xxh3_64(opts.data_pack_bytes.data(), opts.data_pack_bytes.size(), 0ULL);
+
+    // Validate plugin clock & cross-plugin consistency (game_id_hash and exact rational fixed_dt).
+    ae::core::RationalClockInfo new_clk{};
+    if (const auto clk_err = ae::core::validateRationalClock(new_plugin.v3Spec().clock, &new_clk); !clk_err.ok) {
+        ObligationsVerifyResult err{};
+        err.ok            = false;
+        err.error_code    = clk_err.code.empty() ? "CLOCK_INVALID" : clk_err.code;
+        err.error_message = "new_plugin clock invalid: " + clk_err.formatted();
+        return err;
+    }
+    if (four_run) {
+        ae::core::RationalClockInfo old_clk{};
+        if (const auto clk_err = ae::core::validateRationalClock(old_plugin->v3Spec().clock, &old_clk); !clk_err.ok) {
             ObligationsVerifyResult err{};
             err.ok            = false;
-            err.error_code    = "INVALID_TAPE_HEADER";
-            err.error_message = "pair '" + pair.pair_id + "': " + hdr_err;
+            err.error_code    = clk_err.code.empty() ? "CLOCK_INVALID" : clk_err.code;
+            err.error_message = "old_plugin clock invalid: " + clk_err.formatted();
+            return err;
+        }
+        const auto& nc = new_plugin.v3Spec().clock;
+        const auto& oc = old_plugin->v3Spec().clock;
+        const uint64_t lhs_dt = static_cast<uint64_t>(nc.tick_num) * static_cast<uint64_t>(oc.tick_den);
+        const uint64_t rhs_dt = static_cast<uint64_t>(oc.tick_num) * static_cast<uint64_t>(nc.tick_den);
+        if (new_clk.tick_hz != old_clk.tick_hz || lhs_dt != rhs_dt) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = "TICK_HZ_MISMATCH";
+            err.error_message = "old_plugin and new_plugin fixed_dt / tick_hz mismatch (" +
+                                std::to_string(old_clk.tick_hz) + " vs " + std::to_string(new_clk.tick_hz) + ")";
+            return err;
+        }
+        const uint64_t new_gid = computeGameIdHash(new_plugin.v3Spec().game_id, sizeof(new_plugin.v3Spec().game_id));
+        const uint64_t old_gid = computeGameIdHash(old_plugin->v3Spec().game_id, sizeof(old_plugin->v3Spec().game_id));
+        if (new_gid != 0ULL && old_gid != 0ULL && new_gid != old_gid) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = "GAME_ID_MISMATCH";
+            err.error_message = "old_plugin and new_plugin game_id mismatch";
             return err;
         }
     }
-    for (const auto& pol : policies) {
-        std::string hdr_err;
-        if (!validateTapeHeaderForPlugin(new_plugin, pol.tape, "policy_tape", hdr_err)) {
+
+    // Validate input tape headers up front against target plugin(s) and provided config/data_pack hashes.
+    for (const auto& pair : pairs) {
+        if (pair.retired) continue;
+        const GamePlugin& hist_plugin = four_run ? *old_plugin : new_plugin;
+        auto chk_a = validateTapeHeaderForPlugin(hist_plugin, pair.history_a, actual_cfg_hash, actual_dp_hash, "history_a");
+        if (!chk_a.ok) {
             ObligationsVerifyResult err{};
             err.ok            = false;
-            err.error_code    = "INVALID_TAPE_HEADER";
-            err.error_message = "policy '" + pol.policy_id + "': " + hdr_err;
+            err.error_code    = chk_a.error_code;
+            err.error_message = "pair '" + pair.pair_id + "': " + chk_a.error_message;
             return err;
+        }
+        auto chk_b = validateTapeHeaderForPlugin(hist_plugin, pair.history_b, actual_cfg_hash, actual_dp_hash, "history_b");
+        if (!chk_b.ok) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = chk_b.error_code;
+            err.error_message = "pair '" + pair.pair_id + "': " + chk_b.error_message;
+            return err;
+        }
+        auto chk_pair = validatePairTraceConsistency(pair.history_a, pair.history_b);
+        if (!chk_pair.ok) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = chk_pair.error_code;
+            err.error_message = "pair '" + pair.pair_id + "': " + chk_pair.error_message;
+            return err;
+        }
+        if (pair.keep.enabled) {
+            auto chk_k = validateTapeHeaderForPlugin(
+                new_plugin, pair.keep.pre_reveal_tape, actual_cfg_hash, actual_dp_hash, "keep_pre_reveal_tape");
+            if (!chk_k.ok) {
+                ObligationsVerifyResult err{};
+                err.ok            = false;
+                err.error_code    = chk_k.error_code;
+                err.error_message = "pair '" + pair.pair_id + "': " + chk_k.error_message;
+                return err;
+            }
+        }
+    }
+    for (const auto& pol : policies) {
+        auto chk_p = validateTapeHeaderForPlugin(new_plugin, pol.tape, actual_cfg_hash, actual_dp_hash, "policy_tape");
+        if (!chk_p.ok) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = chk_p.error_code;
+            err.error_message = "policy '" + pol.policy_id + "': " + chk_p.error_message;
+            return err;
+        }
+        if (four_run) {
+            auto chk_po = validateTapeHeaderForPlugin(*old_plugin, pol.tape, actual_cfg_hash, actual_dp_hash, "policy_tape");
+            if (!chk_po.ok) {
+                ObligationsVerifyResult err{};
+                err.ok            = false;
+                err.error_code    = chk_po.error_code;
+                err.error_message = "policy '" + pol.policy_id + "': " + chk_po.error_message;
+                return err;
+            }
         }
     }
 
