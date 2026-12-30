@@ -571,7 +571,7 @@ void testTwoBoneIk6Dof(DetSha256& outSubSha, DetSha256& outAllSha) {
     check(maxReachableOriErrRad < 1e-4f, "Workspace 6-DOF orientationErrorRad must be < 1e-4 rad");
     check(maxBoneLenErrM < 1e-5f, "Bone segment lengths must be invariant");
 
-    // 3d. [Astra P1-8] Non-unit parent & root uniform scale (scale = 2.0) 2-bone IK == FK coherence!
+    // 3d. Non-unit parent & root uniform scale (scale = 2.0) 2-bone IK == FK coherence!
     {
         RigTopology64 scaledRig{};
         scaledRig.count = 4u;
@@ -606,11 +606,11 @@ void testTwoBoneIk6Dof(DetSha256& outSubSha, DetSha256& outAllSha) {
             const float fkErr = length(fkWp.pos[3] - target.position);
             const float wpVsFkErr = length(wp.pos[3] - fkWp.pos[3]);
             check(ikRes.targetReachable && ikRes.positionErrorM < 1e-4f,
-                  "P1-8: scaled (2.0x) 2-bone IK must reach 1.44 m target cleanly");
+                  "scaled (2.0x) 2-bone IK must reach 1.44 m target cleanly");
             check(fkErr < 1e-4f,
-                  "P1-8: independent FK world tip position must match IK target under scale=2.0");
+                  "independent FK world tip position must match IK target under scale=2.0");
             check(wpVsFkErr < 1e-5f,
-                  "P1-8: solveTwoBoneIk6Dof output worldPose must match full FK under scale=2.0");
+                  "solveTwoBoneIk6Dof output worldPose must match full FK under scale=2.0");
         }
     }
 
@@ -781,7 +781,7 @@ void testPhaseSocketAndDiagnostics(DetSha256& outSubSha, DetSha256& outAllSha) {
 
     check(cleanDiag.nonFiniteCount == 0u, "Clean coupled trajectory must have 0 non-finite values");
     check(cleanDiag.activeSocketSamples > 60u, "Clean coupled trajectory must measure active socket samples");
-    check(cleanDiag.jointLimitSamples > 0u, "P1-9: enabled jointLimits must record positive jointLimitSamples");
+    check(cleanDiag.jointLimitSamples > 0u, "enabled jointLimits must record positive jointLimitSamples");
     check(cleanDiag.max_socket_gap_mm < 0.05f, "Active socket tracking error must be < 0.05 mm");
     check(cleanDiag.max_joint_limit_excess_rad == 0.0f, "Clean trajectory must have 0 joint limit excess");
     check(cleanDiag.max_support_penetration_mm == 0.0f, "Clean trajectory must have 0 support penetration");
@@ -808,7 +808,7 @@ void testPhaseSocketAndDiagnostics(DetSha256& outSubSha, DetSha256& outAllSha) {
     zeroCfg.checkSupportPlane = true;
     zeroCfg.supportPlaneY = 0.0f;
     const KinematicDiagnostics zeroDiag = measurePoseSequence(constVelSeq.data(), 10u, zeroCfg);
-    check(zeroDiag.jointLimitSamples == 0u, "P1-9: disabled jointLimits must report jointLimitSamples == 0");
+    check(zeroDiag.jointLimitSamples == 0u, "disabled jointLimits must report jointLimitSamples == 0");
     check(zeroDiag.max_socket_gap_mm == 0.0f &&
           zeroDiag.max_joint_limit_excess_rad == 0.0f &&
           zeroDiag.max_support_penetration_mm == 0.0f &&

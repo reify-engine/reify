@@ -643,7 +643,7 @@ int main(int argc, char** argv) {
         }
 
         // =====================================================================
-        // PURE-CORE CONTRACT LOCKS (P0-1, P0-2, P1-1, P1-2, P1-3, P2-2)
+        // PURE-CORE CONTRACT LOCKS 
         // =====================================================================
         {
             auto cloneClean3D = [&](const std::string& tag) -> fs::path {
@@ -659,7 +659,7 @@ int main(int argc, char** argv) {
             const fs::path p_clean = work / "PURE_LOCKS_POLICY/policy.json";
             writeTextFile(p_clean, make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256).dump(2) + "\n");
 
-            // LOCK-P0-1a: Bundle game_id spoofed to bypass per-game L3 coverage -> REJECT (exit 1, 0 receipts)
+            // LOCK-Bundle game_id spoofed to bypass per-game L3 coverage -> REJECT (exit 1, 0 receipts)
             {
                 const fs::path d = cloneClean3D("LOCK_P0_1A_BUNDLE_GID");
                 Json b = Json::parseFile((d / "bundle.json").string());
@@ -670,11 +670,11 @@ int main(int argc, char** argv) {
                 const fs::path pp = d / "policy.json";
                 writeTextFile(pp, pol.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp, d / "bundle.json", work / "out_LOCK_P0_1A", 1,
-                                 "LOCK-P0-1a Bundle game_id vs Plugin game_id Mismatch",
+                                 "LOCK-Bundle game_id vs Plugin game_id Mismatch",
                                  "gate.game_id_mismatch");
             }
 
-            // LOCK-P0-1b: Tape header game_id mutated to foreign game -> REJECT (exit 1, 0 receipts)
+            // LOCK-Tape header game_id mutated to foreign game -> REJECT (exit 1, 0 receipts)
             {
                 const fs::path d = cloneClean3D("LOCK_P0_1B_TAPE_GID");
                 InputTapeV3Data td;
@@ -689,11 +689,11 @@ int main(int argc, char** argv) {
                 b["input_tape_sha256"] = b["artifacts"]["input_tape"].at("sha256");
                 writeTextFile(d / "bundle.json", b.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d / "bundle.json", work / "out_LOCK_P0_1B", 1,
-                                 "LOCK-P0-1b Tape game_id vs Plugin game_id Mismatch",
+                                 "LOCK-Tape game_id vs Plugin game_id Mismatch",
                                  "gate.tape_game_id_mismatch");
             }
 
-            // LOCK-P0-2a: V3 tape pins config_xxh3_64 != 0, but bundle & CLI omit config -> REJECT (exit 1, 0 receipts)
+            // LOCK-V3 tape pins config_xxh3_64 != 0, but bundle & CLI omit config -> REJECT (exit 1, 0 receipts)
             {
                 const fs::path d = cloneClean3D("LOCK_P0_2A_CFG_MISSING");
                 InputTapeV3Data td;
@@ -708,11 +708,11 @@ int main(int argc, char** argv) {
                 b["input_tape_sha256"] = b["artifacts"]["input_tape"].at("sha256");
                 writeTextFile(d / "bundle.json", b.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d / "bundle.json", work / "out_LOCK_P0_2A", 1,
-                                 "LOCK-P0-2a V3 Tape config_xxh3_64 Missing Fail-Closed Reject",
+                                 "LOCK-V3 Tape config_xxh3_64 Missing Fail-Closed Reject",
                                  "provenance.tape_config_xxh3_64_mismatch");
             }
 
-            // LOCK-P0-2b: V3 tape pins data_pack_xxh3_64 != 0, but bundle & CLI omit data_pack -> REJECT (exit 1, 0 receipts)
+            // LOCK-V3 tape pins data_pack_xxh3_64 != 0, but bundle & CLI omit data_pack -> REJECT (exit 1, 0 receipts)
             {
                 const fs::path d = cloneClean3D("LOCK_P0_2B_DP_MISSING");
                 InputTapeV3Data td;
@@ -727,11 +727,11 @@ int main(int argc, char** argv) {
                 b["input_tape_sha256"] = b["artifacts"]["input_tape"].at("sha256");
                 writeTextFile(d / "bundle.json", b.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d / "bundle.json", work / "out_LOCK_P0_2B", 1,
-                                 "LOCK-P0-2b V3 Tape data_pack_xxh3_64 Missing Fail-Closed Reject",
+                                 "LOCK-V3 Tape data_pack_xxh3_64 Missing Fail-Closed Reject",
                                  "provenance.tape_data_pack_xxh3_64_mismatch");
             }
 
-            // LOCK-P1-1a/b/c: Bundle abi_version mismatch (V1/V2 on V3 plugin) & tape tick_hz mismatch (60 -> 30)
+            // Bundle abi_version mismatch (V1/V2 on V3 plugin) & tape tick_hz mismatch (60 -> 30)
             {
                 const fs::path d1 = cloneClean3D("LOCK_P1_1A_ABI_V1");
                 Json b1 = Json::parseFile((d1 / "bundle.json").string());
@@ -739,7 +739,7 @@ int main(int argc, char** argv) {
                 b1["abi_layout_hash"] = hexU64(ae_abi_compute_layout_hash());
                 writeTextFile(d1 / "bundle.json", b1.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d1 / "bundle.json", work / "out_LOCK_P1_1A", 1,
-                                 "LOCK-P1-1a Bundle abi_version=1 on V3 Plugin Reject",
+                                 "LOCK-Bundle abi_version=1 on V3 Plugin Reject",
                                  "gate.abi_version_mismatch");
 
                 const fs::path d2 = cloneClean3D("LOCK_P1_1B_ABI_V2");
@@ -748,7 +748,7 @@ int main(int argc, char** argv) {
                 b2["abi_layout_hash"] = hexU64(ae_abi_v2_compute_layout_hash());
                 writeTextFile(d2 / "bundle.json", b2.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d2 / "bundle.json", work / "out_LOCK_P1_1B", 1,
-                                 "LOCK-P1-1b Bundle abi_version=2 on V3 Plugin Reject",
+                                 "LOCK-Bundle abi_version=2 on V3 Plugin Reject",
                                  "gate.abi_version_mismatch");
 
                 const fs::path d3 = cloneClean3D("LOCK_P1_1C_TAPE_HZ");
@@ -764,11 +764,11 @@ int main(int argc, char** argv) {
                 b3["input_tape_sha256"] = b3["artifacts"]["input_tape"].at("sha256");
                 writeTextFile(d3 / "bundle.json", b3.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d3 / "bundle.json", work / "out_LOCK_P1_1C", 1,
-                                 "LOCK-P1-1c Tape tick_hz 30 vs Plugin 60 Mismatch Reject",
+                                 "LOCK-Tape tick_hz 30 vs Plugin 60 Mismatch Reject",
                                  "gate.tape_tick_hz_mismatch");
             }
 
-            // LOCK-P1-2: Object capabilities, min_ticks=0, missing capabilities, artifact extra prop, empty artifact
+            // LOCK-Object capabilities, min_ticks=0, missing capabilities, artifact extra prop, empty artifact
             {
                 Json p_obj = make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256);
                 Json caps_obj = Json::object();
@@ -778,7 +778,7 @@ int main(int argc, char** argv) {
                 const fs::path pp_obj = work / "LOCK_P1_2A/policy.json";
                 writeTextFile(pp_obj, p_obj.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_obj, clean_3d.bundle_json, work / "out_LOCK_P1_2A", 1,
-                                 "LOCK-P1-2a Object capabilities Rejected (blocks zero-gate pass)",
+                                 "LOCK-Object capabilities Rejected (blocks zero-gate pass)",
                                  "policy.missing_or_invalid_capabilities");
 
                 Json p_zt = make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256);
@@ -786,7 +786,7 @@ int main(int argc, char** argv) {
                 const fs::path pp_zt = work / "LOCK_P1_2B/policy.json";
                 writeTextFile(pp_zt, p_zt.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_zt, clean_3d.bundle_json, work / "out_LOCK_P1_2B", 1,
-                                 "LOCK-P1-2b G1.min_ticks=0 Rejected",
+                                 "LOCK-G1.min_ticks=0 Rejected",
                                  "policy.G1.invalid_min_ticks");
 
                 Json p_nc = make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256);
@@ -794,7 +794,7 @@ int main(int argc, char** argv) {
                 const fs::path pp_nc = work / "LOCK_P1_2C/policy.json";
                 writeTextFile(pp_nc, p_nc.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_nc, clean_3d.bundle_json, work / "out_LOCK_P1_2C", 1,
-                                 "LOCK-P1-2c ae.policy/2 Missing capabilities Rejected",
+                                 "LOCK-ae.policy/2 Missing capabilities Rejected",
                                  "policy.missing_or_invalid_capabilities");
 
                 const fs::path d_mal = cloneClean3D("LOCK_P1_2D_ART_EXTRA");
@@ -802,7 +802,7 @@ int main(int argc, char** argv) {
                 b_mal["artifacts"]["plugin_so"]["obsolete"] = true;
                 writeTextFile(d_mal / "bundle.json", b_mal.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d_mal / "bundle.json", work / "out_LOCK_P1_2D", 1,
-                                 "LOCK-P1-2d Bundle Artifact Extra Property Rejected",
+                                 "LOCK-Bundle Artifact Extra Property Rejected",
                                  "bundle.artifact_additional_property_rejected");
 
                 const fs::path d_emp = cloneClean3D("LOCK_P1_2E_ART_EMPTY");
@@ -810,11 +810,11 @@ int main(int argc, char** argv) {
                 b_emp["artifacts"]["unknown_artifact"] = Json::object();
                 writeTextFile(d_emp / "bundle.json", b_emp.dump(2) + "\n");
                 runGateAndAssert(reify_bin, p_clean, d_emp / "bundle.json", work / "out_LOCK_P1_2E", 1,
-                                 "LOCK-P1-2e Bundle Empty Artifact Rejected",
+                                 "LOCK-Bundle Empty Artifact Rejected",
                                  "bundle.artifact_missing_or_invalid_path");
             }
 
-            // LOCK-P1-3: Footless rigged_character (no ik_foot_slide_um, no hitstop_cancel_error) -> PASS (0/1)
+            // LOCK-Footless rigged_character (no ik_foot_slide_um, no hitstop_cancel_error) -> PASS (0/1)
             {
                 const fs::path d_rig = cloneClean3D("LOCK_P1_3_FOOTLESS_RIG");
                 Json ev = Json::parseFile((d_rig / "evidence.json").string());
@@ -829,7 +829,7 @@ int main(int argc, char** argv) {
                 const fs::path pp_rig = d_rig / "policy.json";
                 writeTextFile(pp_rig, p_rig.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_rig, d_rig / "bundle.json", work / "out_LOCK_P1_3", 0,
-                                 "LOCK-P1-3 Footless rigged_character G3 Pass (no biped/fighting hardcoding)");
+                                 "LOCK-Footless rigged_character G3 Pass (no biped/fighting hardcoding)");
             }
 
             // LOCK-P2-2: reify inspect out-of-bounds pixel returns structured error (valid=false, clamped=false, rc=1)
@@ -851,7 +851,7 @@ int main(int argc, char** argv) {
                 std::cout << "[PASS] LOCK-P2-2 reify inspect OOB pixel returns structured error (valid=false, clamped=false, rc=1)\n";
             }
 
-            // LOCK-P1-A: play --replay & diff --game MUST reject foreign game_id & mismatched tick_hz tapes
+            // play --replay & diff --game MUST reject foreign game_id & mismatched tick_hz tapes
             {
                 InputTapeV3Data td;
                 readInputTapeV3((clean_3d.dir / "input.aei3").string(), td);
@@ -871,35 +871,35 @@ int main(int argc, char** argv) {
                 const std::string clean_tape = (clean_3d.dir / "input.aei3").string();
 
                 ProcOut p_for = runCmd({reify_bin, "play", "--game", pso, "--headless-window", "--replay", foreign_tape.string()});
-                require(p_for.exit_code != 0, "LOCK-P1-A play foreign tape must fail");
+                require(p_for.exit_code != 0, "play foreign tape must fail");
                 require(Json::parse(p_for.stdout_str).at("error_code").asString() == "GAME_ID_MISMATCH",
-                        "LOCK-P1-A play foreign tape error_code mismatch");
+                        "play foreign tape error_code mismatch");
 
                 ProcOut p_hz = runCmd({reify_bin, "play", "--game", pso, "--headless-window", "--replay", hz_tape.string()});
-                require(p_hz.exit_code != 0, "LOCK-P1-A play 30Hz tape must fail");
+                require(p_hz.exit_code != 0, "play 30Hz tape must fail");
                 require(Json::parse(p_hz.stdout_str).at("error_code").asString() == "TICK_HZ_MISMATCH",
-                        "LOCK-P1-A play 30Hz tape error_code mismatch");
+                        "play 30Hz tape error_code mismatch");
 
                 ProcOut d_for = runCmd({reify_bin, "diff", "--game", pso, "--tape-a", clean_tape, "--tape-b", foreign_tape.string(), "--fail-on-diff"});
-                require(d_for.exit_code != 0, "LOCK-P1-A diff foreign tape must fail");
+                require(d_for.exit_code != 0, "diff foreign tape must fail");
                 require(Json::parse(d_for.stdout_str).at("error_code").asString() == "GAME_ID_MISMATCH",
-                        "LOCK-P1-A diff foreign tape error_code mismatch");
+                        "diff foreign tape error_code mismatch");
 
                 ProcOut d_hz = runCmd({reify_bin, "diff", "--game", pso, "--tape-a", clean_tape, "--tape-b", hz_tape.string(), "--fail-on-diff"});
-                require(d_hz.exit_code != 0, "LOCK-P1-A diff 30Hz tape must fail");
+                require(d_hz.exit_code != 0, "diff 30Hz tape must fail");
                 require(Json::parse(d_hz.stdout_str).at("error_code").asString() == "TICK_HZ_MISMATCH",
-                        "LOCK-P1-A diff 30Hz tape error_code mismatch");
-                std::cout << "[PASS] LOCK-P1-A play --replay & diff --game reject foreign game_id & 30Hz tapes\n";
+                        "diff 30Hz tape error_code mismatch");
+                std::cout << "[PASS] play --replay & diff --game reject foreign game_id & 30Hz tapes\n";
             }
 
-            // LOCK-P1-B: Nested policy.schema.json constraints (G1 array map & G5 min_wcag_contrast=0) -> REJECT (1/0)
+            // Nested policy.schema.json constraints (G1 array map & G5 min_wcag_contrast=0) -> REJECT (1/0)
             {
                 Json p_g1arr = make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256);
                 p_g1arr["G1"]["required_l3_cells_by_game"] = Json(Json::Array{"step_ok"});
                 const fs::path pp_g1arr = work / "LOCK_P1_B1/policy.json";
                 writeTextFile(pp_g1arr, p_g1arr.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_g1arr, clean_3d.bundle_json, work / "out_LOCK_P1_B1", 1,
-                                 "LOCK-P1-B1 G1 required_l3_cells_by_game Array Rejected",
+                                 "G1 required_l3_cells_by_game Array Rejected",
                                  "policy.G1.invalid_required_l3_cells_by_game");
 
                 Json p_g5c = make3DCapabilityPolicy(5000u, clean_3d.ref_frame_sha256);
@@ -907,11 +907,11 @@ int main(int argc, char** argv) {
                 const fs::path pp_g5c = work / "LOCK_P1_B2/policy.json";
                 writeTextFile(pp_g5c, p_g5c.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_g5c, clean_3d.bundle_json, work / "out_LOCK_P1_B2", 1,
-                                 "LOCK-P1-B2 G5 min_wcag_contrast=0 Rejected",
+                                 "G5 min_wcag_contrast=0 Rejected",
                                  "policy.G5.invalid_min_wcag_contrast");
             }
 
-            // LOCK-P1-C: rigged_character-only policy without G3.max_cancel_um applies default 100um (6000um REJECT, 0um PASS)
+            // rigged_character-only policy without G3.max_cancel_um applies default 100um (6000um REJECT, 0um PASS)
             {
                 Json p_rig_only = Json::object();
                 p_rig_only["version"] = "ae.policy/2";
@@ -927,7 +927,7 @@ int main(int argc, char** argv) {
                 b_hi["artifacts"]["evidence_json"] = makeArt(d_hi, "evidence.json");
                 writeTextFile(d_hi / "bundle.json", b_hi.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_rig_only, d_hi / "bundle.json", work / "out_LOCK_P1_C_HI", 1,
-                                 "LOCK-P1-C1 rigged_character-only (no max_cancel_um) Rejects 6000um",
+                                 "rigged_character-only (no max_cancel_um) Rejects 6000um",
                                  "cancel_continuity_um");
 
                 const fs::path d_lo = cloneClean3D("LOCK_P1_C_LO");
@@ -938,7 +938,7 @@ int main(int argc, char** argv) {
                 b_lo["artifacts"]["evidence_json"] = makeArt(d_lo, "evidence.json");
                 writeTextFile(d_lo / "bundle.json", b_lo.dump(2) + "\n");
                 runGateAndAssert(reify_bin, pp_rig_only, d_lo / "bundle.json", work / "out_LOCK_P1_C_LO", 0,
-                                 "LOCK-P1-C2 rigged_character-only (no max_cancel_um) Accepts 0um");
+                                 "rigged_character-only (no max_cancel_um) Accepts 0um");
             }
 
             // LOCK-P2-B: Early preflight abort (config mismatch) MUST report unexecuted active G5 as "not_run" (NEVER "pass")

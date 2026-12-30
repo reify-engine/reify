@@ -844,13 +844,13 @@ if(AE_BUILD_TESTS)
             "$<TARGET_FILE:game_v03_practical>"
         )
 
-        add_library(game_v03_astra37_probe MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/plugins/game_v03_astra37_probe.cpp")
-        ae_apply_det_flags(game_v03_astra37_probe)
+        add_library(game_v03_soundness_probe MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/plugins/game_v03_soundness_probe.cpp")
+        ae_apply_det_flags(game_v03_soundness_probe)
         if(NOT MSVC)
-          target_compile_options(game_v03_astra37_probe PRIVATE -Werror)
+          target_compile_options(game_v03_soundness_probe PRIVATE -Werror)
         endif()
-        target_link_libraries(game_v03_astra37_probe PRIVATE ae_core)
-        set_target_properties(game_v03_astra37_probe PROPERTIES
+        target_link_libraries(game_v03_soundness_probe PRIVATE ae_core)
+        set_target_properties(game_v03_soundness_probe PROPERTIES
           LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
           PREFIX "lib"
         )
@@ -866,29 +866,29 @@ if(AE_BUILD_TESTS)
           PREFIX "lib"
         )
 
-        add_executable(ae_v03_astra37_remediation_test
-          "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_astra37_remediation_test.cpp")
-        ae_apply_det_flags(ae_v03_astra37_remediation_test)
+        add_executable(ae_v03_soundness_remediation_test
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify/ae_v03_soundness_remediation_test.cpp")
+        ae_apply_det_flags(ae_v03_soundness_remediation_test)
         if(NOT MSVC)
-          target_compile_options(ae_v03_astra37_remediation_test PRIVATE -Werror)
+          target_compile_options(ae_v03_soundness_remediation_test PRIVATE -Werror)
         endif()
-        target_link_libraries(ae_v03_astra37_remediation_test PRIVATE
+        target_link_libraries(ae_v03_soundness_remediation_test PRIVATE
           ae_verify ae_session ae_audio_device ae_physics ae_anim ae_sim ae_platform ae_ui ae_continuum ae_consensus)
         if(TARGET ae_gfx)
-          target_link_libraries(ae_v03_astra37_remediation_test PRIVATE ae_gfx)
+          target_link_libraries(ae_v03_soundness_remediation_test PRIVATE ae_gfx)
           if(NOT APPLE)
-            target_compile_definitions(ae_v03_astra37_remediation_test PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
+            target_compile_definitions(ae_v03_soundness_remediation_test PRIVATE AE_CLI_HAS_GFX_INSPECT=1)
           endif()
         endif()
-        add_dependencies(ae_v03_astra37_remediation_test reify game_v03_practical game_v03_astra37_probe game_v03_30hz_probe)
-        set_target_properties(ae_v03_astra37_remediation_test PROPERTIES
+        add_dependencies(ae_v03_soundness_remediation_test reify game_v03_practical game_v03_soundness_probe game_v03_30hz_probe)
+        set_target_properties(ae_v03_soundness_remediation_test PROPERTIES
           RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
         )
-        add_test(NAME ae_v03_astra37_remediation_test
-          COMMAND ae_v03_astra37_remediation_test
+        add_test(NAME ae_v03_soundness_remediation_test
+          COMMAND ae_v03_soundness_remediation_test
             "$<TARGET_FILE:reify>"
             "$<TARGET_FILE:game_v03_practical>"
-            "$<TARGET_FILE:game_v03_astra37_probe>"
+            "$<TARGET_FILE:game_v03_soundness_probe>"
             "$<TARGET_FILE:game_v03_30hz_probe>"
         )
 
@@ -930,7 +930,7 @@ if(AE_BUILD_TESTS)
             target_compile_options(ae_v03_cli_audio_input_test PRIVATE -Wall -Wextra -Werror)
           endif()
           target_link_libraries(ae_v03_cli_audio_input_test PRIVATE ae_verify ae_session ae_audio_device ae_platform ae_core)
-          add_dependencies(ae_v03_cli_audio_input_test reify v3_playable_3d game_v03_astra37_probe)
+          add_dependencies(ae_v03_cli_audio_input_test reify v3_playable_3d game_v03_soundness_probe)
           set_target_properties(ae_v03_cli_audio_input_test PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
           )
@@ -938,7 +938,7 @@ if(AE_BUILD_TESTS)
             COMMAND ae_v03_cli_audio_input_test
               "$<TARGET_FILE:reify>"
               "$<TARGET_FILE:v3_playable_3d>"
-              "$<TARGET_FILE:game_v03_astra37_probe>"
+              "$<TARGET_FILE:game_v03_soundness_probe>"
               "${CMAKE_CURRENT_SOURCE_DIR}/examples/v3_playable_3d"
           )
         endif()

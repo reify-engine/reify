@@ -1,5 +1,5 @@
 // tests/verify/plugins/action_duel_v2.cpp — Native ABI v2 (`ae_game_v2_entry`) game plugin.
-// Proves P0-02 end-to-end: 64B aligned state, AeRationalClock (60Hz/48kHz/128f), 1,024+ entity obs,
+// Proves end-to-end: 64B aligned state, AeRationalClock (60Hz/48kHz/128f), 1,024+ entity obs,
 // full AeGameV2Ext (HUD, contacts, deterministic audio synth, CPU frame, geometry probe, fuzzing).
 
 #include "ae/abi_v2.h"

@@ -1,5 +1,5 @@
 // tests/plugins/bad_restore_plugin.cpp — Valid ABI plugin whose snapshot_load() always fails (-1).
-// Used by rollback_preserves_old_instance unit test to verify atomic hot-reload rollback (P0-12).
+// Used by rollback_preserves_old_instance unit test to verify atomic hot-reload rollback .
 
 #include "ae/abi.h"
 

@@ -3,20 +3,20 @@
 //
 // Proves ALL 7 real-game practical utility fixes (U1..U7) + all 3 v0.3 tracks working together
 // in a single unified `AeGameV3` consumer loop:
-//   1. [U2] Two rigged actors sharing `mesh_id=0` with distinct per-instance Dual-Quaternion palettes
+//   1. Two rigged actors sharing `mesh_id=0` with distinct per-instance Dual-Quaternion palettes
 //           & morph weights (`rig_pose_v1.h`), verified 0-bit identical through `inspect` AND `play`.
 //   2. [v0.3 Continuum + Physics + Crowd + Chrono] Destructible wall (`ae::continuum::matter` watertight
 //           cleave nm=0, open=0) -> `PhysicsWorld` collider swap + dynamic projectile flying through breach
 //           + `ae::sim::crowd` Eikonal routing through breach + `ae::continuum::field` 5-stage KCL element
 //           propagation + `ae::sim::chrono` local Q16.16 time-dilation & 0-byte-history exact reversal.
-//   3. [U3] Dynamic body/collider topology rebuild on `PhysicsWorld::restore_snapshot(S0)` matching
+//   3. Dynamic body/collider topology rebuild on `PhysicsWorld::restore_snapshot(S0)` matching
 //           `compute_layer_a_hash()` 0-bit identically across body removals & dynamic spawns!
 //   4. [U4/U5/U6/U7] >64 explicit manifest textures (70), `reify obligations` byte-68 0 false leak +
 //           post-trigger `separate_ok=true`, `reify deadline --wcet-proved` rejection without cost,
 //           `ae::anim::viscera::SubframeInputIntegrator` 20-event out-of-order exact sort + >256 overflow.
 //   5. [v0.3 Consensus] Two-endpoint `RollbackTimeline` with late input + binary `StatelessWitnessVerifier`
 //           (48B anchor) + `CutDescV1` `ObserverViewFilter` hiding Room B secret seed with 0-bit leak.
-//   6. [U1] Live GPU pixel observation via `reify inspect --game --assets`, `--sheet motion-strip`,
+//   6. Live GPU pixel observation via `reify inspect --game --assets`, `--sheet motion-strip`,
 //           `reify play --headless-window --assets` on BOTH Linux Vulkan and macOS Metal (visible pixel
 //           delta before vs after wall cleave!), plus honest `--no-gpu` unobserved reporting.
 
@@ -341,9 +341,9 @@ int main(int argc, char** argv) {
     check(api != nullptr && plugin.stateBytes() == 8192u, "Plugin loaded with 8192B 2-page state");
 
     void* rigSym = plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL);
-    check(rigSym != nullptr, "U2: Plugin exports optional ae_rig_pose_v1_entry");
+    check(rigSym != nullptr, "Plugin exports optional ae_rig_pose_v1_entry");
     const AeRigPoseV1* rigApi = reinterpret_cast<AeRigPoseV1EntryFn>(rigSym)();
-    check(ae_rig_pose_v1_validate(rigApi) == AE_RIG_POSE_OK, "U2: ae_rig_pose_v1_validate == OK");
+    check(ae_rig_pose_v1_validate(rigApi) == AE_RIG_POSE_OK, "ae_rig_pose_v1_validate == OK");
     masterHash = mixHash(masterHash, ae_rig_pose_v1_compute_layout_hash());
 
     void* cutSym = plugin.lookupSymbol(AE_CUT_V1_SYMBOL);
@@ -363,9 +363,9 @@ int main(int argc, char** argv) {
         const int qrc = rigApi->query_frame_rig(stBuf.data(), prevBuf.data(), 1.0, &rdesc,
                                                 scratch.data(), static_cast<uint32_t>(scratch.size()));
         check(qrc == AE_RIG_POSE_OK && ae_rig_frame_desc_v1_validate(&rdesc) == AE_RIG_POSE_OK,
-              "U2: query_frame_rig returns valid 2-actor descriptor");
+              "query_frame_rig returns valid 2-actor descriptor");
         check(rdesc.override_count == 2u && rdesc.overrides[0].mesh_id == 0u && rdesc.overrides[1].mesh_id == 0u,
-              "U2: Both actors share mesh_id=0 with distinct per-instance overrides");
+              "Both actors share mesh_id=0 with distinct per-instance overrides");
         const bool bonesDiffer = std::memcmp(
             &rdesc.curr_bones[rdesc.overrides[0].bone_palette_offset],
             &rdesc.curr_bones[rdesc.overrides[1].bone_palette_offset],
@@ -374,13 +374,13 @@ int main(int argc, char** argv) {
             &rdesc.morph_weights[rdesc.overrides[0].morph_offset],
             &rdesc.morph_weights[rdesc.overrides[1].morph_offset],
             3u * sizeof(float)) != 0;
-        check(bonesDiffer && morphsDiffer, "U2: Actor 1 & Actor 2 have distinct bone DQs & distinct morph weights");
+        check(bonesDiffer && morphsDiffer, "Actor 1 & Actor 2 have distinct bone DQs & distinct morph weights");
         masterHash = mixHash(masterHash, ae_rig_frame_desc_v1_hash(&rdesc));
     }
 
     // =========================================================================
     // 2. Destructible Wall (`ae::continuum`) -> `PhysicsWorld` + `EikonalCrowd`
-    //    + `ElementalField` + `ReversibleChronoWorld` + [U3] Dynamic Topology Restore
+    //    + `ElementalField` + `ReversibleChronoWorld` + Dynamic Topology Restore
     // =========================================================================
     {
         using namespace ae::continuum::matter;
@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
 
         // Save snapshot S0 BEFORE wall cleave and dynamic projectile spawn!
         ae::physics::PhysicsSnapshot snapS0{};
-        check(phys.save_snapshot(snapS0), "U3: Save PhysicsSnapshot S0 OK");
+        check(phys.save_snapshot(snapS0), "Save PhysicsSnapshot S0 OK");
         const uint64_t hashS0 = phys.compute_layer_a_hash();
 
         // Step before cleave -> probe projectile blocked by intact wall (x < 0.0)
@@ -435,8 +435,8 @@ int main(int argc, char** argv) {
         check(tfBlocked.pos.x < 0.05f, "Physics: Intact wall blocks projectile before cleave");
 
         // Restore S0, then execute cleave: remove solid wall, add left/right jambs, spawn new projectile!
-        check(phys.restore_snapshot(snapS0), "U3: Same-topology restore S0 OK");
-        check(phys.remove_body(wallHandle), "U3: remove_body(intact wall) OK");
+        check(phys.restore_snapshot(snapS0), "Same-topology restore S0 OK");
+        check(phys.remove_body(wallHandle), "remove_body(intact wall) OK");
         (void)phys.add_static_box({0.0f, 1.2f, -2.0f}, {0.25f, 1.2f, 0.8f});
         (void)phys.add_static_box({0.0f, 1.2f,  2.0f}, {0.25f, 1.2f, 0.8f});
         const auto breachProj = phys.add_dynamic_sphere({-1.4f, 1.2f, 0.0f}, 0.20f, 1.0f);
@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
         const bool restoredCrossTopo = phys.restore_snapshot(snapS0);
         const uint64_t hashRestored  = phys.compute_layer_a_hash();
         check(restoredCrossTopo && hashRestored == hashS0,
-              "U3: restore_snapshot(S0) across dynamic topology diff matches S0 Layer-A hash 0-bit identically");
+              "restore_snapshot(S0) across dynamic topology diff matches S0 Layer-A hash 0-bit identically");
         masterHash = mixHash(masterHash, hashS0);
         masterHash = mixHash(masterHash, hashAfterBreach);
         masterHash = mixHash(masterHash, hashRestored);
@@ -605,10 +605,10 @@ int main(int argc, char** argv) {
     // =========================================================================
     // 3. Direct U4, U5, U6, U7 Proofs
     // =========================================================================
-    // [U4] 70 explicit textures in SceneManifest (>64 limit!)
+    // 70 explicit textures in SceneManifest (>64 limit!)
     {
         const fs::path texPng = tmpDir / "u4_tex.png";
-        check(writeTinyPng(texPng, 180u, 120u, 90u), "U4: Created tiny test PNG");
+        check(writeTinyPng(texPng, 180u, 120u, 90u), "Created tiny test PNG");
         std::ostringstream mj;
         mj << "{\"schema\":\"reify.scene_manifest/1\",\"textures\":[";
         for (int i = 0; i < 70; ++i) {
@@ -623,10 +623,10 @@ int main(int argc, char** argv) {
         }
         const auto m70res = ae::verify::loadSceneManifestFile(man70.string());
         check(m70res.ok && m70res.manifest.textures.size() == 70u,
-              "U4: SceneManifest validates 70 explicit textures (>64)");
+              "SceneManifest validates 70 explicit textures (>64)");
     }
 
-    // [U5] ObligationsVerifier: secret seed 7 vs 8 -> 0 false leak before reveal + separate_ok after trigger
+    // ObligationsVerifier: secret seed 7 vs 8 -> 0 false leak before reveal + separate_ok after trigger
     {
         auto makeSingleEventTape = [](uint64_t seed, uint32_t ticks, uint32_t action, int64_t v0) {
             ae::InputTapeV3Data t{};
@@ -679,20 +679,20 @@ int main(int argc, char** argv) {
         check(ores.ok && ores.pairs.size() == 1u &&
               ores.pairs[0].keep_ok && ores.pairs[0].separate_ok &&
               ores.pairs[0].verdict == ae::verify::ObligationVerdict::Matched,
-              "U5: ObligationsVerifier 0 false byte-68 leak before reveal & separate_ok=true after trigger");
+              "ObligationsVerifier 0 false byte-68 leak before reveal & separate_ok=true after trigger");
         masterHash = mixHash(masterHash, ores.pairs[0].keep_ok ? 0x5501ULL : 0xDEADULL);
         masterHash = mixHash(masterHash, ores.pairs[0].separate_ok ? 0x5502ULL : 0xDEADULL);
     }
 
-    // [U6] `reify deadline` bare `--wcet-proved` without positive WCET cost NEVER outputs `feasible_guaranteed`
+    // `reify deadline` bare `--wcet-proved` without positive WCET cost NEVER outputs `feasible_guaranteed`
     {
         const auto dres = runCmd({reifyExe, "deadline", "--game", gameSo, "--wcet-proved", "--ticks", "6"});
         const bool hasFeasibleGuaranteed = (dres.stdout_str.find("feasible_guaranteed") != std::string::npos);
         check(!hasFeasibleGuaranteed,
-              "U6: reify deadline --wcet-proved without positive WCET provenance never emits feasible_guaranteed");
+              "reify deadline --wcet-proved without positive WCET provenance never emits feasible_guaranteed");
     }
 
-    // [U7] `ae::anim::viscera::SubframeInputIntegrator` >16 out-of-order events + >256 overflow
+    // `ae::anim::viscera::SubframeInputIntegrator` >16 out-of-order events + >256 overflow
     {
         using namespace ae::anim::viscera;
         SubframeKinematicState initKin{};
@@ -721,13 +721,13 @@ int main(int argc, char** argv) {
               rUnsorted.state.position.x == rSorted.state.position.x &&
               rUnsorted.state.position.z == rSorted.state.position.z &&
               rUnsorted.state.position.z > 0.05f,
-              "U7: SubframeInputIntegrator sorts 20 out-of-order events without pre-sort truncation");
+              "SubframeInputIntegrator sorts 20 out-of-order events without pre-sort truncation");
 
         std::vector<SubframeImpulseEvent> hugeEvs(260u);
         const auto rOver = SubframeInputIntegrator::integrateEventBatch(
             initKin, hugeEvs.data(), static_cast<uint32_t>(hugeEvs.size()), 1.0f / 60.0f);
         check(!rOver.valid && rOver.overflow,
-              "U7: SubframeInputIntegrator flags >256 overflow with valid=false, overflow=true");
+              "SubframeInputIntegrator flags >256 overflow with valid=false, overflow=true");
         masterHash = hashCanonicalVec3(masterHash, rUnsorted.state.position);
     }
 
@@ -899,14 +899,14 @@ int main(int argc, char** argv) {
             reifyExe, "inspect", "--game", gameSo, "--assets", manPath.string(),
             "--tick", "2", "--no-gpu"
         });
-        check(noGpuRes.exit_code == 0, "U1: reify inspect --no-gpu exits 0");
+        check(noGpuRes.exit_code == 0, "reify inspect --no-gpu exits 0");
         const ae::Json noGpuJ = ae::Json::parse(noGpuRes.stdout_str);
         const auto& ngRri = noGpuJ.at("real_render_inspect");
         check(ngRri.at("gpu_pixels_observed").asBool() == false &&
               ngRri.at("pixel_channels").isNull() &&
               ngRri.at("frame_submission").at("instances_3d").asInt() >= 4 &&
               !ngRri.at("submitted_draw_hash").asString().empty(),
-              "U1: --no-gpu emits gpu_pixels_observed=false, pixel_channels=null, real instances_3d & submitted_draw_hash");
+              "--no-gpu emits gpu_pixels_observed=false, pixel_channels=null, real instances_3d & submitted_draw_hash");
 
         // 5b. Live GPU `reify inspect` BEFORE wall cleave (tick=2) vs AFTER wall cleave (tick=8)
         const fs::path outBefore = tmpDir / "inspect_before";
@@ -920,7 +920,7 @@ int main(int argc, char** argv) {
             "--tick", "8", "--width", "320", "--height", "180", "--out", outAfter.string()
         });
         check(gpuBefore.exit_code == 0 && gpuAfter.exit_code == 0,
-              "U1: Live GPU reify inspect before & after wall cleave both exit 0");
+              "Live GPU reify inspect before & after wall cleave both exit 0");
 
         const ae::Json jb = ae::Json::parse(gpuBefore.stdout_str);
         const ae::Json ja = ae::Json::parse(gpuAfter.stdout_str);
@@ -932,34 +932,34 @@ int main(int argc, char** argv) {
             ra.has("gpu_pixels_observed") && ra.at("gpu_pixels_observed").asBool();
         if (liveGpuObserved) {
             check(rb.at("non_sky_pixel_count").asInt() > 100 && ra.at("non_sky_pixel_count").asInt() > 100,
-                  "U1: Live GPU inspect renders non-zero 3D geometry pixel coverage");
+                  "Live GPU inspect renders non-zero 3D geometry pixel coverage");
             const std::string rgbBefore = rb.at("pixel_channels").at("rgb_sha256").asString();
             const std::string rgbAfter  = ra.at("pixel_channels").at("rgb_sha256").asString();
             check(!rgbBefore.empty() && !rgbAfter.empty() && rgbBefore != rgbAfter,
-                  "U1: Live GPU rendered RGB pixels visibly change before vs after wall cleave");
+                  "Live GPU rendered RGB pixels visibly change before vs after wall cleave");
 
             const std::string inspectRigHashAt8 = ra.at("rig_pose").at("resolved_rig_hash_64").asString();
             check(ra.at("rig_pose").at("instances_posed").asInt() == 2 &&
                   ra.at("rig_pose").at("instances_morphed").asInt() == 2 &&
                   ra.at("rig_pose").at("cloned_slots_used").asInt() == 1 &&
                   !inspectRigHashAt8.empty() && inspectRigHashAt8 != "0x0000000000000000",
-                  "U2: Live GPU inspect posed & morphed both shared-mesh actors with 1 cloned skinned slot");
+                  "Live GPU inspect posed & morphed both shared-mesh actors with 1 cloned skinned slot");
 
-            // 5c. Live GPU `reify play --headless-window --assets` for 8 ticks -> exact U2 rig parity with `inspect`!
+            // 5c. Live GPU `reify play --headless-window --assets` for 8 ticks -> exact rig parity with `inspect`!
             const auto playRes = runCmd({
                 reifyExe, "play", "--game", gameSo, "--assets", manPath.string(),
                 "--headless-window", "--ticks", "8", "--seed", "20261229",
                 "--width", "320", "--height", "180"
             });
-            check(playRes.exit_code == 0, "U1: Live GPU reify play --headless-window --assets exits 0");
+            check(playRes.exit_code == 0, "Live GPU reify play --headless-window --assets exits 0");
             const ae::Json jp = ae::Json::parse(playRes.stdout_str);
             check(jp.at("gpu_pixels_observed").asBool() &&
                   jp.at("asset_binding").asString() == "MANIFEST_VERIFIED" &&
                   jp.at("frames_rendered").asInt() >= 1,
-                  "U1: Live GPU reify play renders real 3D manifest frames (not UI_ONLY)");
+                  "Live GPU reify play renders real 3D manifest frames (not UI_ONLY)");
             const std::string playRigHashAt8 = jp.at("rig_pose").at("resolved_rig_hash_64").asString();
             check(playRigHashAt8 == inspectRigHashAt8,
-                  "U2: reify play and reify inspect evaluate 0-bit identical per-instance rig poses & morphs");
+                  "reify play and reify inspect evaluate 0-bit identical per-instance rig poses & morphs");
 
             // 5d. Live GPU `reify inspect --sheet motion-strip` (proves Metal + Vulkan vision-sheet parity!)
             const fs::path sheetOut = tmpDir / "sheet_out";
@@ -968,19 +968,19 @@ int main(int argc, char** argv) {
                 "--sheet", "motion-strip", "--ticks", "0..8", "--samples", "4",
                 "--out", sheetOut.string()
             });
-            check(sheetRes.exit_code == 0, "U1: Live GPU reify inspect --sheet motion-strip exits 0");
+            check(sheetRes.exit_code == 0, "Live GPU reify inspect --sheet motion-strip exits 0");
             const ae::Json js = ae::Json::parse(sheetRes.stdout_str);
             check(js.at("status").asString() == "ok" &&
                   js.at("gpu_available").asBool() &&
                   js.at("gpu_pixels_observed").asBool() &&
                   fs::exists(sheetOut / "motion_strip_sheet.png"),
-                  "U1: Live GPU motion-strip vision sheet generated valid PNG with gpu_available=true");
+                  "Live GPU motion-strip vision sheet generated valid PNG with gpu_available=true");
         }
 
         // =====================================================================
-        // 6. [U8..U13] Blind Audit #2 Root-Cause Verification
+        // 6. Blind Audit #2 Root-Cause Verification
         // =====================================================================
-        // [U8] Relative-path `./...` `--game` loads cleanly across run, fuzz, diff, inspect, play
+        // Relative-path `./...` `--game` loads cleanly across run, fuzz, diff, inspect, play
         {
             std::error_code ec;
             fs::path relPath = fs::relative(fs::path(gameSo), fs::current_path(ec), ec);
@@ -996,12 +996,12 @@ int main(int argc, char** argv) {
                 const auto rInsp = runCmd({reifyExe, "inspect", "--game", relStr, "--tick", "2", "--no-gpu"});
                 check(rPlay.exit_code == 0 && rRun.exit_code == 0 && rFuzz.exit_code == 0 &&
                       rDiff.exit_code == 0 && rInsp.exit_code == 0,
-                      "U8: Relative --game path loads cleanly across play, run, fuzz, diff, inspect");
+                      "Relative --game path loads cleanly across play, run, fuzz, diff, inspect");
                 masterHash = mixHash(masterHash, 0x08080001ULL);
             }
         }
 
-        // [U9] ActionMap non-colliding Space/1 & Enter/3 + emitOnRelease + plugin PCM audio ring mix
+        // ActionMap non-colliding Space/1 & Enter/3 + emitOnRelease + plugin PCM audio ring mix
         {
             const fs::path tSpace = tmpDir / "u9_space.aei3";
             const fs::path tOne   = tmpDir / "u9_one.aei3";
@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) {
             const auto pThree = runCmd({reifyExe, "play", "--game", gameSo, "--headless-window", "--ticks", "4",
                                         "--seed", "7", "--inject-key", "1:3", "--record", tThree.string()});
             check(pSpace.exit_code == 0 && pOne.exit_code == 0 && pEnter.exit_code == 0 && pThree.exit_code == 0,
-                  "U9: Space/1/Enter/3 injected play runs exit 0");
+                  "Space/1/Enter/3 injected play runs exit 0");
             const ae::Json jSpace = ae::Json::parse(pSpace.stdout_str);
             const ae::Json jOne   = ae::Json::parse(pOne.stdout_str);
             const ae::Json jEnter = ae::Json::parse(pEnter.stdout_str);
@@ -1025,9 +1025,9 @@ int main(int argc, char** argv) {
                   jOne.at("injected_keys").asArray()[0].at("action").asInt() &&
                   jEnter.at("injected_keys").asArray()[0].at("action").asInt() !=
                   jThree.at("injected_keys").asArray()[0].at("action").asInt(),
-                  "U9: Space != 1 and Enter != 3 action IDs (zero collision)");
+                  "Space != 1 and Enter != 3 action IDs (zero collision)");
             check(jSpace.at("command_accepted").asInt() + jSpace.at("command_rejected").asInt() == 2,
-                  "U9: emitOnRelease=true emits both press and release events for Space");
+                  "emitOnRelease=true emits both press and release events for Space");
 
             // Direct TickAudioPipeline plugin PCM mixing proof
             ae::audio::TickAudioPipeline pipeBase(1234ULL, 4096u, false);
@@ -1039,11 +1039,11 @@ int main(int argc, char** argv) {
             }
             check(pipeBase.referencePcmSha256() != pipeMix.referencePcmSha256() &&
                   pipeMix.maxAbsSample() >= 0.24f,
-                  "U9: TickAudioPipeline routes synth_audio_block stereo PCM into live ring buffer");
+                  "TickAudioPipeline routes synth_audio_block stereo PCM into live ring buffer");
             masterHash = mixHash(masterHash, 0x09090001ULL);
         }
 
-        // [U10] Dynamic update_static_mesh + unregister_static_mesh slot reuse (zero mesh cap leak)
+        // Dynamic update_static_mesh + unregister_static_mesh slot reuse (zero mesh cap leak)
 #if defined(AE_HAS_METAL_T1) || defined(AE_HAS_GFX)
         {
             std::vector<ae::gfx::ReifyVertex> v1(3u), v2(6u);
@@ -1063,9 +1063,9 @@ int main(int argc, char** argv) {
                       mren.update_static_mesh(m0, v2.data(), 6u, idx2, 6u) &&
                       mren.unregister_static_mesh(m0) &&
                       !mren.unregister_static_mesh(m0),
-                      "U10: Metal update_static_mesh & unregister_static_mesh OK");
+                      "Metal update_static_mesh & unregister_static_mesh OK");
                 const uint32_t mReused = mren.register_static_mesh(v1.data(), 3u, idx1, 3u);
-                check(mReused == m0, "U10: Metal register_static_mesh deterministically reuses freed slot 0");
+                check(mReused == m0, "Metal register_static_mesh deterministically reuses freed slot 0");
                 mren.shutdown();
             }
             masterHash = mixHash(masterHash, 0x0A0A0001ULL);
@@ -1090,9 +1090,9 @@ int main(int argc, char** argv) {
                           vren.update_static_mesh(m0, v2.data(), 6u, idx2, 6u) &&
                           vren.unregister_static_mesh(m0) &&
                           !vren.unregister_static_mesh(m0),
-                          "U10: Vulkan update_static_mesh & unregister_static_mesh OK");
+                          "Vulkan update_static_mesh & unregister_static_mesh OK");
                     const uint32_t mReused = vren.register_static_mesh(v1.data(), 3u, idx1, 3u);
-                    check(mReused == m0, "U10: Vulkan register_static_mesh deterministically reuses freed slot 0");
+                    check(mReused == m0, "Vulkan register_static_mesh deterministically reuses freed slot 0");
                     vren.shutdown();
                 }
                 vkDev.shutdown();
@@ -1102,48 +1102,48 @@ int main(int argc, char** argv) {
         }
 #endif
 
-        // [U11] `reify new-game` scaffold generates non-overlapping HUD layout + `reify diff` catches raw save_state bytes
+        // `reify new-game` scaffold generates non-overlapping HUD layout + `reify diff` catches raw save_state bytes
         {
             const fs::path ngDir = tmpDir / "u11_clean_game";
             const auto ngRes = runCmd({reifyExe, "new-game", "--name", "u11_clean_game", "--out", ngDir.string()});
-            check(ngRes.exit_code == 0, "U11: reify new-game exits 0");
+            check(ngRes.exit_code == 0, "reify new-game exits 0");
             std::ifstream gf(ngDir / "src" / "game_v3.cpp");
             std::string gsrc((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
             check(gsrc.find("panel.w = 4.0f") != std::string::npos &&
                   gsrc.find("txt.x = 26.0f") != std::string::npos,
-                  "U11: new-game default HUD accent bar and text do not overlap (0 false ui_overlap)");
+                  "new-game default HUD accent bar and text do not overlap (0 false ui_overlap)");
 
             // Two tapes differing ONLY in an unhashed struct field (action 99 writes page0_pad; self-reported
-            // state_hash_64 stays identical, yet U11 raw save_state byte comparison MUST detect divergence!)
+            // state_hash_64 stays identical, yet raw save_state byte comparison MUST detect divergence!)
             const fs::path tA = tmpDir / "u11_unhashed_a.aei3";
             const fs::path tB = tmpDir / "u11_unhashed_b.aei3";
             const auto recA = runCmd({reifyExe, "play", "--game", gameSo, "--headless-window", "--ticks", "3",
                                       "--seed", "20261229", "--inject-cmd", "1:99:111", "--record", tA.string()});
             const auto recB = runCmd({reifyExe, "play", "--game", gameSo, "--headless-window", "--ticks", "3",
                                       "--seed", "20261229", "--inject-cmd", "1:99:222", "--record", tB.string()});
-            check(recA.exit_code == 0 && recB.exit_code == 0, "U11: Recorded unhashed-field tapes A & B");
+            check(recA.exit_code == 0 && recB.exit_code == 0, "Recorded unhashed-field tapes A & B");
             const auto dRes = runCmd({
                 reifyExe, "diff", "--game", gameSo,
                 "--tape-a", tA.string(), "--tape-b", tB.string(),
                 "--ticks", "3", "--seed", "20261229"
             });
-            check(dRes.exit_code == 0, "U11: reify diff exits 0");
+            check(dRes.exit_code == 0, "reify diff exits 0");
             const ae::Json dj = ae::Json::parse(dRes.stdout_str);
             check(!dj.at("identical").asBool() &&
                   dRes.stdout_str.find("state_bytes") != std::string::npos,
-                  "U11: reify diff catches unhashed save_state byte divergence via state_bytes (identical=false)");
+                  "reify diff catches unhashed save_state byte divergence via state_bytes (identical=false)");
             masterHash = mixHash(masterHash, 0x0B0B0001ULL);
         }
 
-        // [U12] `reify prove` rc=1 on VIOLATED & `reify query-causal` ranks stamina above pos_y
+        // `reify prove` rc=1 on VIOLATED & `reify query-causal` ranks stamina above pos_y
         {
             const auto prSafe = runCmd({reifyExe, "prove", "--model", "jump_landing_safe"});
             const auto prViol = runCmd({reifyExe, "prove", "--model", "jump_landing_corner_defect"});
             check(prSafe.exit_code == 0 && prViol.exit_code == 1,
-                  "U12: reify prove exits 0 on PROVED and 1 on VIOLATED");
+                  "reify prove exits 0 on PROVED and 1 on VIOLATED");
             const auto qcRes = runCmd({reifyExe, "query-causal", "--demo-multiverse",
                                        "--universes", "128", "--ticks", "128"});
-            check(qcRes.exit_code == 0, "U12: reify query-causal --demo-multiverse exits 0");
+            check(qcRes.exit_code == 0, "reify query-causal --demo-multiverse exits 0");
             const ae::Json qcj = ae::Json::parse(qcRes.stdout_str);
             const auto& rk = qcj.at("sensitivity_ranking").at("ranking").asArray();
             int rStam = -1, rPosY = -1;
@@ -1152,23 +1152,23 @@ int main(int argc, char** argv) {
                 if (rk[i].at("column_name").asString() == "pos_y")   rPosY = static_cast<int>(i);
             }
             check(rStam >= 0 && rPosY >= 0 && rStam < rPosY,
-                  "U12: query-causal deconfounded ranking places stamina above pos_y");
+                  "query-causal deconfounded ranking places stamina above pos_y");
             masterHash = mixHash(masterHash, 0x0C0C0001ULL);
         }
 
-        // [U13] `reify why-invisible` works on BOTH Linux Vulkan AND macOS Metal!
+        // `reify why-invisible` works on BOTH Linux Vulkan AND macOS Metal!
         if (liveGpuObserved) {
             const auto wiRes = runCmd({
                 reifyExe, "why-invisible", "--game", gameSo, "--assets", manPath.string(),
                 "--target", "entity:101", "--tick", "2", "--width", "320", "--height", "180"
             });
-            check(wiRes.exit_code == 0, "U13: reify why-invisible exits 0 on active GPU backend");
+            check(wiRes.exit_code == 0, "reify why-invisible exits 0 on active GPU backend");
             if (wiRes.exit_code == 0) {
                 const ae::Json wij = ae::Json::parse(wiRes.stdout_str);
                 check(wij.at("schema").asString() == "reify.why_missing/1" &&
                       wij.at("visible").asBool() == true &&
                       wij.at("visible_pixels").asInt() > 0,
-                      "U13: reify why-invisible reports visible=true with >0 visible_pixels for entity:101");
+                      "reify why-invisible reports visible=true with >0 visible_pixels for entity:101");
             }
             masterHash = mixHash(masterHash, 0x0D0D0001ULL);
         }

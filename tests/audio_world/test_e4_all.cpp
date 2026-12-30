@@ -67,7 +67,7 @@ int main() {
         check(c3.passed, "16-hit Footstep correlation < 0.5 (got " + std::to_string(c3.maxPairwiseCorr) + ")");
     }
 
-    // 3. P0-08: Verify exact 64-bit event scheduling beyond 524,288 samples (tick=823 -> sample 658,400 + 144 = 658,544!)
+    // 3. Verify exact 64-bit event scheduling beyond 524,288 samples (tick=823 -> sample 658,400 + 144 = 658,544!)
     {
         RealtimeMixer base(2026122702ULL, 0);
         RealtimeMixer test(2026122702ULL, 0);
@@ -77,7 +77,7 @@ int main() {
         uint64_t req = test.tickToSample(823); // 658,400 (> 524,288!)
         std::vector<float> pulse(1, 0.25f);
         auto st = test.scheduleSfxBufferAt(req, pulse, {2.0f, 1.3f, 2.0f}, 0.34f, false);
-        check(st == ScheduleStatus::Ok, "P0-08: Scheduled event at tick=823 (sample 658,400 > 524,288)");
+        check(st == ScheduleStatus::Ok, "Scheduled event at tick=823 (sample 658,400 > 524,288)");
 
         int64_t firstDiff = -1;
         float bL[kBlockFrames], bR[kBlockFrames], tL[kBlockFrames], tR[kBlockFrames];
@@ -94,15 +94,15 @@ int main() {
             }
         }
         check(firstDiff == static_cast<int64_t>(req + RealtimeMixer::kLimiterLookahead),
-              "P0-08: tick=823 first_diff == 658,544 exact (got " + std::to_string(firstDiff) + ")");
+              "tick=823 first_diff == 658,544 exact (got " + std::to_string(firstDiff) + ")");
 
         // Rejection policies
         std::vector<float> okBuf(16, 0.1f);
         check(test.scheduleSfxBufferAt(100, okBuf, {0, 0, 0}, 0.2f, false) == ScheduleStatus::RejectedPastTimestamp,
-              "P0-08: Past timestamp explicitly rejected");
+              "Past timestamp explicitly rejected");
         test.setMaxEventDurationSamples(10);
         check(test.scheduleSfxBufferAt(test.cursorSample() + 100, okBuf, {0, 0, 0}, 0.2f, false) == ScheduleStatus::RejectedTooLong,
-              "P0-08: Over-long tail explicitly rejected");
+              "Over-long tail explicitly rejected");
     }
 
     // 4. Verify 32-voice + Procedural Music 2-run bit-exact SHA-256 & < 200 us (timing relaxed under ASan/TSan instrumentation)
@@ -129,7 +129,7 @@ int main() {
         }
     }
 
-    // 5. P0-09 & P1-07: Real-payload .aepak v5 (0% XorShift), 4-case corrupt rejection, & disk-only streaming + TSan safety
+    // 5. Real-payload .aepak v5 (0% XorShift), 4-case corrupt rejection, & disk-only streaming + TSan safety
     {
         auto w1 = generateAndVerifyWorld100(WorldGenConfig{});
         check(w1.qa.passed, "100-zone 3D World Topology & Camera QA passed");
@@ -151,13 +151,13 @@ int main() {
         // Use smaller terrain res (33x33) in unit test for fast ASan/TSan execution!
         auto pak = buildAepakFile(w1, tmpPak, 33, 16);
         check(pak.ok && pak.xorshiftFillBytes == 0 && pak.realPayloadPct > 95.0,
-              "P1-07: Built 0% XorShift real-payload .aepak v5 (" + std::to_string(pak.totalMiB) + " MiB)");
+              "Built 0% XorShift real-payload .aepak v5 (" + std::to_string(pak.totalMiB) + " MiB)");
 
-        // P1-07: Re-build identical .aepak v5 into a second file and verify 100% byte-for-byte & SHA-256 identity (0 tail padding!)
+        // Re-build identical .aepak v5 into a second file and verify 100% byte-for-byte & SHA-256 identity (0 tail padding!)
         std::string tmpPak2 = (tmpDir / "ae_test_w2_v5_repeat.aepak").string();
         auto pak2 = buildAepakFile(w1, tmpPak2, 33, 16);
         check(pak2.ok && pak2.totalFileBytes == pak.totalFileBytes && pak2.tocHash == pak.tocHash,
-              "P1-07: Double-write .aepak v5 size & TOC hash 100% identical (" + pak.tocHash + ")");
+              "Double-write .aepak v5 size & TOC hash 100% identical (" + pak.tocHash + ")");
         {
             std::ifstream f1(tmpPak, std::ios::binary), f2(tmpPak2, std::ios::binary);
             std::vector<uint8_t> b1((std::istreambuf_iterator<char>(f1)), {});
@@ -171,15 +171,15 @@ int main() {
             }
             diffBytes += (b1.size() > b2.size()) ? (b1.size() - b2.size()) : (b2.size() - b1.size());
             check(diffBytes == 0 && h1 == h2 && !b1.empty(),
-                  "P1-07: Double-write .aepak v5 XXH3-64 identical & byte diff == 0 (" + std::to_string(b1.size()) + " bytes)");
+                  "Double-write .aepak v5 XXH3-64 identical & byte diff == 0 (" + std::to_string(b1.size()) + " bytes)");
         }
 
-        // P0-09: All 4 corrupt/truncated chunk rejection tests
+        // All 4 corrupt/truncated chunk rejection tests
         auto corrupt = runCorruptChunkRejectionSuite(tmpPak, (tmpDir / "corrupt").string());
         check(corrupt.allPassed && corrupt.cases.size() == 4,
-              "P0-09: All 4 corrupt/truncated chunk cases rejected with resident==0, counted_bytes==0, failures==1");
+              "All 4 corrupt/truncated chunk cases rejected with resident==0, counted_bytes==0, failures==1");
 
-        // P1-07: Pure disk-only streaming (NO GeneratedWorld passed!) ColdPread vs WarmMmap hash parity
+        // Pure disk-only streaming (NO GeneratedWorld passed!) ColdPread vs WarmMmap hash parity
         StreamingBenchConfig cCold;
         cCold.mode = StreamIoMode::ColdPread;
         cCold.workerThreads = 4;
@@ -206,7 +206,7 @@ int main() {
             rMmap.borderStalls == 0 && rMmap.zonesVisited == rMmap.totalZones &&
             rMmap.totalChunkLoads > 0;
         check(zoneAColdOk && zoneAMmapOk,
-              "P1-07: Zone-A disk-only ColdPread & WarmMmap integrity passed (stalls=" +
+              "Zone-A disk-only ColdPread & WarmMmap integrity passed (stalls=" +
                   std::to_string(rCold.borderStalls) + "/" + std::to_string(rMmap.borderStalls) +
                   ", peakMiB=" + std::to_string(rCold.peakResidentMiB) + "/" +
                   std::to_string(rMmap.peakResidentMiB) +
@@ -219,15 +219,15 @@ int main() {
                   "ms max=" + std::to_string(rMmap.frameHitchMaxMs) + "ms])");
         check(rCold.totalSpatialQueriesFromDisk > 0 && rCold.totalColliderQueriesFromDisk > 0 &&
                   rCold.totalNavPolyQueriesFromDisk > 0,
-              "P1-07: Active spatial, collider BVH, and navmesh queries executed strictly from disk-decoded chunks");
+              "Active spatial, collider BVH, and navmesh queries executed strictly from disk-decoded chunks");
         check(rCold.deterministicSimHash == rMmap.deterministicSimHash,
-              "P1-07: ColdPread vs WarmMmap disk-decoded simHash 100% identical");
+              "ColdPread vs WarmMmap disk-decoded simHash 100% identical");
 
-        // Rapid concurrent start/teardown race test (specifically stresses P0-09 worker join -> munmap -> close(fd) under TSan!)
+        // Rapid concurrent start/teardown race test (specifically stresses worker join -> munmap -> close(fd) under TSan!)
         AepakHeader hdr;
         std::vector<AepakZoneTocEntry> toc;
         std::string err;
-        check(readAepakIndex(tmpPak, hdr, toc, err), "P0-09: Re-read index for rapid teardown TSan stress");
+        check(readAepakIndex(tmpPak, hdr, toc, err), "Re-read index for rapid teardown TSan stress");
         for (int iter = 0; iter < 8; ++iter) {
             RealDiskAsyncStreamer st(tmpPak, hdr, toc,
                                      (iter & 1) ? StreamIoMode::ColdMmap : StreamIoMode::ColdPread,
@@ -235,7 +235,7 @@ int main() {
             for (uint16_t z = 0; z < 16; ++z) st.requestZone(z, 0);
             // Immediately destroy while workers are mid-I/O & mid-decode! Must NEVER race or use-after-close!
         }
-        check(true, "P0-09: Rapid mid-flight streamer teardown completed safely");
+        check(true, "Rapid mid-flight streamer teardown completed safely");
 
         std::error_code rm_ec;
         std::filesystem::remove_all(tmpDir, rm_ec);

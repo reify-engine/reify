@@ -163,7 +163,7 @@ jobs:
           EMPTY_HOME="$(mktemp -d)"
           HOME="${EMPTY_HOME}" ctest --test-dir build-clang-asan --output-on-failure --label-exclude gpu
 
-      - name: Verify P1-3 sanitizer SDK install guard fails closed
+      - name: Verify sanitizer SDK install guard fails closed
         run: |
           sdk="$RUNNER_TEMP/blocked-san-sdk"
           if cmake --install build-clang-asan --prefix "$sdk" > guard.log 2>&1; then
@@ -172,7 +172,7 @@ jobs:
           fi
           grep -F "Refusing to install sanitizer-instrumented" guard.log
           test ! -d "$sdk" || test -z "$(find "$sdk" -type f -print -quit)"
-          echo "[PASS] P1-3 guard refused sanitizer-instrumented SDK install with 0 files installed."
+          echo "[PASS] guard refused sanitizer-instrumented SDK install with 0 files installed."
 
   # ---------------------------------------------------------------------------
   # 3. Linux x86_64 GCC 13 Release (-Werror, -ffp-contract=off) + Hash Manifest

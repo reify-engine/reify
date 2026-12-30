@@ -728,7 +728,7 @@ uint64_t testCompatFacadeAndZeroAllocs() {
     h = hashCanonicalVec3(h, r4.linearOffsetM);
     h = mixU64(h, r5);
 
-    // 6C. [Astra P1-7] XPBDSurfaceSheet::reset() followed immediately by dt == 0 / < 0 / NaN must NOT corrupt state with 0/0 NaN!
+    // 6C. XPBDSurfaceSheet::reset() followed immediately by dt == 0 / < 0 / NaN must NOT corrupt state with 0/0 NaN!
     {
         const RigTopology64 rig = RigTopology64::biped32(1.0f);
         Pose64 bindPose{};
@@ -764,7 +764,7 @@ uint64_t testCompatFacadeAndZeroAllocs() {
                 allFiniteAndUnchanged = false;
             }
         }
-        check(allFiniteAndUnchanged, "P1-7: XPBDSurfaceSheet::step(dt<=0/NaN) after reset() must keep state bit-exact & finite");
+        check(allFiniteAndUnchanged, "XPBDSurfaceSheet::step(dt<=0/NaN) after reset() must keep state bit-exact & finite");
 
         // Subsequent valid positive dt step must still integrate cleanly with 0 NaNs
         sheet.step(wp, kDt, kDt, 0.0f);

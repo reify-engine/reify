@@ -546,7 +546,7 @@ void testDeadlineAnalyzer(const std::string& game_so) {
                 "authoritative_state must diverge at tick 5, got " + std::to_string(pr.channels[0].first_diff_sample));
     }
 
-    // 2e. [Astra P1-1] Tied minimum L_safe channel-order invariance (symmetric AND on wcet_proved!)
+    // 2e. Tied minimum L_safe channel-order invariance (symmetric AND on wcet_proved!)
     {
         ChannelTimingConfig ch_z{};
         ch_z.port_id               = 1u;
@@ -573,18 +573,18 @@ void testDeadlineAnalyzer(const std::string& game_so) {
 
         const DeadlineAnalysisResult r_za = DeadlineAnalyzer::analyzeStreams({sz, sa});
         const DeadlineAnalysisResult r_az = DeadlineAnalyzer::analyzeStreams({sa, sz});
-        require(r_za.ok && r_az.ok, "P1-1 tied-channel analysis must succeed");
-        require(r_za.l_safe_ns == 28000000 && r_az.l_safe_ns == 28000000, "P1-1 L_safe must match");
+        require(r_za.ok && r_az.ok, "tied-channel analysis must succeed");
+        require(r_za.l_safe_ns == 28000000 && r_az.l_safe_ns == 28000000, "L_safe must match");
         require(!r_za.all_bottleneck_wcet_proved && !r_az.all_bottleneck_wcet_proved,
-                "P1-1: if ANY tied bottleneck channel lacks WCET proof, overall must be unproved regardless of order");
+                "if ANY tied bottleneck channel lacks WCET proof, overall must be unproved regardless of order");
         require(r_za.l_safe_status == "unverified_wcet" && r_az.l_safe_status == "unverified_wcet",
-                "P1-1: l_safe_status must be unverified_wcet in both orders");
+                "l_safe_status must be unverified_wcet in both orders");
         require(r_za.dominant_bottleneck_safe_channel == r_az.dominant_bottleneck_safe_channel &&
                 r_za.dominant_bottleneck_safe_channel == "a_proved",
-                "P1-1: dominant bottleneck tie-break must be deterministic and order-independent");
+                "dominant bottleneck tie-break must be deterministic and order-independent");
     }
 
-    // 2f. [Astra P1-2] 0/1 paused timescale & host speed-change event fidelity in DeadlineAnalyzer
+    // 2f. 0/1 paused timescale & host speed-change event fidelity in DeadlineAnalyzer
     {
         GamePlugin plugin;
         plugin.load(game_so);
@@ -607,7 +607,7 @@ void testDeadlineAnalyzer(const std::string& game_so) {
         popts.max_ticks = 8u;
         const DeadlineAnalysisResult pr_paused = DeadlineAnalyzer::analyzePluginTapes(plugin, paused_a, paused_b, popts);
         require(pr_paused.ok && !pr_paused.has_divergence,
-                "P1-2: 0/1 paused tape must halt cleanly without fabricating 1/1 ticks");
+                "0/1 paused tape must halt cleanly without fabricating 1/1 ticks");
 
         // (ii) Tape starting paused 0/1 with host-control resume event (1/1 at tick 0) must advance & diverge!
         InputTapeV3Data resume_a = paused_a;
@@ -624,7 +624,7 @@ void testDeadlineAnalyzer(const std::string& game_so) {
         const DeadlineAnalysisResult pr_resumed = DeadlineAnalyzer::analyzePluginTapes(plugin, resume_a, resume_b, popts);
         require(pr_resumed.ok && pr_resumed.has_divergence &&
                 pr_resumed.channels[0].first_diff_sample == 3ULL,
-                "P1-2: host-control speed event (0/1 -> 1/1) must be honored, not dropped");
+                "host-control speed event (0/1 -> 1/1) must be honored, not dropped");
     }
 
     std::cout << "  PASS: PhaseSocketBinding 69 vs 86 (+17 samples), audio bottleneck, and game_v3_full verified.\n";
@@ -815,7 +815,7 @@ void testObligationsVerifier(const std::string& game_so) {
         require(vr.four_run_mode && vr.matched_count == 1ULL, "must match in 4-run mode");
         require(vr.minimal_verification_set.all_obligations_covered, "set cover must cover all obligations");
 
-        // 3f. [Astra P1-3] Both `keep` runs failing must NEVER falsely return Matched!
+        // 3f. Both `keep` runs failing must NEVER falsely return Matched!
         {
             ObligationPairSpec bad_pair = pair;
             bad_pair.pair_id = "v3_keep_exec_failure";
@@ -833,15 +833,15 @@ void testObligationsVerifier(const std::string& game_so) {
 
             const ObligationsVerifyResult vr_fail = ObligationsVerifier::verifyPlugins(
                 plugin, &plugin, {bad_pair}, {idle});
-            require(!vr_fail.ok, "P1-3: keep execution failure must produce ok=false");
+            require(!vr_fail.ok, "keep execution failure must produce ok=false");
             require(vr_fail.matched_count == 0ULL && vr_fail.unreachable_count == 1ULL,
-                    "P1-3: failed keep runs must NOT silently pass as Matched");
+                    "failed keep runs must NOT silently pass as Matched");
             require(vr_fail.pairs[0].verdict == ObligationVerdict::Unreachable &&
                     !vr_fail.pairs[0].unreachable_reason.empty(),
-                    "P1-3: failed keep runs must report Unreachable with explicit reason");
+                    "failed keep runs must report Unreachable with explicit reason");
         }
 
-        // 3g. [Astra P1-4] separate.enabled=false and enforce_old_separation policy options honored!
+        // 3g. separate.enabled=false and enforce_old_separation policy options honored!
         {
             // (i) separate.enabled = false with identical keep must pass as Matched (NOT LostDistinction)
             ObligationPairSpec keep_only = pair;
@@ -850,11 +850,11 @@ void testObligationsVerifier(const std::string& game_so) {
             const ObligationsVerifyResult vr_ko = ObligationsVerifier::verifyPlugins(
                 plugin, &plugin, {keep_only}, {idle});
             require(vr_ko.ok && vr_ko.matched_count == 1ULL && vr_ko.lost_distinction_count == 0ULL,
-                    "P1-4: pair with separate.enabled=false must pass as Matched when keep passes");
+                    "pair with separate.enabled=false must pass as Matched when keep passes");
             require(!vr_ko.pairs[0].separate_checked && vr_ko.pairs[0].separate_ok,
-                    "P1-4: separate_checked must be false and separate_ok true when separate disabled");
+                    "separate_checked must be false and separate_ok true when separate disabled");
             require(vr_ko.minimal_verification_set.all_obligations_covered,
-                    "P1-4: greedy set-cover must skip pairs with separate disabled");
+                    "greedy set-cover must skip pairs with separate disabled");
 
             // (ii) enforce_old_separation in 4-run mode when new separates but old does NOT
             CanonicalPairObservation obs{};
@@ -874,12 +874,12 @@ void testObligationsVerifier(const std::string& game_so) {
             const ObligationsVerifyResult r_strict = ObligationsVerifier::verifyCanonicalObservations(
                 {obs}, {{"question_witness", 4ULL}}, true);
             require(r_lenient.ok && r_lenient.pairs[0].verdict == ObligationVerdict::Matched,
-                    "P1-4: enforce_old_separation=false allows new-only separation");
+                    "enforce_old_separation=false allows new-only separation");
             require(!r_strict.ok && r_strict.pairs[0].verdict == ObligationVerdict::LostDistinction,
-                    "P1-4: enforce_old_separation=true must reject pair where old fails to separate");
+                    "enforce_old_separation=true must reject pair where old fails to separate");
         }
 
-        // 3h. [Astra P1-2] 0/1 paused history tape in ObligationsVerifier halts cleanly
+        // 3h. 0/1 paused history tape in ObligationsVerifier halts cleanly
         {
             ObligationPairSpec paused_pair = pair;
             paused_pair.pair_id                    = "v3_paused_history";
@@ -891,7 +891,7 @@ void testObligationsVerifier(const std::string& game_so) {
             const ObligationsVerifyResult vr_p = ObligationsVerifier::verifyPlugins(
                 plugin, nullptr, {paused_pair}, {idle});
             require(!vr_p.ok && vr_p.lost_distinction_count == 1ULL,
-                    "P1-2: 0/1 paused history must not fabricate 1/1 ticks in ObligationsVerifier");
+                    "0/1 paused history must not fabricate 1/1 ticks in ObligationsVerifier");
         }
     }
 

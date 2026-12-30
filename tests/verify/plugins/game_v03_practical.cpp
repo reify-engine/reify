@@ -236,7 +236,7 @@ int pg_step(void* state_buf,
         } else if (ev.action == kActionSetSecretSeed) {
             s->room_b_secret_trap_seed = static_cast<uint64_t>(ev.v[0]);
         } else if (ev.action == 99u) {
-            // Deliberately writes an unhashed field (outside computeFullHash) to verify U11 raw save_state diffing.
+            // Deliberately writes an unhashed field (outside computeFullHash) to verify raw save_state diffing.
             const uint64_t uv = static_cast<uint64_t>(ev.v[0]);
             std::memcpy(s->page0_pad, &uv, sizeof(uv));
         }

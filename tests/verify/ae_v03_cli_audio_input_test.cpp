@@ -550,7 +550,7 @@ int main(int argc, char** argv) {
 
             ae::Json bdl = ae::Json::object();
             bdl["version"]           = "ae.bundle/3";
-            bdl["game_id"]           = "game_v03_astra37_probe";
+            bdl["game_id"]           = "game_v03_soundness_probe";
             bdl["run_id"]            = "empty_hud_test";
             bdl["abi_version"]       = 3;
             bdl["abi_layout_hash"]   = hexU64(ae_abi_v3_compute_layout_hash());

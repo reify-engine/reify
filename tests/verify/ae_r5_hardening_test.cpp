@@ -718,7 +718,7 @@ int main(int argc, char** argv) {
             std::cout << "[PASS #1b] 7-tick-loss migrate mutant + forged evidence REJECTED (exit 1, 0 receipts, 10->3)\n";
         }
 
-        // #1c (Astra P0-2 LSS1): Foreign game_id in LSS1 legacy_save -> exit 1, save_migrate.game_id_mismatch, 0 receipts
+        // #1c (LSS1): Foreign game_id in LSS1 legacy_save -> exit 1, save_migrate.game_id_mismatch, 0 receipts
         {
             const ae::Json j = runGateBundle("save_migrate_other_id1", honestSo, false, true, false, false, 1,
                                              30u, 2ULL, "foreign_other_game", true);
@@ -729,7 +729,7 @@ int main(int argc, char** argv) {
             std::cout << "[PASS #1c] Foreign game_id LSS1 save REJECTED (exit 1, 0 receipts)\n";
         }
 
-        // #1d (Astra P0-2 LSS2): Foreign game_id & game_id_hash in LSS2 legacy_save -> exit 1, save_migrate.game_id_mismatch, 0 receipts
+        // #1d (LSS2): Foreign game_id & game_id_hash in LSS2 legacy_save -> exit 1, save_migrate.game_id_mismatch, 0 receipts
         {
             const ae::Json j = runGateBundle("save_migrate_other_id2", honestSo, false, true, false, false, 1,
                                              30u, 2ULL, "foreign_other_game", false);
@@ -740,7 +740,7 @@ int main(int argc, char** argv) {
             std::cout << "[PASS #1d] Foreign game_id LSS2 save REJECTED (exit 1, 0 receipts)\n";
         }
 
-        // #1e (Astra P0-3 prefix_19 / drift_noref): 20-tick legacy_save with 19-tick tape & NO reference_save -> fail-closed exit 1, 0 receipts
+        // #1e (prefix_19 / drift_noref): 20-tick legacy_save with 19-tick tape & NO reference_save -> fail-closed exit 1, 0 receipts
         {
             const ae::Json j = runGateBundle("save_migrate_short_tape_noref", honestSo, false, true, false, false, 1,
                                              19u, 20ULL, "r5_hardening_game", false);
@@ -752,7 +752,7 @@ int main(int argc, char** argv) {
             std::cout << "[PASS #1e] Short-tape no-reference_save REJECTED fail-closed (exit 1, 0 receipts)\n";
         }
 
-        // #1f (Astra R2 P1-1): Missing game_id ("" + hash 0) LSS1/LSS2 rejected identically by BOTH G_SAVE_MIGRATE & StepperV3,
+        // #1f Missing game_id ("" + hash 0) LSS1/LSS2 rejected identically by BOTH G_SAVE_MIGRATE & StepperV3,
         // while valid hash-only ("" + valid hash) is accepted by BOTH!
         {
             const ae::Json j1 = runGateBundle("save_migrate_empty_id_lss1", honestSo, false, true, false, false, 1,
@@ -786,10 +786,10 @@ int main(int argc, char** argv) {
             const auto rh = stepper.loadSaveAtomic(hashOnly.data(), hashOnly.size(), "hash_only_lss2");
             require(rh.ok, "StepperV3 must accept valid hash-only LSS2: " + rh.message);
 #endif
-            std::cout << "[PASS #1f] P1-1 StepperV3 <-> G_SAVE_MIGRATE parity verified (empty-id rejected, hash-only accepted)\n";
+            std::cout << "[PASS #1f] StepperV3 <-> G_SAVE_MIGRATE parity verified (empty-id rejected, hash-only accepted)\n";
         }
 
-        // #1g (Astra R2 P2-3): Valid legacy_save + foreign reference_save -> observed reports reference_save ID & mismatch_source="reference_save"
+        // #1g Valid legacy_save + foreign reference_save -> observed reports reference_save ID & mismatch_source="reference_save"
         {
             const auto foreignRef = makeValidV1SaveContainer(20261227ULL, 2ULL, 4, 3000, 0ULL, 0ULL,
                                                              "ref_foreign_game", false, false, false);

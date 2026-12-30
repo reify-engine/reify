@@ -1,5 +1,5 @@
 // tests/verify/plugins/game_v03_30hz_probe.cpp
-// 30Hz / 48kHz (1600 frames/tick) ABI v3 plugin for Astra #31 verification.
+// 30Hz / 48kHz (1600 frames/tick) ABI v3 plugin for 30Hz/48kHz audio verification.
 
 #include "ae/abi_v3.h"
 #include "ae/core/hash.hpp"

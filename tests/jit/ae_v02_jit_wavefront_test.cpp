@@ -472,7 +472,7 @@ void testSpecialFpBoundariesAndMxcsr() {
                              ae::core::xxh3_64(sl_wave.data(), sizeof(sl_wave), 0x53504543534C3031ULL);
     std::printf("  SPECIAL_FP_HASH=%s\n", hex64(special_hash).c_str());
 
-    // [Astra P0-3] Cross-ISA NaN sign/payload canonicalization WITHOUT explicit CANON_FP:
+    // Cross-ISA NaN sign/payload canonicalization WITHOUT explicit CANON_FP:
     // 0.0f / 0.0f, Inf - Inf, 0.0f * Inf, sqrt(-1.0f), and negative payload NaN (0xFFDEAD01)
     // must ALL produce exact 0x7FC00000u across Interpreter, PortableSimd, NativeScalar, and NativeWave!
     {
@@ -502,9 +502,9 @@ void testSpecialFpBoundariesAndMxcsr() {
         nkb.store_f32(56u, r_maxnan);
 
         AeIrProgram nprog = nkb.build();
-        CHECK(!nkb.hasError() && verifyProgram(nprog).ok(), "P0-3 NaN-canon program must verify OK");
+        CHECK(!nkb.hasError() && verifyProgram(nprog).ok(), "NaN-canon program must verify OK");
         CompiledBatch nbatch;
-        CHECK(nbatch.compile({nprog}), "P0-3 NaN-canon compile must succeed");
+        CHECK(nbatch.compile({nprog}), "NaN-canon compile must succeed");
 
         std::array<std::array<u32, 16u>, kW> nan_init{};
         for (u32 u = 0u; u < kW; ++u) {
@@ -557,10 +557,10 @@ void testSpecialFpBoundariesAndMxcsr() {
 
         for (u32 u = 0u; u < kW; ++u) {
             for (u32 slot = 8u; slot <= 14u; ++slot) {
-                CHECK(ni[u][slot] == kCanonicalQNaNBits, "P0-3 Interpreter raw NaN op must produce exact 0x7FC00000");
-                CHECK(np[u][slot] == kCanonicalQNaNBits, "P0-3 PortableSimd raw NaN op must produce exact 0x7FC00000");
-                CHECK(ns[u][slot] == kCanonicalQNaNBits, "P0-3 NativeScalar raw NaN op must produce exact 0x7FC00000");
-                CHECK(nw[u][slot] == kCanonicalQNaNBits, "P0-3 NativeWave raw NaN op must produce exact 0x7FC00000");
+                CHECK(ni[u][slot] == kCanonicalQNaNBits, "Interpreter raw NaN op must produce exact 0x7FC00000");
+                CHECK(np[u][slot] == kCanonicalQNaNBits, "PortableSimd raw NaN op must produce exact 0x7FC00000");
+                CHECK(ns[u][slot] == kCanonicalQNaNBits, "NativeScalar raw NaN op must produce exact 0x7FC00000");
+                CHECK(nw[u][slot] == kCanonicalQNaNBits, "NativeWave raw NaN op must produce exact 0x7FC00000");
             }
         }
         const u64 nan_canon_hash = ae::core::xxh3_64(nw.data(), sizeof(nw), 0x4E414E43414E3033ULL);
@@ -769,28 +769,28 @@ void testArm64AndX86EncodingInvariants() {
         CHECK(saw_vstmxcsr && saw_vldmxcsr, "x86_64 stream must emit vstmxcsr & vldmxcsr");
     }
 
-    // [Astra P1-11] JitWriteProtectScope RAII guard restores W^X execute protection on early abort!
+    // JitWriteProtectScope RAII guard restores W^X execute protection on early abort!
     {
         JitCodeSlab slab;
-        CHECK(slab.allocate(4096u), "P1-11: JitCodeSlab allocate(4096) must succeed");
-        CHECK(!slab.isWritable(), "P1-11: freshly allocated slab must NOT leave thread writable");
+        CHECK(slab.allocate(4096u), "JitCodeSlab allocate(4096) must succeed");
+        CHECK(!slab.isWritable(), "freshly allocated slab must NOT leave thread writable");
         {
             JitWriteProtectScope wp(slab);
-            CHECK(wp.isWritable() && slab.isWritable(), "P1-11: JitWriteProtectScope must enable write mode");
+            CHECK(wp.isWritable() && slab.isWritable(), "JitWriteProtectScope must enable write mode");
             // Simulate emission error / early scope exit WITHOUT calling finalizeExecutable()!
         }
-        CHECK(!slab.isWritable(), "P1-11: JitWriteProtectScope destructor must restore execute protection on abort");
+        CHECK(!slab.isWritable(), "JitWriteProtectScope destructor must restore execute protection on abort");
 
         // Immediately compile and run a live native JIT kernel on this thread to prove MAP_JIT W^X state is clean!
         KernelBuilder post_kb(16u, 1u);
         auto a = post_kb.load_f32(0u);
         post_kb.store_f32(0u, a + post_kb.const_f32(1.0f));
         CompiledBatch post_batch;
-        CHECK(post_batch.compile({post_kb.build()}), "P1-11: subsequent JIT compile after aborted scope must succeed");
+        CHECK(post_batch.compile({post_kb.build()}), "subsequent JIT compile after aborted scope must succeed");
         f32 st[4] = {41.0f, 0.0f, 0.0f, 0.0f};
         f32 sl[1] = {1e30f};
         post_batch[0].runScalar(st, sl, 1u, ExecBackend::NativeScalar);
-        CHECK(st[0] == 42.0f, "P1-11: native JIT execution after aborted write scope must work without SIGBUS");
+        CHECK(st[0] == 42.0f, "native JIT execution after aborted write scope must work without SIGBUS");
     }
 }
 
@@ -873,10 +873,10 @@ void testMultiverseCli(const char* reify_exe) {
         const std::string jbin_s = read_all(out_bin_synth);
         CHECK(jbin.find("\"num_variants\": 2") != std::string::npos, "CLI --batch-bin ran 2 variants");
         CHECK(extract_json_str(jbin, "aggregate_state_hash") != extract_json_str(jbin_s, "aggregate_state_hash"),
-              "P1-10: --batch-bin default zero-init must differ from --synthetic-bench seeded state");
+              "--batch-bin default zero-init must differ from --synthetic-bench seeded state");
     }
 
-    // (c) Declarative JSON IR spec mode + [Astra P1-10] zero-initialized custom IR state (0 genre injection!)
+    // (c) Declarative JSON IR spec mode + zero-initialized custom IR state (0 genre injection!)
     {
         const fs::path zero_spec_file = tmp_dir / "zero_init_spec.json";
         const fs::path out_zero_spc   = tmp_dir / "out_zero_spec.json";
@@ -908,7 +908,7 @@ void testMultiverseCli(const char* reify_exe) {
         zf.close();
         const std::string cmd_z = std::string("\"") + reify_exe +
             "\" multiverse --spec \"" + zero_spec_file.string() + "\" --out \"" + out_zero_spc.string() + "\" > /dev/null";
-        CHECK(run_cmd(cmd_z) == 0, "P1-10: reify multiverse --spec (zero-init 32B) exit 0");
+        CHECK(run_cmd(cmd_z) == 0, "reify multiverse --spec (zero-init 32B) exit 0");
         const std::string jz = read_all(out_zero_spc);
 
         // Compute expected exact aggregate_state_hash for 1 variant x 4 universes of all-zero 32B state
@@ -921,7 +921,7 @@ void testMultiverseCli(const char* reify_exe) {
         const u64 expected_agg = ae::core::xxh3_64(&sh, sizeof(sh), 0x4D554C5449535431ULL);
         const std::string got_agg = extract_json_str(jz, "aggregate_state_hash");
         CHECK(got_agg == hex64(expected_agg),
-              "P1-10: custom --spec without initial_state must stay 100% zero-initialized (no hp/stamina injection!)");
+              "custom --spec without initial_state must stay 100% zero-initialized (no hp/stamina injection!)");
     }
 
     // (d) Declarative JSON IR spec mode with explicit initial_state

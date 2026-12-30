@@ -1,5 +1,5 @@
-// tests/verify/ae_v03_astra37_remediation_test.cpp
-// Exhaustive CTest verifying all 37 root-cause counterexamples (#01..#37) from STAGE2_V03_ASTRA_AUDIT.md.
+// tests/verify/ae_v03_soundness_remediation_test.cpp
+// Exhaustive CTest verifying all 37 root-cause counterexamples (#01..#37) from the v0.3.0 soundness audit.
 
 #include "ae/abi_v3.h"
 #include "ae/anim/viscera.hpp"
@@ -132,7 +132,7 @@ void writeSimpleTape(const fs::path& p, uint64_t seed, uint32_t ticks, const std
     tape.header.event_count = static_cast<uint32_t>(evs.size());
     tape.header.speed_num   = 1u;
     tape.header.speed_den   = 1u;
-    std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "game_v03_astra37_probe");
+    std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "game_v03_soundness_probe");
     tape.events = evs;
     tape.write(p.string());
 }
@@ -141,7 +141,7 @@ void writeSimpleTape(const fs::path& p, uint64_t seed, uint32_t ticks, const std
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        std::fprintf(stderr, "Usage: %s <reify> <game_v03_practical> <game_v03_astra37_probe> <game_v03_30hz_probe>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <reify> <game_v03_practical> <game_v03_soundness_probe> <game_v03_30hz_probe>\n", argv[0]);
         return 2;
     }
     const std::string reifyExe   = argv[1];
@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
     const std::string probeSo    = argv[3];
     const std::string probe30So  = argv[4];
 
-    const fs::path tmpDir = fs::temp_directory_path() / "ae_v03_astra37_remediation_tmp";
+    const fs::path tmpDir = fs::temp_directory_path() / "ae_v03_soundness_remediation_tmp";
     std::error_code ec;
     fs::remove_all(tmpDir, ec);
     fs::create_directories(tmpDir);
@@ -840,7 +840,7 @@ int main(int argc, char** argv) {
     }
 
     fs::remove_all(tmpDir, ec);
-    std::printf("ASTRA37_REMEDIATION_HASH=0x%016llx\n", static_cast<unsigned long long>(g_seal));
-    std::printf("ASTRA37_CHECKS_PASSED=%d FAILED=%d\n", g_pass, g_fail);
+    std::printf("SOUNDNESS_REMEDIATION_HASH=0x%016llx\n", static_cast<unsigned long long>(g_seal));
+    std::printf("SOUNDNESS_CHECKS_PASSED=%d FAILED=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

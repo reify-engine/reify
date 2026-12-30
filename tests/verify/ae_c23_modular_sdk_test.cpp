@@ -744,7 +744,7 @@ int main(int argc, char** argv) {
     if (!isSanitizedBuild()) {
         testExternalInstalledSdk(buildDir, cCompiler, cxxCompiler, workDir);
     } else {
-        std::cout << "[INFO] Sanitized build detected (P1-3 install guard active); "
+        std::cout << "[INFO] Sanitized build detected ; "
                   << "in-process & CLI gates 2(plan)/3/4 passed; full external SDK install runs in Release configs.\n";
     }
 

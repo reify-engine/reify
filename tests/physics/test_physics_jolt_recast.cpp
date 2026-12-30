@@ -1,8 +1,8 @@
-// Comprehensive P0-05 verification:
+// Comprehensive verification:
 //   - Jolt v5.7.0 1T == 4T == 8T bit-exact determinism
 //   - desired_vel 1-bit mutation immediately changes compute_layer_a_hash()
 //   - Atomic failure preservation on EVERY mismatch:
-//       1) saved_chars=1 -> target_chars=0 (Astra exact repro!)
+//       1) saved_chars=1 -> target_chars=0 (zero-character target repro)
 //       2) saved_chars=1 -> target_chars=2
 //       3) body topology mismatch
 //       4) truncated snapshot (-1 byte)
@@ -97,7 +97,7 @@ int main() {
     if (!save_1char_ok) all_ok = false;
 
     // -------------------------------------------------------------------------
-    // 3. Astra P0-05 Atomic Failure Preservation Matrix
+    // 3. Snapshot Atomic Failure Preservation Matrix
     // -------------------------------------------------------------------------
     // Case A: saved_chars=1 -> target_chars=0 (strict rejects atomically; default U3 rebuilds 0-bit identically!)
     PhysicsWorld pw_0char;
@@ -159,7 +159,7 @@ int main() {
     const bool reject_flip = (!pw_src.restore_snapshot(snap_flip)) &&
                              (pw_src.compute_layer_a_hash() == h_src_advanced);
 
-    // Astra P0-05 Shape / Dimension / Character Capsule Mismatch Matrix (Cases G, H, I -> total 9/9!)
+    // Snapshot Shape / Dimension / Character Capsule Mismatch Matrix (Cases G, H, I -> total 9/9!)
     // Source world with 1 dynamic box (half-extents 1x1x1, mass 20) + 1 character (r=0.45, hh=0.65)
     PhysicsWorld pw_shape_src;
     (void)pw_shape_src.init({});

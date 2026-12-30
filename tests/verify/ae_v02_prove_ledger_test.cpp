@@ -294,7 +294,7 @@ u64 testBranchAndPruneProver() {
     require(res_proj.verdict == ProofVerdict::PROVED, "projectile_clearance must be PROVED");
     require(res_spr.verdict == ProofVerdict::PROVED, "spring_damper_stability must be PROVED");
 
-    // 2e. [Astra P0-1] IEEE-754 execution rounding error preservation under algebraic cancellation!
+    // 2e. IEEE-754 execution rounding error preservation under algebraic cancellation!
     // On x in [-1, 1], ((x + 1.0) - 1.0) - x algebraically cancels x, yet in IEEE-754 double:
     // at x = 2^-54, (2^-54 + 1.0) rounds to 1.0, giving (1.0 - 1.0) - 2^-54 = -2^-54 != 0.
     {
@@ -306,7 +306,7 @@ u64 testBranchAndPruneProver() {
         const Affine16 ares = ((ax + 1.0) - 1.0) - ax;
         const Interval rng = ares.range();
         require(rng.is_finite() && rng.lo <= exact_eval && rng.hi >= x_ce,
-                "P0-1: affine enclosure for ((x+1)-1)-x must soundly contain IEEE-754 rounding error -2^-54");
+                "affine enclosure for ((x+1)-1)-x must soundly contain IEEE-754 rounding error -2^-54");
 
         ProverBox dom;
         dom.lo = {-1.0};
@@ -321,16 +321,16 @@ u64 testBranchAndPruneProver() {
         const ContinuousProofResult res_cancel = proveContinuousBox(
             ContinuousProofRequest{dom, cons, pt, af, 64u});
         require(res_cancel.verdict != ProofVerdict::PROVED,
-                "P0-1: ((x+1)-1)-x == 0 on [-1,1] must NEVER be falsely PROVED!");
+                "((x+1)-1)-x == 0 on [-1,1] must NEVER be falsely PROVED!");
     }
 
-    // 2f. [Astra P0-2] Out-of-certified-domain sin/cos ([-1e20, 1e20], [1e20, 1e20]) -> UNDETERMINED, 0 UB!
+    // 2f. Out-of-certified-domain sin/cos ([-1e20, 1e20], [1e20, 1e20]) -> UNDETERMINED, 0 UB!
     {
         const Affine16 a_huge_pt  = Affine16::from_interval(1.0e20, 1.0e20, 0u);
         const Affine16 a_huge_box = Affine16::from_interval(-1.0e20, 1.0e20, 0u);
-        require(!affine_sin(a_huge_pt).is_finite(),  "P0-2: affine_sin([1e20, 1e20]) must propagate non-finite");
-        require(!affine_sin(a_huge_box).is_finite(), "P0-2: affine_sin([-1e20, 1e20]) must propagate non-finite");
-        require(!affine_cos(a_huge_pt).is_finite(),  "P0-2: affine_cos([1e20, 1e20]) must propagate non-finite");
+        require(!affine_sin(a_huge_pt).is_finite(),  "affine_sin([1e20, 1e20]) must propagate non-finite");
+        require(!affine_sin(a_huge_box).is_finite(), "affine_sin([-1e20, 1e20]) must propagate non-finite");
+        require(!affine_cos(a_huge_pt).is_finite(),  "affine_cos([1e20, 1e20]) must propagate non-finite");
 
         auto checkTrigUndet = [](f64 lo, f64 hi, const char* tag) {
             ProverBox dom;
@@ -348,7 +348,7 @@ u64 testBranchAndPruneProver() {
             const ContinuousProofResult r = proveContinuousBox(
                 ContinuousProofRequest{dom, cons, pt, af, 64u});
             require(r.verdict == ProofVerdict::UNDETERMINED,
-                    std::string("P0-2: sin(") + tag + ") must honestly return UNDETERMINED without UB");
+                    std::string("sin(") + tag + ") must honestly return UNDETERMINED without UB");
         };
         checkTrigUndet( 1.0e20, 1.0e20, "[1e20, 1e20]");
         checkTrigUndet(-1.0e20, 1.0e20, "[-1e20, 1e20]");
@@ -614,36 +614,36 @@ u64 testSpacetimeLedger(const fs::path& tmp_dir) {
         }
     }
 
-    // 3e. [Astra P1-5] f64 quantization precision (8388609 @ scale=1) + finite/range rejection
+    // 3e. f64 quantization precision (8388609 @ scale=1) + finite/range rejection
     {
         require(det_round_f32_to_i32(8388609.0f) == 8388609,
-                "P1-5: det_round_f32_to_i32(8388609.0f) must not lose ULP to f32 RN-even");
+                "det_round_f32_to_i32(8388609.0f) must not lose ULP to f32 RN-even");
         require(det_round_f32_to_i32(-8388609.0f) == -8388609,
-                "P1-5: det_round_f32_to_i32(-8388609.0f) must be exact");
+                "det_round_f32_to_i32(-8388609.0f) must be exact");
 
         const std::vector<f32> vals = {8388609.0f, -8388609.0f};
         SpacetimeLedger lg_q;
         require(lg_q.ingestFloat32(1u, 2u, 1u, 1u, {"exact_i32"}, vals.data()),
-                "P1-5: ingestFloat32(8388609, scale=1) must succeed");
+                "ingestFloat32(8388609, scale=1) must succeed");
         require(lg_q.pointValQ_O1(0u, 0u, 0u) == 8388609 && lg_q.pointValQ_O1(0u, 0u, 1u) == -8388609,
-                "P1-5: quantized 8388609 must be exact (not 8388610)");
+                "quantized 8388609 must be exact (not 8388610)");
 
         std::vector<f64> traj;
         require(lg_q.extractTrajectorySlice(0u, 0u, 0u, 1u, traj) && traj.size() == 2u &&
                 traj[0] == 8388609.0 && traj[1] == -8388609.0,
-                "P1-5: extractTrajectorySlice must preserve exact f64 value");
+                "extractTrajectorySlice must preserve exact f64 value");
 
         // Non-finite and int32-overflow inputs must be explicitly rejected
         const f32 bad_nan[1] = {std::numeric_limits<f32>::quiet_NaN()};
         const f32 bad_inf[1] = {std::numeric_limits<f32>::infinity()};
         const f32 bad_big[1] = {3.0e9f};
         SpacetimeLedger lg_bad;
-        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_nan), "P1-5: NaN must be rejected");
-        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_inf), "P1-5: Inf must be rejected");
-        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_big), "P1-5: >INT32_MAX must be rejected");
+        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_nan), "NaN must be rejected");
+        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_inf), "Inf must be rejected");
+        require(!lg_bad.ingestFloat32(1u, 1u, 1u, 1u, {"c"}, bad_big), ">INT32_MAX must be rejected");
     }
 
-    // 3f. [Astra P1-6] Symmetric predicate limit (kLedgerMaxPredicates == 256) on both write & read
+    // 3f. Symmetric predicate limit (kLedgerMaxPredicates == 256) on both write & read
     {
         const std::vector<i32> one_cell = {7};
         std::vector<PredicateRule> rules_257;
@@ -653,23 +653,23 @@ u64 testSpacetimeLedger(const fs::path& tmp_dir) {
         }
         SpacetimeLedger lg_over;
         require(!lg_over.ingestQuantized(1u, 1u, 1u, 1u, {"c0"}, one_cell.data(), rules_257),
-                "P1-6: ingestQuantized with 257 predicates must be rejected");
+                "ingestQuantized with 257 predicates must be rejected");
 
         std::vector<PredicateRule> rules_256(rules_257.begin(), rules_257.begin() + kLedgerMaxPredicates);
         SpacetimeLedger lg_max;
         require(lg_max.ingestQuantized(1u, 1u, 1u, 1u, {"c0"}, one_cell.data(), rules_256),
-                "P1-6: ingestQuantized with exactly 256 predicates must succeed");
+                "ingestQuantized with exactly 256 predicates must succeed");
         require(!lg_max.addPredicateFromRule(PredicateRule{"p_256", 0u, PredicateOp::Eq, 7}),
-                "P1-6: 257th addPredicateFromRule must be rejected");
+                "257th addPredicateFromRule must be rejected");
         require(!lg_max.addPredicateBits("p_bits_256", std::vector<u64>{1ULL}),
-                "P1-6: 257th addPredicateBits must be rejected");
+                "257th addPredicateBits must be rejected");
 
         const fs::path max_pred_path = tmp_dir / "max_256_predicates.aelg";
-        require(lg_max.saveBinary(max_pred_path.string()), "P1-6: saveBinary with 256 predicates must succeed");
+        require(lg_max.saveBinary(max_pred_path.string()), "saveBinary with 256 predicates must succeed");
         SpacetimeLedger lg_reload;
         require(lg_reload.loadBinary(max_pred_path.string()) &&
                 lg_reload.predicates().size() == kLedgerMaxPredicates,
-                "P1-6: loadBinary with 256 predicates must succeed symmetrically");
+                "loadBinary with 256 predicates must succeed symmetrically");
     }
 
     const BifurcationMap b_big = big.findAllBifurcations(0u);
@@ -814,7 +814,7 @@ u64 testCliSubcommands(const std::string& reify_bin, const fs::path& tmp_dir, co
         const ae::Json j1 = ae::Json::parse(r1.stdout_str);
         require(j1.at("protocol").asString() == "reify.query_causal/1", "Unexpected query-causal protocol");
         require(j1.at("causal_query").at("hit_count").asInt() > 0, "Expected >0 hits in demo multiverse");
-        // [U12] Deconfounded counterfactual ranking must place true causal trigger `stamina` above confounded `pos_y`!
+        // Deconfounded counterfactual ranking must place true causal trigger `stamina` above confounded `pos_y`!
         {
             const auto& rk = j1.at("sensitivity_ranking").at("ranking").asArray();
             int rank_stamina = -1, rank_pos_y = -1;
@@ -824,7 +824,7 @@ u64 testCliSubcommands(const std::string& reify_bin, const fs::path& tmp_dir, co
                 if (cname == "pos_y")   rank_pos_y   = static_cast<int>(idx);
             }
             require(rank_stamina >= 0 && rank_pos_y >= 0 && rank_stamina < rank_pos_y,
-                    "U12: expected stamina to rank above confounded pos_y (stamina=" +
+                    "expected stamina to rank above confounded pos_y (stamina=" +
                     std::to_string(rank_stamina) + ", pos_y=" + std::to_string(rank_pos_y) + ")");
         }
 

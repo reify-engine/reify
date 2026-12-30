@@ -1,4 +1,4 @@
-// Comprehensive P0-02 verification:
+// Comprehensive verification:
 //   - C++23 ABI v2 layout hash, 64B aligned state allocation
 //   - 1,024-entity (1,000+) AeEntityObsHeader + AeEntityObsRecord lossless LE roundtrip
 //   - AeRulesToV2Adapter wrapping unmodified main tests/toy/toy.cpp (ae_rules_get) .so
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
     const bool obs_corrupt_rejected = !deserialize_entity_obs_le(bad_wire.data(), bad_wire.size(), bad_hdr, bad_recs);
     if (!obs_corrupt_rejected) all_ok = false;
 
-    // P0-02 Exhaustive 64/64 header single-bit mutation check (covers offsets 0..63 including Astra 17,20,24,28,56!)
+    // Exhaustive 64/64 header single-bit mutation check (covers offsets 0..63 including offsets 17,20,24,28,56!)
     u32 header_64_rejected = 0;
     for (size_t off = 0; off < sizeof(AeEntityObsHeader); ++off) {
         std::vector<u8> mut = wire;
@@ -105,16 +105,16 @@ int main(int argc, char** argv) {
             ++header_64_rejected;
         }
     }
-    // Also specifically test Astra's exact bit flips (0x80 on 20/24/28 -> 129/130/133, 0x04 on 17 -> cap 0, 0x01 on 56)
-    bool astra_5_header_flips_rejected = true;
-    const std::pair<size_t, u8> astra_flips[] = {{17, 0x04}, {20, 0x80}, {24, 0x80}, {28, 0x80}, {56, 0x01}};
-    for (auto [off, mask] : astra_flips) {
+    // Also specifically test targeted header bit flips (0x80 on 20/24/28 -> 129/130/133, 0x04 on 17 -> cap 0, 0x01 on 56)
+    bool targeted_5_header_flips_rejected = true;
+    const std::pair<size_t, u8> targeted_flips[] = {{17, 0x04}, {20, 0x80}, {24, 0x80}, {28, 0x80}, {56, 0x01}};
+    for (auto [off, mask] : targeted_flips) {
         std::vector<u8> mut = wire;
         mut[off] ^= mask;
         AeEntityObsHeader mh{};
         std::vector<AeEntityObsRecord> mr;
         if (deserialize_entity_obs_le(mut.data(), mut.size(), mh, mr)) {
-            astra_5_header_flips_rejected = false;
+            targeted_5_header_flips_rejected = false;
         }
     }
     // Encode with capacity=1, count=1024 MUST be rejected!
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
     col_hdr.coord_cam_fwd = AE_AXIS_NEG_Y; // collinear with up_axis=POS_Y
     const bool collinear_encode_rejected = !encodeEntityObservation(col_hdr, src_recs.data(), bad_enum_wire);
 
-    if (header_64_rejected != 64u || !astra_5_header_flips_rejected ||
+    if (header_64_rejected != 64u || !targeted_5_header_flips_rejected ||
         !cap1_encode_rejected || !bad_enum_encode_rejected || !collinear_encode_rejected) {
         all_ok = false;
     }
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         "\"entity_mismatches\":%u,"
         "\"obs_corrupt_rejected\":%s,"
         "\"header_64_rejected\":%u,"
-        "\"astra_5_header_flips_rejected\":%s,"
+        "\"targeted_5_header_flips_rejected\":%s,"
         "\"cap1_encode_rejected\":%s,"
         "\"bad_enum_encode_rejected\":%s,"
         "\"collinear_encode_rejected\":%s,"
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
         kEntityCount, wire.size(), entity_mismatches,
         obs_corrupt_rejected ? "true" : "false",
         header_64_rejected,
-        astra_5_header_flips_rejected ? "true" : "false",
+        targeted_5_header_flips_rejected ? "true" : "false",
         cap1_encode_rejected ? "true" : "false",
         bad_enum_encode_rejected ? "true" : "false",
         collinear_encode_rejected ? "true" : "false",

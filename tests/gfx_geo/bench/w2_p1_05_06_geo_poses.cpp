@@ -1,5 +1,5 @@
-// Wave 2 Track B: P1-05 (6-Octahedron Signed-Volume + SDF Outward Audit)
-//               & P1-06 (Unseen 110/120/130/135deg Extreme Poses + Exact Hand-Hilt Contact Classification)
+// Wave 2 Track B: (6-Octahedron Signed-Volume + SDF Outward Audit)
+//               & (Unseen 110/120/130/135deg Extreme Poses + Exact Hand-Hilt Contact Classification)
 
 #include "w2_common.hpp"
 #include "ae/geo/cpu_renderer.hpp"
@@ -181,9 +181,9 @@ GeoPosesSuiteResult run_p1_05_and_p1_06(const std::filesystem::path& recipeDir,
     GeoPosesSuiteResult out{};
 
     // =========================================================================
-    // P1-05: 6 Closed Octahedra (normal/reversed x z = 1.0, 0.01, 0.0001)
+    // 6 Closed Octahedra (normal/reversed x z = 1.0, 0.01, 0.0001)
     // =========================================================================
-    std::cout << "[P1-05] Running 6-octahedron signed-volume + SDF outward normal audit...\n";
+    std::cout << "Running 6-octahedron signed-volume + SDF outward normal audit...\n";
     const float zScales[3] = {1.0f, 0.01f, 0.0001f};
     bool p105AllOk = true;
     std::ostringstream j105;
@@ -229,10 +229,10 @@ GeoPosesSuiteResult run_p1_05_and_p1_06(const std::filesystem::path& recipeDir,
     out.p1_05_json = j105.str();
 
     // =========================================================================
-    // P1-06: Hero + Boss Compilation, Baseline + Unseen 110/120/130/135deg QA,
+    // Hero + Boss Compilation, Baseline + Unseen 110/120/130/135deg QA,
     //        Adversarial G2 Contact Classification, & Unseen Pose Visual Sheet
     // =========================================================================
-    std::cout << "[P1-06] Compiling hero_swordsman and boss_oni_warlord with ROM calibration...\n";
+    std::cout << "Compiling hero_swordsman and boss_oni_warlord with ROM calibration...\n";
     auto glbDir = outDir / "glbs";
     CompiledChar hero = compileCharacter((recipeDir / "hero_swordsman.json").string(), glbDir, numThreads);
     CompiledChar boss = compileCharacter((recipeDir / "boss_oni_warlord.json").string(), glbDir, numThreads);
@@ -300,7 +300,7 @@ GeoPosesSuiteResult run_p1_05_and_p1_06(const std::filesystem::path& recipeDir,
         const int padX = 12, padY = 12, topBanner = 64;
         Framebuffer sheet(W, H);
         sheet.clearGradient(14, 16, 24, 10, 11, 16);
-        sheet.drawText(20, 16, "W2-B P1-06 UNSEEN HOLDOUT EXTREME POSES (120/130/135 DEG + COMPOUND) - HERO + BOSS", 235, 240, 250, 2);
+        sheet.drawText(20, 16, "W2-B UNSEEN HOLDOUT EXTREME POSES (120/130/135 DEG + COMPOUND) - HERO + BOSS", 235, 240, 250, 2);
         sheet.drawText(20, 42, "ZERO SELF-INTERSECTION | ZERO SOCKET PENETRATION | EXACT HAND_R TO HILT CLASSIFICATION", 145, 225, 165, 1);
 
         // Pick 4 dramatic unseen poses: idx 1 (120deg), idx 2 (130deg), idx 3 (135deg), idx 4 (overhead_cleave_155)
