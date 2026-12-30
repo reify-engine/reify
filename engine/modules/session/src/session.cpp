@@ -58,17 +58,27 @@ SessionV3::SessionV3(SessionRequestV3 req)
     }
     speed_ = req_.initialSpeed;
 
+    const size_t evReserve = std::clamp<size_t>(
+        static_cast<size_t>(req_.plugin->api()->max_events_per_tick), 1u, 64u);
+    constexpr size_t kAudioEventsReserve = 64u;
+    const size_t pcmReserve = static_cast<size_t>(req_.plugin->samplesPerTick()) * 2u;
+
+    queue_.reserve(evReserve);
     if (req_.keepSteps > 0u) {
         keptRing_.resize(req_.keepSteps);
         for (auto& slot : keptRing_) {
-            slot.events.reserve(1u);
-            slot.executedEvents.reserve(1u);
-            slot.commandResults.reserve(1u);
+            slot.events.reserve(evReserve);
+            slot.executedEvents.reserve(evReserve);
+            slot.commandResults.reserve(evReserve);
+            slot.audioEvents.reserve(kAudioEventsReserve);
+            slot.audioPcm.reserve(pcmReserve);
         }
     }
-    scratchCommit_.events.reserve(1u);
-    scratchCommit_.executedEvents.reserve(1u);
-    scratchCommit_.commandResults.reserve(1u);
+    scratchCommit_.events.reserve(evReserve);
+    scratchCommit_.executedEvents.reserve(evReserve);
+    scratchCommit_.commandResults.reserve(evReserve);
+    scratchCommit_.audioEvents.reserve(kAudioEventsReserve);
+    scratchCommit_.audioPcm.reserve(pcmReserve);
     if (!req_.tapeStreamPath.empty()) {
         tapeStream_ = std::make_unique<StreamingTapeWriterV3>(req_.tapeStreamPath);
     }
@@ -702,12 +712,18 @@ void SessionV3::loop() {
     uint64_t stepsRun = 0;
 
     try {
+        const size_t evReserve = std::clamp<size_t>(
+            static_cast<size_t>(req_.plugin->api()->max_events_per_tick), 1u, 64u);
         std::vector<WaitingInput>   got;
         std::vector<AeInputEventV3> batchEvs;
         std::vector<uint8_t>        batchPl;
         std::vector<WaitingInput>   lateGot;
         std::vector<AeInputEventV3> moreEvs;
         std::vector<uint8_t>        morePl;
+        got.reserve(evReserve);
+        batchEvs.reserve(evReserve);
+        lateGot.reserve(evReserve);
+        moreEvs.reserve(evReserve);
 
         while (true) {
             got.clear();
