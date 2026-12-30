@@ -932,6 +932,9 @@ if(AE_BUILD_TESTS)
             target_compile_options(ae_v03_cli_audio_input_test PRIVATE -Wall -Wextra -Werror)
           endif()
           target_link_libraries(ae_v03_cli_audio_input_test PRIVATE ae_verify ae_session ae_audio_device ae_platform ae_core)
+          if(TARGET ae_gfx AND APPLE)
+            target_compile_definitions(ae_v03_cli_audio_input_test PRIVATE AE_CLI_HAS_METAL_GFX=1)
+          endif()
           add_dependencies(ae_v03_cli_audio_input_test reify v3_playable_3d game_v03_soundness_probe)
           set_target_properties(ae_v03_cli_audio_input_test PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

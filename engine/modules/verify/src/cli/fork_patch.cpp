@@ -1364,28 +1364,32 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
         bool fallback_atlas_built = false;
         // Overlap CPU TTF MSDF glyph rasterization with the background Vulkan init thread (0 ms critical-path cost).
         if (opts.assets_manifest_path.empty() && !collected_texts.empty()) {
-            const std::string fpath = !opts.font_path.empty()
+            const char* env_font_c = std::getenv("REIFY_FONT_PATH");
+            const std::string eff_font = !opts.font_path.empty()
                 ? opts.font_path
-                : ae::ui::FontAtlas::default_sdk_font_path();
-            if (!fpath.empty()) {
-                std::vector<uint32_t> cps;
-                cps.push_back(0x20u);
-                for (const auto& s : collected_texts) {
-                    for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
-                        if (cp >= 0x20u) cps.push_back(cp);
-                    }
+                : ((env_font_c && env_font_c[0] != '\0') ? std::string(env_font_c) : std::string{});
+            std::vector<uint32_t> cps;
+            cps.push_back(0x20u);
+            for (const auto& s : collected_texts) {
+                for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
+                    if (cp >= 0x20u) cps.push_back(cp);
                 }
-                std::sort(cps.begin(), cps.end());
-                cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-                ae::ui::FontAtlasConfig fcfg{};
-                fcfg.atlas_width      = 256u;
-                fcfg.atlas_height     = 256u;
-                fcfg.em_size_px       = 24.0f;
-                fcfg.auto_expand      = true;
-                fcfg.max_atlas_width  = 4096u;
-                fcfg.max_atlas_height = 4096u;
-                fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
-                fallback_atlas_built = ui_atlas.build_from_ttf_file(fpath, cps, fcfg);
+            }
+            std::sort(cps.begin(), cps.end());
+            cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+            ae::ui::FontAtlasConfig fcfg{};
+            fcfg.atlas_width      = 256u;
+            fcfg.atlas_height     = 256u;
+            fcfg.em_size_px       = 24.0f;
+            fcfg.auto_expand      = true;
+            fcfg.max_atlas_width  = 4096u;
+            fcfg.max_atlas_height = 4096u;
+            fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
+            if (!eff_font.empty()) {
+                fallback_atlas_built = ui_atlas.build_from_ttf_file(eff_font, cps, fcfg);
+            } else {
+                ui_atlas.build_fallback_only(cps, fcfg);
+                fallback_atlas_built = !ui_atlas.pixels().empty();
             }
         }
 #endif

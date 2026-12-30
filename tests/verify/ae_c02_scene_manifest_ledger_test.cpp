@@ -9,6 +9,7 @@
 //      invalid material_id, NaN transform, UI texture slot OOB (no clamp to 15), and corrupt GLB
 
 #include "ae/abi_v3.h"
+#include "ae/core/det_math.hpp"
 #include "ae/json.hpp"
 #include "ae/plugin_loader.hpp"
 #include "ae/sha256.hpp"
@@ -309,7 +310,7 @@ void testSceneManifestSchemaAndValidation(const std::string& reify_bin,
 #if defined(AE_C02_TEST_HAS_GFX) && defined(AE_C02_TEST_HAS_GEO) && defined(AE_C02_TEST_HAS_UI)
 
 void norm3Local(float v[3], float fx, float fy, float fz) {
-    const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    const float len = ae::core::det_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (len > 1e-8f && std::isfinite(len)) {
         v[0] /= len; v[1] /= len; v[2] /= len;
     } else {
