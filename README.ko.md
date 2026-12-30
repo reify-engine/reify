@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="https://reify-engine.dev">reify-engine.dev</a> ·
+  <a href="https://reify-engine.dev/play/">실시간 웹 데모 (<code>/play/</code>)</a> ·
   <a href="https://reify-engine.dev/docs/">문서 &amp; CLI 레퍼런스</a> ·
   <a href="https://reify-engine.dev/llms.txt"><code>llms.txt</code></a> ·
   <a href="https://github.com/reify-engine/reify/discussions">Discussions</a> ·
@@ -56,9 +57,13 @@
 렌더링된 PNG를 보며 물리 버그를 추측하는 것은 느리고 불확실합니다. Reify에서는 물체가 사라지거나, 효과음이 끊기거나, 키 입력이 무시될 때 에이전트가 파이프라인에 직접 물리적 원인을 묻습니다(`reify why-invisible`, `why-silent`, `why-ignored`, `fork-patch`, `scan`, `query-causal`).
 
 ```sh
-reify why-invisible --game "$GAME" --target entity:42 --tier T1 --tick 1 --assets ./scene.json
-# -> entity 42: 0 visible pixels — occluded 100% by entity 99 (1.54 m closer to camera)
+reify why-invisible --game "$GAME" --target entity:513 --tier T3 --tick 122 --assets ./scene.json
+# -> entity 513: 0 visible pixels — DEPTH_OCCLUDED (19,994 frags; entity 523 covers 54.8% at 1.79 m gap)
 ```
+
+<p align="center">
+  <img src="docs/assets/reify-causal-proof.png" alt="Reify v0.3.0 실엔진 인과 관측 증빙: 왼쪽은 3D 드로우 1,032개·PBR 머티리얼 34개의 실제 1080p Vulkan T3 프레임, 오른쪽은 reify inspect 다중 GPU 채널(Depth D32F Rev-Z, Packed ObjectID, Contact/Shadow)과 entity 513이 0픽셀이며 1.7859m 앞의 entity 523에 의해 100% DEPTH_OCCLUDED되었음을 밝히는 reify why-invisible 실제 JSON 출력(비활성 시 0 B VRAM · 0 ms)." width="100%">
+</p>
 
 `v0.3.0`에서는 Linux Vulkan뿐 아니라 **macOS Apple Silicon Metal**에서도 `reify play`, `reify inspect`, `reify why-invisible`, `reify vision-sheet`가 실제 GPU 픽셀(`gpu_pixels_observed=true`)을 네이티브로 관측합니다(macOS `inspect`는 4개 GPU 채널 `rgba8`·`depth`·`object_id`·`shadow_mask`를 캡처하며, 추가 `Normal`·`Contact`·`Overdraw` 3채널 및 `inspect_6ch_sheet.png`는 Linux Vulkan 전용입니다). 프로브를 끈 정상 플레이 중에는 메모리 **`0 bytes`**, 프레임 시간 **`0 ms`**입니다.
 
@@ -79,6 +84,19 @@ Copy-on-Write 상태 아레나는 평행 타임라인을 분기하여(AMD EPYC 9
 
 ---
 
+## 왜 상용 편의 래퍼는 뺐는가 — 그리고 왜 날것의 코드만으로는 부족한가
+
+**비대칭 난이도 — 상용 편의 기능과 스토어 마법사를 의도적으로 비운 이유.** `30 GB`짜리 기존 엔진의 상당 부분은 사람의 손과 눈을 돕는 인지 보조 장치입니다. 인스펙터 도크, 비주얼 상태 그래프, `.meta` 에셋 데이터베이스, 원클릭 스토어 패키징 마법사가 대표적입니다. 얇은 패키징 스크립트나 `CMakeLists.txt`, JSON 매니페스트를 텍스트로 쓰는 일은 AI 코딩 에이전트에게 숨 쉬듯 자연스럽지만, 불투명한 GUI 모달을 클릭하거나 꼬인 `.meta` 캐시를 푸는 일은 에이전트를 마비시킵니다. Reify는 코어를 순수하게 유지하기 위해 이런 사람용 편의 래퍼를 설계상 영구히 제외합니다. 반면 아직 구축하지 않은 저수준 OS·그래픽스 백엔드(네이티브 Windows `DX12`, 모바일 RHI 등)는 변명하지 않고 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)에 투명하게 구분해 기록합니다.
+
+**`SQLite` / `LLVM` 원칙 — 더 똑똑해진 에이전트도 맨바닥 C++/SDL 대신 엔진을 쓰는 이유.** 뛰어난 코딩 모델이라면 단일 파일 프로토타입쯤은 맨바닥에서 짤 수 있습니다. 개발자가 `SQLite`를 안 쓰고 직접 파일 I/O를 짤 수 있는 것과 같습니다. 하지만 날것의 코드는 **다중 세션 반복 개발**에 들어서는 순간, 넘기 어려운 네 가지 물리적 경계에서 무너집니다.
+
+1. **외부의 기계적 집행**: 에이전트가 게임 코드와 임시 테스트를 한꺼번에 고치면 불변식이 조용히 흘러내립니다. Reify의 격리 샌드박스(`ae_plugin_worker`), `reify gate`(`receipt.sha256`), 반례 축약기는 플러그인 바깥에서 계약을 강제합니다(위반 시 `rc=1`).
+2. **오버헤드 `0`의 하드웨어 인과 관측**: `2D` PNG 스크린샷으로 버그를 추측하거나 디버그 `printf`를 다시 컴파일하는 대신, 비활성 시 `0 B / 0 ms`인 GPU·오디오·입력 프로브(`why-invisible`, `inspect`, `why-silent`, `why-ignored`)에 직접 묻습니다.
+3. **공짜 멀티버스와 교차 ISA `0-Bit` 물리**: 표준 `libm`과 힙 할당은 `x86_64`와 `ARM64` 사이에서 드리프트합니다. Reify의 `0`-`libm` 수학과 `1.89 µs` Copy-on-Write 아레나 위에 `208-byte` C ABI 플러그인을 얹으면 인과 `diff`, `fork-patch` 전후 픽셀 비교, `explore` 도달성 증명, `ae::consensus` 인메모리 롤백이 따라옵니다.
+4. **실리콘 배관의 상각**: 프로젝트마다 Vulkan/Metal 동기화, 결정론 `Jolt` 물리, 무할당 `48 kHz` DSP를 수만 줄씩 다시 짜는 일은 정작 게임 메커닉에 써야 할 컨텍스트 예산을 소모합니다.
+
+---
+
 ## 모듈 아키텍처 (`18`개 선택 링크 CMake 모듈)
 
 사용할 모듈만 요청하세요(`find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)`는 `Threads`만 탐색하며 GPU·오디오·물리·PNG 의존성은 `0`개입니다):
@@ -86,16 +104,16 @@ Copy-on-Write 상태 아레나는 평행 타임라인을 분기하여(AMD EPYC 9
 - **코어 프로덕션 모듈 (`15`개)**: `core`, `sim`, `session`, `physics`(Jolt v5.7.0 + Recast/Detour), `gfx`(Linux Vulkan 1.3/1.4 + macOS Metal T1), `geo`, `anim`, `scene`, `audio`(독립 결정론 48 kHz 믹서 및 `ae::acoustics` DSP), `audio_device`(`miniaudio`), `ui`, `platform`(`SDL3` 창·입력·게임패드·IME), `verify`, `vfx`, `world` (및 Linux Vulkan 선택 모듈 `rt_gfx`).
   - `ae::sim::crowd`(`sim` 내부) 안내: 타일 병렬 결정론 Eikonal 플로우필드 솔버는 CPU에서 `100,000` 에이전트를 시뮬레이션하지만(`1T == 8T == 16T` 0비트 일치), GPU T1 렌더러의 프레임당 인스턴스 상한은 기본 `2,048`개(`--max-instances` 최대 `65,536`개)입니다.
 - **독립 / 실험적 프리미티브 (`3`개 모듈 + 선택 검증 도구)**:
-  - `jit`(`ae::jit`, `reify multiverse`): LLVM 의존성 `0`의 순수 C++23 `Reify-IR v1` SSA 검증기 + 네이티브 AVX2/NEON `Reify-Wavefront` JIT.
+  - `jit`(`ae::jit`, `reify multiverse`): LLVM 의존성 `0`의 순수 C++23 `Reify-IR v1` SSA 검증기 + 네이티브 AVX2/ASIMD `Reify-Wavefront` JIT.
   - `continuum`(`ae::continuum`, `reify continuum`): Morton `8x8x8` 희소 SDF `MatterVolume` 절단 및 5단계 KCL `ElementalField`.
-  - `consensus`(`ae::consensus`, `reify consensus`): 전송 계층 비의존 인메모리 롤백 상태 커널(`RollbackTimeline`), 고정 크기 `SessionAnchor` 기반 머클-위트니스 검증기(`StatelessWitnessVerifier`), `CutDescV1` 비밀 상태 필터. **OS 소켓이나 네트워크 전송 계층은 포함되어 있지 않습니다.**
+  - `consensus`(`ae::consensus`, `reify consensus`): 전송 계층 비의존 인메모리 롤백 상태 커널(`RollbackTimeline`), 고정 크기 `64-byte` `SessionAnchor` 머클-위트니스 검증기(`StatelessWitnessVerifier`), `CutDescV1` 비밀 상태 필터. **OS 소켓이나 네트워크 전송 계층은 포함되어 있지 않습니다.**
   - 기타 독립 프리미티브: `reify prove`(ULP 아핀 분기한정), `reify query-causal`(`.aelg` 시공간 원장 쿼리), `ae::sim::chrono`(보존적 `Z / 2^64 Z` 정수 심플렉틱 동역학에 한정한 0바이트 역행 — 일반 손실 게임 로직 대상 아님), `ae::anim::viscera`.
 
 ---
 
 ## 30초 만에 돌려보기
 
-macOS(Apple Silicon) 또는 Linux(`x86_64`)에 프리컴파일 CLI와 이동형 SDK를 설치합니다.
+macOS(Apple Silicon) 또는 Linux(`x86_64`)에 프리컴파일 CLI와 이동형 SDK를 설치하거나, 무설치 **`107 KB` C++23 `WASM32` 결정론 멀티버스**를 **[reify-engine.dev/play/](https://reify-engine.dev/play/)**에서 바로 실행해 보세요.
 
 ```sh
 # Homebrew (macOS Apple Silicon & Linux x86_64)
@@ -130,26 +148,44 @@ export PATH="$HOME/.reify/bin:$PATH"
 </details>
 
 - **AI 에이전트용 (HTML `0`개, 단 한 번의 조회)**: `curl -fsSL https://reify-engine.dev/llms.txt` — 전체 CLI·스키마·C ABI 계약은 [`llms-full.txt`](https://reify-engine.dev/llms-full.txt).
-- **사람용**: 전체 **`29`개 CLI 명령어**, **`18`개 모듈** CMake 가이드, `C23 / C++23 / Rust / Zig` `ABI v3` 가이드는 **[reify-engine.dev/docs](https://reify-engine.dev/docs/)** (오프라인은 [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md)).
+- **MCP 호환 코딩 에이전트용**: 외부 의존성 없는 내장 **`29`-도구 `MCP` stdio 서버**(`python3 adapters/mcp/reify_mcp_server.py`)와 드롭인 스킬 팩 **[`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill)**을 바로 연결할 수 있습니다.
+- **사람용**: **[reify-engine.dev/play/](https://reify-engine.dev/play/)**에서 브라우저 멀티버스를 체험하거나, 전체 **`29`개 CLI 명령어**, **`18`개 모듈** CMake 가이드, `C23 / C++23 / Rust / Zig` `ABI v3` 바인딩을 **[reify-engine.dev/docs](https://reify-engine.dev/docs/)**에서 확인하세요(오프라인: [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md)).
 
 ---
 
-## 실측 근거 & 우리가 (아직) 아닌 것들
+## 실측 근거 & 적합성
 
 Reify는 **`v0.3.0`**이며 모든 실측치에는 하드웨어·워크로드·표본 수를 병기하고, 미측정 영역은 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)에 공개합니다.
 
-- **검증된 Linux `x86_64` 매트릭스**: `GCP g4-standard-48`(AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, 오프스크린 헤드리스 Vulkan 1.4, 18개 모듈 전체) — `Clang 18.1.3 Release`(`117.77 s`), `GCC 13.3.0 Release`(`118.42 s`), `Clang 18.1.3 ASan+UBSan`(`282.71 s`, 엔진 누수 `0`, UB `0`) 모두 **`74/74` CTest 통과**. 오프스크린 `1080p` Vulkan 프레임 GPU `p50 1.271 ms`(CPU 제출 `p50 0.157 ms`).
-- **검증된 macOS `ARM64` 매트릭스**: Apple M4 Max(`16`코어 `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, 18개 모듈 전체) — 네이티브 Metal `reify play`, `reify inspect`(4개 GPU 채널), `reify why-invisible`, `reify vision-sheet`; 실시간 `CAMetalLayer` WSI `600/600` 프레임(`0` 드롭, `0` NaN/Inf); `ae_v03_playable_example_sdk_test` `24/24` 통과; Linux `x86_64` 대비 4-Way 0비트 교차 ISA 해시 `19/19` 일치.
-- **시각 에디터·AI 래퍼·미감 심판관이 아닙니다**: 저작 GUI 영구 `0%`, 내장 LLM `0%`, 미적 채점 `0%`(`"visual_quality": "not_measured"`).
-- **`v0.3.0`에서 명시적으로 미측정인 영역**: 네이티브 Windows(`MSVC` / `DX12`), 모바일(`iOS`/`Android`), 콘솔, Linux 데스크톱 X11/Wayland WSI 창 출력, 실제 스피커-마이크 실내 공기음, 외부 WAV/OGG/MP3 파일 디코딩, OS 네트워크 소켓, 모델 간 AI 생산성 A/B 연구([`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)).
-- **두 시계를 섞지 않습니다**: 오프라인 헤드리스 시뮬레이션 처리량(`3.40M ticks/s`, AMD EPYC 9B45, Clang 18 Release, `32 MiB` 상태)과 실시간 GPU 프레임 렌더링(`1080p` 오프스크린 GPU `p50 1.271 ms`, RTX PRO 6000)은 별개의 시계이며 절대 혼동하지 않습니다.
+### 에이전트 엔지니어링 루프: 기존 방식 vs. Reify `v0.3.0` (실측)
+
+| 단계 | 기존 GUI / 맨바닥 코드 루프 | Reify v0.3.0 기계적 루프 (실측) |
+|---|---|---|
+| **장면·버그 관측** | `2D` PNG 스크린샷 추측 또는 임시 `printf` 재컴파일 | `reify inspect`·`why-invisible` 실제 GPU `rgba8`/`depth`/`object_id`/`shadow` 채널(Linux Vulkan & macOS Metal; 비활성 시 `0 B / 0 ms`) |
+| **다중 세션 회귀 방어** | 세션마다 흐려지는 프롬프트 당부·함께 수정되는 테스트 | 격리 `ae_plugin_worker` 샌드박스 + `reify gate`(`receipt.sha256`) + 최소 반례 축약(`rc=1` fail-closed) |
+| **상태 분기·리플레이** | `O(N)` 직렬화 비용 및 CPU 간 `libm` 부동소수점 드리프트 | `1.89 µs` CoW 타임라인 분기, `3.40M ticks/s` 헤드리스 CPU(AMD EPYC 9B45, `32 MiB`), `4-way 0-bit` `Linux x86_64 Clang18/GCC13/ASan == Apple M4 Max ARM64`, `libm` `0`회 |
+| **실시간 GPU 프레임 시계** | 오프라인 수치와 실시간 프레임 시간을 혼용 | 시뮬레이션 시계와 엄격 분리: `1080p` 오프스크린 Vulkan GPU `p50 1.271 ms`(RTX PRO 6000); Apple M4 Max 실시간 Metal `CAMetalLayer` `600/600` 프레임(`0` 드롭, `0` NaN/Inf) |
+| **용량·에이전트 온보딩** | `30+ GB` 에디터 설치 및 수동 GUI 프로젝트 구성 | 선택 링크 `core`(외부 의존 `0`), `brew install`, `107 KB` WASM 데모(`/play/`), `llms-full.txt`, `29`-도구 `MCP` stdio 어댑터 |
+
+### 솔직한 적합성 매트릭스
+
+| 구분 | 지금 잘 맞는 용도 (v0.3.0) | (아직) 맞지 않는 용도 |
+|---|---|---|
+| **저작 워크플로** | `29`개 CLI / `MCP` 기반 자율 AI 게임 제작·반복 수정·퍼징·CI 게이팅 | 사람의 시각적 레벨·머티리얼·타임라인 GUI 편집(설계상 저작 GUI 영구 `0%`) |
+| **대상 플랫폼** | macOS Apple Silicon(네이티브 `Metal` WSI + `ASIMD` JIT) & Linux `x86_64`(오프스크린 `Vulkan 1.3/1.4` + `AVX2` JIT) | 네이티브 Windows(`MSVC`/`DX12`), 모바일(`iOS`/`Android`), 콘솔, Linux 데스크톱 X11/Wayland WSI([`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)) |
+| **시뮬레이션·상태** | 결정론 리플레이, `ae::consensus` 인메모리 롤백 및 `64-byte` 세션 앵커, `explore` 증명, `208-byte` `C23/C++23/Rust/Zig` 플러그인 | 완제품 멀티플레이 OS 네트워크 소켓, 또는 임의 손실 로직의 0바이트 역행(`ae::sim::chrono`는 모듈러 `Z / 2^64 Z` 한정) |
+| **에셋·오디오** | 절차적 합성(`ae::geo::op`, `ae::surf`, `ae::acoustics` `48 kHz` DSP) 또는 `scene_manifest` 기반 `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` | 번들 `WAV`/`OGG`/`MP3` 파일 디코더, 번들 지역 폰트(`0`개 배포), 미감/재미 자동 채점(`"visual_quality": "not_measured"`) |
+
+- **검증된 Linux `x86_64` 매트릭스**: `GCP g4-standard-48`(AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, 오프스크린 헤드리스 Vulkan 1.4, 18개 모듈 전체) — `Clang 18.1.3 Release`(`117.77 s`), `GCC 13.3.0 Release`(`118.42 s`), `Clang 18.1.3 ASan+UBSan`(`282.71 s`, 엔진 누수 `0`, UB `0`) 모두 **`74/74` CTest 통과**; `1080p` Vulkan GPU `p50 1.271 ms`(CPU 제출 `p50 0.157 ms`).
+- **검증된 macOS `ARM64` 매트릭스**: Apple M4 Max(`16`코어 `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, 18개 모듈 전체) — 네이티브 Metal `play`, `inspect`(4개 GPU 채널), `why-invisible`, `vision-sheet`; 실시간 `CAMetalLayer` WSI `600/600` 프레임(`0` 드롭, `0` NaN/Inf); `ae_v03_playable_example_sdk_test` `24/24` 통과; Linux `x86_64` 대비 4-Way 0비트 교차 ISA 해시 `19/19` 일치.
+- **두 시계를 섞지 않습니다**: 오프라인 헤드리스 시뮬레이션 처리량(`3.40M ticks/s`)과 실시간 GPU 프레임 렌더링(`1.271 ms` GPU `p50`)은 별개의 시계이며, 미측정 하드웨어·실내 공기음·모델 간 생산성 영역은 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)에 공개합니다.
 
 ---
 
 ## 링크 · 라이선스
 
-- **웹사이트 & 공식 문서** — [reify-engine.dev](https://reify-engine.dev) · [문서 & CLI 레퍼런스](https://reify-engine.dev/docs/) · [`llms.txt`](https://reify-engine.dev/llms.txt) · [`llms-full.txt`](https://reify-engine.dev/llms-full.txt)
-- **저장소 명세** — [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
-- **커뮤니티** — [GitHub Discussions](https://github.com/reify-engine/reify/discussions) · [Issues](https://github.com/reify-engine/reify/issues) · [X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)
+- **웹사이트 & 데모** — [reify-engine.dev](https://reify-engine.dev) · [실시간 웹 데모 (`/play/`)](https://reify-engine.dev/play/) · [문서 & CLI 레퍼런스](https://reify-engine.dev/docs/) · [`llms.txt`](https://reify-engine.dev/llms.txt) · [`llms-full.txt`](https://reify-engine.dev/llms-full.txt)
+- **명세 & 에이전트 어댑터** — [`adapters/mcp/reify_mcp_server.py`](adapters/mcp/reify_mcp_server.py) · [`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill) · [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md)
+- **커뮤니티** — [GitHub Discussions](https://github.com/reify-engine/reify/discussions) · [Issues](https://github.com/reify-engine/reify/issues) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)
 
 **[Moonsun Kim (@moonsunkim)](https://github.com/moonsunkim)** 제작 · **[X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)** — **[Apache-2.0](LICENSE-APACHE)** 또는 **[MIT](LICENSE-MIT)** 듀얼 라이선스로 배포됩니다.
