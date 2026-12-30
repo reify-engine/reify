@@ -207,6 +207,11 @@ int main(int argc, char** argv) {
     }, workDir);
     const ae::Json resumeJson = parseFirstJson(resumeRes.out);
     check(resumeRes.rc == 0, "reify play --resume-save across dynamic sphere & cleaved wall exits 0: " + resumeRes.out);
+    check(resumeJson.has("base_tick") && resumeJson.at("base_tick").asInt() == 44 &&
+          resumeJson.has("advanced_ticks") && resumeJson.at("advanced_ticks").asInt() == 26 &&
+          resumeJson.has("ticks_committed") && resumeJson.at("ticks_committed").asInt() == 26 &&
+          resumeJson.has("final_tick") && resumeJson.at("final_tick").asInt() == 70,
+          "reify play --resume-save reports exact base_tick=44, advanced_ticks=26, ticks_committed=26, final_tick=70");
     const std::string resumeFinalHash = resumeJson.has("final_state_hash_64") ? resumeJson.at("final_state_hash_64").asString() : "";
     check(!fullFinalHash.empty() && resumeFinalHash == fullFinalHash,
           "save/resume 0-bit final_state_hash_64 match (" + resumeFinalHash + " vs " + fullFinalHash + ")");

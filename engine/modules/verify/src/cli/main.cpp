@@ -5826,7 +5826,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             finalStateHash = stepper.lastCommitted().state_hash_64;
             {
                 auto snap = stepper.acquireCommittedSnapshot();
-                const uint64_t snapTick = snap ? snap->committed_tick : 0u;
+                const uint64_t snapTick = snap ? snap->committed_tick : baseTick;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
                     if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
                     return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
@@ -6046,7 +6046,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         // Bounded immediate deterministic exit for `--headless-window --speed 0/1` without resume event:
         // renders 1 frame from the initial committed snapshot and terminates immediately (no infinite wait!).
         auto snap = session->acquireCommittedSnapshot();
-        const uint64_t snapTick = snap ? snap->committed_tick : 0u;
+        const uint64_t snapTick = snap ? snap->committed_tick : rtBaseTick;
         renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
             if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
             return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
@@ -6055,7 +6055,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     } else {
         session->start();
         uint32_t nextCmdId = 1u;
-        uint64_t lastAudioTick = 0;
+        uint64_t lastAudioTick = rtBaseTick;
         bool quitRequested = false;
         auto lastTickWall = std::chrono::steady_clock::now();
 
@@ -6078,7 +6078,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 }
                 std::vector<AeInputEventV3> evs;
                 std::vector<uint8_t> pl;
-                actionMap.translate(h, rtBaseTick + session->stats().ticksCommitted, nextCmdId,
+                actionMap.translate(h, session->stats().ticksCommitted, nextCmdId,
                                     evs, pl, nullptr, window.focused());
                 for (const auto& ev : evs) {
                     std::vector<uint8_t> slice;
@@ -6203,6 +6203,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
     const bool sessionFailed = (session->phase() == ae::session::Phase::Failed);
     const ae::session::SessionDigestV3 dig = session->digest();
+    const uint64_t advancedTicks =
+        (dig.ticksCommitted >= rtBaseTick) ? (dig.ticksCommitted - rtBaseTick) : 0ULL;
 
     if (!sessionFailed) {
         if (!recordPath.empty()) {
@@ -6213,7 +6215,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 for (auto& ev : normTape.events) {
                     ev.tick = (ev.tick >= rtBaseTick) ? (ev.tick - rtBaseTick) : 0ULL;
                 }
-                normTape.header.tick_count = static_cast<uint32_t>(dig.ticksCommitted);
+                normTape.header.tick_count = static_cast<uint32_t>(advancedTicks);
                 normTape.header._pad0      = static_cast<uint32_t>(rtBaseTick);
                 normTape.write(recordPath);
             }
@@ -6257,7 +6259,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["quiet_window"]           = quietWin;
     rep["relative_mouse"]         = window.relativeMouseMode();
     rep["base_tick"]              = static_cast<int64_t>(rtBaseTick);
-    rep["final_tick"]             = static_cast<int64_t>(rtBaseTick + dig.ticksCommitted);
+    rep["final_tick"]             = static_cast<int64_t>(rtBaseTick + advancedTicks);
     rep["audio_backend"]          = audioBackend;
     rep["audio_device_mode"]      = audioBackend;
     rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());
@@ -6265,8 +6267,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["visual_quality"]         = "not_measured";
     rep["game_id"]                = plugin->gameId();
     if (!recordPath.empty()) rep["record_path"] = recordPath;
-    rep["ticks_committed"]        = static_cast<int64_t>(dig.ticksCommitted);
-    rep["advanced_ticks"]         = static_cast<int64_t>(dig.ticksCommitted);
+    rep["ticks_committed"]        = static_cast<int64_t>(advancedTicks);
+    rep["advanced_ticks"]         = static_cast<int64_t>(advancedTicks);
     rep["paused"]                 = finalPaused;
     rep["amended_frames"]         = static_cast<int64_t>(dig.amendedFrames);
     rep["final_state_hash_64"]    = hexU64(dig.finalStateHash);

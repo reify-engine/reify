@@ -138,11 +138,50 @@ verify_exec_entitlements() {
 }
 
 run_negative_map_jit_probe() {
-  echo "[sign_macos_release] Running Hardened Runtime MAP_JIT negative probe..."
+  echo "[sign_macos_release] Running Hardened Runtime negative probes (CS_RUNTIME + DYLD_INSERT_LIBRARIES + MAP_JIT)..."
+  echo "[sign_macos_release] Host diagnostics:"
+  sw_vers 2>&1 | sed 's/^/[sign_macos_release]   /' || true
+  echo "[sign_macos_release]   arch=$(uname -m) kern.osrelease=$(sysctl -n kern.osrelease 2>/dev/null || echo unknown)"
+  echo "[sign_macos_release]   $(csrutil status 2>&1 || true)"
+
   local probe_dir
   probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/reify-hr-probe.XXXXXX")"
   local probe_c="${probe_dir}/map_jit_probe.c"
   local probe_bin="${probe_dir}/map_jit_probe"
+  local inject_c="${probe_dir}/hr_inject.c"
+  local inject_dylib="${probe_dir}/libhr_inject.dylib"
+
+  local ephem_kc=""
+  local ephem_cert=""
+  local ephem_sha1=""
+  local orig_keychains=()
+  local keychains_modified=0
+
+  cleanup_probe() {
+    if [[ -n "${ephem_cert:-}" && -f "${ephem_cert:-}" ]]; then
+      sudo -n security remove-trusted-cert -d "$ephem_cert" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${ephem_sha1:-}" ]]; then
+      sudo -n security delete-certificate -Z "$ephem_sha1" /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+    fi
+    if [[ "${keychains_modified:-0}" -eq 1 && "${#orig_keychains[@]}" -gt 0 ]]; then
+      security list-keychains -d user -s ${orig_keychains[@]+"${orig_keychains[@]}"} >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${ephem_kc:-}" && -e "${ephem_kc:-}" ]]; then
+      security delete-keychain "$ephem_kc" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${probe_dir:-}" ]]; then
+      rm -rf "$probe_dir"
+    fi
+  }
+  trap cleanup_probe EXIT
+
+  cat > "$inject_c" <<'EOF'
+#include <stdio.h>
+__attribute__((constructor)) static void reify_hr_injected(void) {
+    fprintf(stderr, "DYLD_INJECTED=1\n");
+}
+EOF
 
   cat > "$probe_c" <<'EOF'
 #include <errno.h>
@@ -150,12 +189,22 @@ run_negative_map_jit_probe() {
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
+extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+#define REIFY_CS_OPS_STATUS 0u
+#define REIFY_CS_RUNTIME    0x00010000u
 #endif
 
 int main(void) {
+#if defined(__APPLE__)
+    uint32_t csflags = 0;
+    int cs_rc = csops(getpid(), REIFY_CS_OPS_STATUS, &csflags, sizeof(csflags));
+    fprintf(stderr, "CSOPS rc=%d csflags=0x%08x CS_RUNTIME=%u\n",
+            cs_rc, csflags, (csflags & REIFY_CS_RUNTIME) ? 1u : 0u);
+#endif
     void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (p == MAP_FAILED) {
@@ -187,24 +236,115 @@ int main(void) {
 }
 EOF
 
+  clang -shared -O2 -Wall -Wextra -Werror "$inject_c" -o "$inject_dylib"
   clang -O2 -Wall -Wextra -Werror "$probe_c" -o "$probe_bin"
 
-  # Negative case: signed with --options runtime WITHOUT allow-jit entitlement -> MUST FAIL!
+  # Control check (unhardened linker-signed binary): DYLD_INSERT_LIBRARIES MUST inject and CS_RUNTIME MUST be 0.
+  local ctrl_out
+  ctrl_out="$(DYLD_INSERT_LIBRARIES="$inject_dylib" "$probe_bin" 2>&1)"
+  if ! printf '%s\n' "$ctrl_out" | grep -q "DYLD_INJECTED=1" || ! printf '%s\n' "$ctrl_out" | grep -q "CS_RUNTIME=0"; then
+    echo "[sign_macos_release] ERROR: Unhardened control probe did not behave as expected (out=${ctrl_out})" >&2
+    exit 1
+  fi
+  echo "[sign_macos_release] PASS (control probe): unhardened binary had CS_RUNTIME=0 and loaded DYLD_INSERT_LIBRARIES"
+
+  # Negative case 1 & 2: signed with --options runtime WITHOUT entitlements
   codesign --force --options runtime --sign - "$probe_bin" >/dev/null 2>&1
   codesign --verify --verbose=2 "$probe_bin" >/dev/null 2>&1
   local neg_flags
   neg_flags="$(verify_hardened_runtime_bitmask "$probe_bin")"
   set +e
   local neg_out
-  neg_out="$("$probe_bin" 2>&1)"
+  neg_out="$(DYLD_INSERT_LIBRARIES="$inject_dylib" "$probe_bin" 2>&1)"
   local neg_rc=$?
   set -e
-  if [[ "$neg_rc" -eq 0 ]]; then
-    echo "[sign_macos_release] ERROR: Negative MAP_JIT probe unexpectedly SUCCEEDED without allow-jit entitlement! (${neg_flags}, out=${neg_out})" >&2
-    rm -rf "$probe_dir"
+
+  if ! printf '%s\n' "$neg_out" | grep -q "CS_RUNTIME=1"; then
+    echo "[sign_macos_release] ERROR: Kernel csops did NOT activate CS_RUNTIME=1 on --options runtime binary! (${neg_flags}, out=${neg_out})" >&2
     exit 1
   fi
-  echo "[sign_macos_release] PASS (negative probe): --options runtime without allow-jit blocked MAP_JIT (${neg_flags}, rc=${neg_rc})"
+  if printf '%s\n' "$neg_out" | grep -q "DYLD_INJECTED=1"; then
+    echo "[sign_macos_release] ERROR: Hardened Runtime failed to block DYLD_INSERT_LIBRARIES! (${neg_flags}, out=${neg_out})" >&2
+    exit 1
+  fi
+  echo "[sign_macos_release] PASS (negative dyld/csops probe): kernel CS_RUNTIME=1 active and DYLD_INSERT_LIBRARIES blocked (${neg_flags})"
+
+  if [[ "$neg_rc" -ne 0 ]]; then
+    echo "[sign_macos_release] PASS (negative MAP_JIT probe): --options runtime without allow-jit blocked MAP_JIT (${neg_flags}, rc=${neg_rc})"
+  else
+    echo "[sign_macos_release] NOTE: Ad-hoc --options runtime (${neg_flags}) allowed MAP_JIT on this macOS version (out=$(printf '%s' "$neg_out" | tr '\n' ' ')); testing non-adhoc CS_RUNTIME (0x10000) enforcement..."
+    local non_adhoc_identity=""
+    if [[ -n "${APPLE_DEVELOPER_ID_IDENTITY:-}" ]]; then
+      non_adhoc_identity="${APPLE_DEVELOPER_ID_IDENTITY}"
+      codesign --force --options runtime --sign "$non_adhoc_identity" "$probe_bin" >/dev/null 2>&1
+    elif sudo -n true >/dev/null 2>&1; then
+      # On macOS 15, XNU/AMFI may exempt CS_ADHOC (0x10002) from MAP_JIT denial while strictly enforcing
+      # non-adhoc CS_RUNTIME (0x10000). Verify with an ephemeral self-signed code-signing certificate
+      # (cleaned up unconditionally by cleanup_probe trap).
+      local ephem_pw="reify-hr-probe-$$"
+      local ephem_cnf="${probe_dir}/cert.cnf"
+      local ephem_key="${probe_dir}/key.pem"
+      local ephem_p12="${probe_dir}/id.p12"
+      ephem_cert="${probe_dir}/cert.pem"
+      ephem_kc="${probe_dir}/ephemeral.keychain-db"
+      cat > "$ephem_cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+[dn]
+CN = Reify Ephemeral Hardened Runtime Probe
+[v3_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+      /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$ephem_key" -out "$ephem_cert" -days 1 -config "$ephem_cnf" >/dev/null 2>&1
+      /usr/bin/openssl pkcs12 -export -out "$ephem_p12" \
+        -inkey "$ephem_key" -in "$ephem_cert" -passout "pass:${ephem_pw}" >/dev/null 2>&1
+      ephem_sha1="$(/usr/bin/openssl x509 -in "$ephem_cert" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
+
+      while IFS= read -r line; do
+        line="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+        [[ -n "$line" ]] && orig_keychains+=("$line")
+      done < <(security list-keychains -d user)
+
+      security create-keychain -p "$ephem_pw" "$ephem_kc"
+      security unlock-keychain -p "$ephem_pw" "$ephem_kc"
+      security import "$ephem_p12" -k "$ephem_kc" -P "$ephem_pw" -T /usr/bin/codesign >/dev/null
+      security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$ephem_pw" "$ephem_kc" >/dev/null
+      sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$ephem_cert"
+      security list-keychains -d user -s "$ephem_kc" ${orig_keychains[@]+"${orig_keychains[@]}"}
+      keychains_modified=1
+
+      codesign --force --options runtime --keychain "$ephem_kc" --sign "$ephem_sha1" "$probe_bin" >/dev/null 2>&1
+    else
+      echo "[sign_macos_release] ERROR: Negative MAP_JIT probe unexpectedly SUCCEEDED without allow-jit entitlement on ad-hoc binary (${neg_flags}) and neither APPLE_DEVELOPER_ID_IDENTITY nor non-interactive sudo is available to test non-adhoc CS_RUNTIME!" >&2
+      exit 1
+    fi
+
+    codesign --verify --verbose=2 "$probe_bin" >/dev/null 2>&1
+    local non_adhoc_flags
+    non_adhoc_flags="$(verify_hardened_runtime_bitmask "$probe_bin")"
+    if printf '%s\n' "$non_adhoc_flags" | python3 -c 'import re,sys; m=re.search(r"0x([0-9a-fA-F]+)", sys.stdin.read()); sys.exit(0 if (m and (int(m.group(1),16)&0x2)==0) else 1)'; then
+      echo "[sign_macos_release] Signed negative probe with non-adhoc certificate (${non_adhoc_flags}, CS_ADHOC cleared)"
+    else
+      echo "[sign_macos_release] ERROR: Non-adhoc re-signing unexpectedly retained CS_ADHOC (${non_adhoc_flags})" >&2
+      exit 1
+    fi
+
+    set +e
+    local neg2_out
+    neg2_out="$(DYLD_INSERT_LIBRARIES="$inject_dylib" "$probe_bin" 2>&1)"
+    local neg2_rc=$?
+    set -e
+    if [[ "$neg2_rc" -eq 0 ]]; then
+      echo "[sign_macos_release] ERROR: Non-adhoc Hardened Runtime (${non_adhoc_flags}) STILL allowed MAP_JIT without allow-jit entitlement! (out=${neg2_out})" >&2
+      exit 1
+    fi
+    echo "[sign_macos_release] PASS (negative MAP_JIT probe, non-adhoc): --options runtime without allow-jit blocked MAP_JIT (${non_adhoc_flags}, rc=${neg2_rc})"
+  fi
 
   # Positive companion check: same binary re-signed WITH entitlements plist -> MUST SUCCEED!
   if [[ -f "$ENTITLEMENTS_PLIST" ]]; then
@@ -217,13 +357,17 @@ EOF
     local pos_out
     if ! pos_out="$("$probe_bin" 2>&1)"; then
       echo "[sign_macos_release] ERROR: Positive MAP_JIT probe FAILED even with allow-jit entitlement! (${pos_flags}, out=${pos_out})" >&2
-      rm -rf "$probe_dir"
       exit 1
     fi
-    echo "[sign_macos_release] PASS (positive probe): --options runtime with allow-jit executed MAP_JIT (${pos_flags}, ${pos_out})"
+    if ! printf '%s\n' "$pos_out" | grep -q "MAP_JIT_OK result=42" || ! printf '%s\n' "$pos_out" | grep -q "CS_RUNTIME=1"; then
+      echo "[sign_macos_release] ERROR: Positive MAP_JIT probe output missing expected markers (${pos_flags}, out=${pos_out})" >&2
+      exit 1
+    fi
+    echo "[sign_macos_release] PASS (positive probe): --options runtime with allow-jit executed MAP_JIT (${pos_flags}, MAP_JIT_OK result=42)"
   fi
 
-  rm -rf "$probe_dir"
+  cleanup_probe
+  trap - EXIT
 }
 
 if [[ -z "$TARGET_PATH" ]]; then

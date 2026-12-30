@@ -544,7 +544,12 @@ jobs:
           assert c["audio_backend"] == "headless_ring", c
           assert c["final_tick"] == 60, c
           assert p1["final_tick"] == 30, p1
-          assert p2["base_tick"] == 30 and p2["final_tick"] == 60, p2
+          assert (
+              p2["base_tick"] == 30
+              and p2["advanced_ticks"] == 30
+              and p2["ticks_committed"] == 30
+              and p2["final_tick"] == 60
+          ), p2
           if c["final_state_hash_64"] != p2["final_state_hash_64"]:
               raise SystemExit(
                   f"Fresh-process snapshot restore mismatch: continuous={c['final_state_hash_64']} vs resumed={p2['final_state_hash_64']}"
