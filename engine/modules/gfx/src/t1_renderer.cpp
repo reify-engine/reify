@@ -265,6 +265,7 @@ void T1FrameRecorder::reset(uint32_t default_w, uint32_t default_h) {
     light_exts_.clear();
     curr_bones_.clear();
     prev_bones_.clear();
+    skin_palette_ranges_.clear();
     morph_weights_.clear();
     ui_cmds_.clear();
     ui_causal_.clear();
@@ -313,7 +314,27 @@ uint32_t T1FrameRecorder::push_skin_pose(const T1DualQuat* curr_bones, const T1D
     } else {
         prev_bones_.insert(prev_bones_.end(), curr_bones, curr_bones + bone_count);
     }
+    skin_palette_ranges_.push_back(SkinPaletteRange{offset, bone_count});
     return offset;
+}
+
+bool T1FrameRecorder::lookup_skin_palette_bone_count(uint32_t offset, uint32_t& out_bone_count) const noexcept {
+    if (ext_curr_bones_ != nullptr || skin_palette_ranges_.empty()) {
+        return false;
+    }
+    auto it = std::upper_bound(
+        skin_palette_ranges_.begin(), skin_palette_ranges_.end(), offset,
+        [](uint32_t off, const SkinPaletteRange& r) { return off < r.offset; });
+    if (it != skin_palette_ranges_.begin()) {
+        --it;
+        if (offset < it->offset + it->bone_count) {
+            out_bone_count = (it->offset + it->bone_count) - offset;
+            return true;
+        }
+    }
+    // Offset does not lie inside any registered palette range: fail closed with 0 bones.
+    out_bone_count = 0u;
+    return true;
 }
 
 void T1FrameRecorder::set_skinned_morph_weights(uint32_t mesh_id, const float* weights, uint32_t weight_count,
@@ -1289,6 +1310,9 @@ bool T1Renderer::init(T1VulkanDevice& dev, const T1RendererConfig& cfg, std::str
         read_spv_words(cfg_.shader_spv_dir + "/t1_raster_inspect.vert.spv", cached_raster_vert_inspect_spv_);
     }
 
+    pending_desc_updates_.assign(dev_->frames_in_flight(), {});
+    velocity_cut_count_ = 0u;
+    instance_prev_generation_.clear();
     initialized_ = true;
     return true;
 }
@@ -2298,6 +2322,16 @@ void T1Renderer::shutdown() {
     auto destroy_tex = [&](TextureHandle& h) { if (h) { dev_->destroy_texture(h); h = {}; } };
     auto destroy_buf = [&](BufferHandle& h)  { if (h) { dev_->destroy_buffer(h);  h = {}; } };
 
+    for (auto& item : deferred_reclaims_) {
+        destroy_tex(item.tex_handle);
+        if (item.blas_index < blases_.size() && blases_[item.blas_index].as.handle != VK_NULL_HANDLE) {
+            dev_->destroy_accel_struct(blases_[item.blas_index].as);
+            blases_[item.blas_index] = BlasEntry{};
+        }
+    }
+    deferred_reclaims_.clear();
+    pending_desc_updates_.clear();
+
     for (auto& th : mat_textures_) destroy_tex(th);
     for (auto& th : ui_textures_)  destroy_tex(th);
     destroy_tex(default_white_tex_);
@@ -2385,13 +2419,27 @@ void T1Renderer::shutdown() {
     ds_local_shadow_draw_.clear();
     frame_bufs_.clear();
     meshes_.clear();
-    free_static_mesh_slots_.clear();
+    free_mesh_slots_.clear();
+    free_skin_slots_.clear();
     free_vbo_slices_.clear();
     free_ibo_slices_.clear();
+    free_skin_bind_slices_.clear();
+    free_skin_prev_slices_.clear();
+    free_morph_delta_slices_.clear();
+    free_blas_slots_.clear();
     skin_meshes_.clear();
     base_skin_seed_verts_.clear();
     materials_.clear();
     mat_textures_.clear();
+    mat_texture_gens_.clear();
+    mat_texture_alive_.clear();
+    free_mat_texture_slots_.clear();
+    instance_prev_generation_.clear();
+    scratch_inst_gens_.clear();
+    total_deferred_enqueued_  = 0u;
+    total_deferred_reclaimed_ = 0u;
+    stale_handle_rejections_  = 0u;
+    velocity_cut_count_       = 0u;
     soa_xforms_cache_.clear();
     soa_prev_xforms_cache_.clear();
     soa_metas_cache_.clear();
@@ -2499,6 +2547,175 @@ bool T1Renderer::alloc_buffer_slice(std::vector<FreeBufferSlice>& pool, uint32_t
     return false;
 }
 
+namespace {
+[[nodiscard]] constexpr uint32_t t1_next_asset_gen(uint32_t g) noexcept {
+    return (g == 0u || g >= 0x0FFFu) ? 1u : (g + 1u);
+}
+} // namespace
+
+uint32_t T1Renderer::deferred_frame_window() const noexcept {
+    const uint32_t fif = dev_ ? dev_->frames_in_flight() : 3u;
+    return std::max<uint32_t>(fif, 3u);
+}
+
+T1MeshHandle T1Renderer::mesh_handle(uint32_t mesh_id) const noexcept {
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive) return T1MeshHandle{};
+    return T1MeshHandle::make(mesh_id, meshes_[mesh_id].generation);
+}
+
+bool T1Renderer::is_valid_mesh_handle(T1MeshHandle handle) const noexcept {
+    if (!handle.valid()) return false;
+    const uint32_t s = handle.slot();
+    return s < meshes_.size() && meshes_[s].alive && meshes_[s].generation == handle.generation();
+}
+
+T1TextureHandle T1Renderer::texture_handle(uint32_t tex_slot) const noexcept {
+    if (tex_slot >= mat_textures_.size() || tex_slot >= mat_texture_alive_.size() ||
+        !mat_texture_alive_[tex_slot] || !mat_textures_[tex_slot]) {
+        return T1TextureHandle{};
+    }
+    return T1TextureHandle::make(tex_slot, mat_texture_gens_[tex_slot]);
+}
+
+bool T1Renderer::is_valid_texture_handle(T1TextureHandle handle) const noexcept {
+    if (!handle.valid()) return false;
+    const uint32_t s = handle.slot();
+    return s < mat_textures_.size() && s < mat_texture_alive_.size() &&
+           mat_texture_alive_[s] != 0u && mat_textures_[s] &&
+           mat_texture_gens_[s] == handle.generation();
+}
+
+void T1Renderer::reclaim_deferred_resources(bool force_wait_idle) {
+    if (!initialized_ || !dev_) return;
+    if (force_wait_idle) {
+        dev_->wait_idle();
+        dev_->reclaim_completed_uploads();
+        for (uint32_t s = 0u; s < pending_desc_updates_.size(); ++s) {
+            flush_pending_descriptor_updates(s);
+        }
+    } else {
+        dev_->reclaim_completed_uploads();
+    }
+
+    const uint64_t completed_tl = force_wait_idle ? UINT64_MAX : dev_->completed_timeline();
+    const uint64_t cur_frame    = force_wait_idle ? UINT64_MAX : frame_counter_;
+
+    size_t write_idx = 0u;
+    bool reclaimed_any_mesh = false;
+    for (size_t i = 0u; i < deferred_reclaims_.size(); ++i) {
+        auto& item = deferred_reclaims_[i];
+        const bool ready = force_wait_idle ||
+                           (cur_frame >= item.retire_frame && completed_tl >= item.retire_timeline);
+        if (!ready) {
+            if (write_idx != i) deferred_reclaims_[write_idx] = std::move(item);
+            ++write_idx;
+            continue;
+        }
+
+        if (item.vbo_capacity > 0u) {
+            return_free_slice(free_vbo_slices_, next_vertex_offset_, item.vbo_offset, item.vbo_capacity);
+        }
+        if (item.ibo_capacity > 0u) {
+            return_free_slice(free_ibo_slices_, next_index_offset_, item.ibo_offset, item.ibo_capacity);
+        }
+        if (item.skin_bind_cap > 0u) {
+            return_free_slice(free_skin_bind_slices_, next_skin_bind_off_, item.skin_bind_offset, item.skin_bind_cap);
+        }
+        if (item.skin_prev_cap > 0u) {
+            return_free_slice(free_skin_prev_slices_, next_skin_prev_off_, item.skin_prev_offset, item.skin_prev_cap);
+        }
+        if (item.morph_delta_cap > 0u) {
+            return_free_slice(free_morph_delta_slices_, next_morph_delta_off_, item.morph_delta_off, item.morph_delta_cap);
+        }
+        if (item.blas_index < blases_.size()) {
+            if (blases_[item.blas_index].as.handle != VK_NULL_HANDLE) {
+                dev_->destroy_accel_struct(blases_[item.blas_index].as);
+            }
+            blases_[item.blas_index] = BlasEntry{};
+            while (!blases_.empty() && blases_.back().as.handle == VK_NULL_HANDLE) {
+                blases_.pop_back();
+            }
+        }
+        if (item.skin_slot != T1_INVALID_INDEX && item.skin_slot < skin_meshes_.size()) {
+            auto it = std::lower_bound(free_skin_slots_.begin(), free_skin_slots_.end(), item.skin_slot);
+            if (it == free_skin_slots_.end() || *it != item.skin_slot) {
+                free_skin_slots_.insert(it, item.skin_slot);
+            }
+        }
+        if (item.mesh_slot != T1_INVALID_INDEX && item.mesh_slot < meshes_.size()) {
+            meshes_[item.mesh_slot].pending_retire = false;
+            auto it = std::lower_bound(free_mesh_slots_.begin(), free_mesh_slots_.end(), item.mesh_slot);
+            if (it == free_mesh_slots_.end() || *it != item.mesh_slot) {
+                free_mesh_slots_.insert(it, item.mesh_slot);
+            }
+            reclaimed_any_mesh = true;
+        }
+        if (item.tex_handle) {
+            dev_->destroy_texture(item.tex_handle);
+            item.tex_handle = {};
+        }
+        if (item.mat_tex_slot != T1_INVALID_INDEX && item.mat_tex_slot < mat_textures_.size()) {
+            auto it = std::lower_bound(free_mat_texture_slots_.begin(), free_mat_texture_slots_.end(), item.mat_tex_slot);
+            if (it == free_mat_texture_slots_.end() || *it != item.mat_tex_slot) {
+                free_mat_texture_slots_.insert(it, item.mat_tex_slot);
+            }
+        }
+        ++total_deferred_reclaimed_;
+    }
+    deferred_reclaims_.resize(write_idx);
+
+    if (reclaimed_any_mesh && next_meshlet_offset_ > 0u) {
+        bool any_meshlet_live = false;
+        for (const auto& m : meshes_) {
+            if ((m.alive || m.pending_retire) && m.meshlet_count > 0u) {
+                any_meshlet_live = true;
+                break;
+            }
+        }
+        if (!any_meshlet_live) {
+            next_meshlet_offset_      = 0u;
+            next_meshlet_vert_offset_ = 0u;
+            next_meshlet_tri_offset_  = 0u;
+        }
+    }
+}
+
+T1AssetLifecycleStats T1Renderer::asset_lifecycle_stats() const noexcept {
+    T1AssetLifecycleStats st{};
+    st.pending_deferred_reclaims = static_cast<uint32_t>(deferred_reclaims_.size());
+    st.total_deferred_enqueued   = total_deferred_enqueued_;
+    st.total_deferred_reclaimed  = total_deferred_reclaimed_;
+    st.stale_handle_rejections   = stale_handle_rejections_;
+    st.vbo_high_water_verts      = next_vertex_offset_;
+    st.ibo_high_water_indices    = next_index_offset_;
+    st.deferred_frame_window     = deferred_frame_window();
+
+    for (const auto& m : meshes_) {
+        if (!m.alive) continue;
+        if (m.is_skinned) ++st.live_skinned_meshes;
+        else              ++st.live_static_meshes;
+    }
+    for (size_t i = 0u; i < mat_texture_alive_.size(); ++i) {
+        if (mat_texture_alive_[i]) ++st.live_material_textures;
+    }
+    auto free_sum = [](const std::vector<FreeBufferSlice>& pool) -> uint32_t {
+        uint32_t sum = 0u;
+        for (const auto& s : pool) sum += s.count;
+        return sum;
+    };
+    const uint32_t vbo_free   = free_sum(free_vbo_slices_);
+    const uint32_t ibo_free   = free_sum(free_ibo_slices_);
+    const uint32_t sbind_free = free_sum(free_skin_bind_slices_);
+    const uint32_t sprev_free = free_sum(free_skin_prev_slices_);
+    const uint32_t md_free    = free_sum(free_morph_delta_slices_);
+    st.vbo_used_verts         = (next_vertex_offset_ > vbo_free) ? (next_vertex_offset_ - vbo_free) : 0u;
+    st.ibo_used_indices       = (next_index_offset_ > ibo_free) ? (next_index_offset_ - ibo_free) : 0u;
+    st.skin_bind_used_verts   = (next_skin_bind_off_ > sbind_free) ? (next_skin_bind_off_ - sbind_free) : 0u;
+    st.skin_prev_used_verts   = (next_skin_prev_off_ > sprev_free) ? (next_skin_prev_off_ - sprev_free) : 0u;
+    st.morph_delta_used_elems = (next_morph_delta_off_ > md_free) ? (next_morph_delta_off_ - md_free) : 0u;
+    return st;
+}
+
 uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t vert_count,
                                           const uint32_t* indices, uint32_t index_count,
                                           std::string* out_error) {
@@ -2510,33 +2727,40 @@ uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t ver
         record_resource_error("register_static_mesh failed: null data or zero vertex/index count", out_error);
         return T1_INVALID_INDEX;
     }
-    const bool reuse_slot = !free_static_mesh_slots_.empty();
+    const bool reuse_slot = !free_mesh_slots_.empty();
     if (!reuse_slot && meshes_.size() >= cfg_.max_meshes) {
         record_resource_error("register_static_mesh failed: unified mesh capacity exceeded", out_error);
         return T1_INVALID_INDEX;
     }
 
-    const auto saved_vbo_pool = free_vbo_slices_;
+    const auto saved_vbo_pool   = free_vbo_slices_;
+    const auto saved_ibo_pool   = free_ibo_slices_;
     const uint32_t saved_next_v = next_vertex_offset_;
+    const uint32_t saved_next_i = next_index_offset_;
     uint32_t voff = 0u, vcap = 0u, ioff = 0u, icap = 0u;
     if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, voff, vcap) ||
         !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, ioff, icap)) {
         free_vbo_slices_    = saved_vbo_pool;
+        free_ibo_slices_    = saved_ibo_pool;
         next_vertex_offset_ = saved_next_v;
+        next_index_offset_  = saved_next_i;
         record_resource_error("register_static_mesh failed: unified vertex/index capacity exceeded", out_error);
         return T1_INVALID_INDEX;
     }
 
     uint32_t mesh_id = 0u;
+    uint32_t gen     = 1u;
     if (reuse_slot) {
-        mesh_id = free_static_mesh_slots_.front();
-        free_static_mesh_slots_.erase(free_static_mesh_slots_.begin());
+        mesh_id = free_mesh_slots_.front();
+        free_mesh_slots_.erase(free_mesh_slots_.begin());
+        gen = (meshes_[mesh_id].generation == 0u) ? 1u : meshes_[mesh_id].generation;
     } else {
         mesh_id = static_cast<uint32_t>(meshes_.size());
     }
 
     T1MeshAllocation alloc{};
     alloc.mesh_id         = mesh_id;
+    alloc.generation      = gen;
     alloc.vertex_offset   = voff;
     alloc.vertex_count    = vert_count;
     alloc.vertex_capacity = vcap;
@@ -2544,9 +2768,11 @@ uint32_t T1Renderer::register_static_mesh(const ReifyVertex* verts, uint32_t ver
     alloc.index_count     = index_count;
     alloc.index_capacity  = icap;
     alloc.alive           = true;
+    alloc.pending_retire  = false;
     alloc.is_skinned      = false;
     alloc.skin_slot       = T1_INVALID_INDEX;
     alloc.default_mat_id  = verts[0].material_index;
+    alloc.created_frame   = frame_counter_;
 
     (void)dev_->upload_buffer_async(unified_vbo_, verts,
                                     static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex),
@@ -2589,52 +2815,129 @@ bool T1Renderer::update_static_mesh(uint32_t mesh_id,
     }
 
     auto& alloc = meshes_[mesh_id];
-    uint32_t voff = alloc.vertex_offset;
-    uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
-    uint32_t ioff = alloc.index_offset;
-    uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+    const uint32_t old_voff          = alloc.vertex_offset;
+    const uint32_t old_vcap          = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+    const uint32_t old_ioff          = alloc.index_offset;
+    const uint32_t old_icap          = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+    const uint32_t old_blas          = alloc.blas_index;
+    const uint64_t old_created_frame = alloc.created_frame;
+    const bool     never_rendered    = (old_created_frame == frame_counter_);
 
-    if (vert_count > vcap || index_count > icap) {
-        const auto saved_vbo_pool   = free_vbo_slices_;
-        const auto saved_ibo_pool   = free_ibo_slices_;
-        const uint32_t saved_next_v = next_vertex_offset_;
-        const uint32_t saved_next_i = next_index_offset_;
-        return_free_slice(free_vbo_slices_, next_vertex_offset_, voff, vcap);
-        return_free_slice(free_ibo_slices_, next_index_offset_, ioff, icap);
-        if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, voff, vcap) ||
-            !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, ioff, icap)) {
-            free_vbo_slices_    = saved_vbo_pool;
-            free_ibo_slices_    = saved_ibo_pool;
-            next_vertex_offset_ = saved_next_v;
-            next_index_offset_  = saved_next_i;
+    // Copy-On-Write (COW): allocate NEW slices FIRST without disturbing the live allocation.
+    // On failure, the existing mesh stays completely intact; on success, old slices & BLAS enter
+    // the 3-frame deferred reclaim queue so in-flight GPU frames never see overwritten geometry.
+    // When this mesh has never been referenced by any GPU frame (`never_rendered`) and tight capacity
+    // prevents simultaneous old+new slices, coalesce the unreferenced old slices first.
+    const auto saved_vbo_pool   = free_vbo_slices_;
+    const auto saved_ibo_pool   = free_ibo_slices_;
+    const uint32_t saved_next_v = next_vertex_offset_;
+    const uint32_t saved_next_i = next_index_offset_;
+    uint32_t new_voff = 0u, new_vcap = 0u, new_ioff = 0u, new_icap = 0u;
+    bool old_already_reclaimed = false;
+    if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, new_voff, new_vcap) ||
+        !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, new_ioff, new_icap)) {
+        free_vbo_slices_    = saved_vbo_pool;
+        free_ibo_slices_    = saved_ibo_pool;
+        next_vertex_offset_ = saved_next_v;
+        next_index_offset_  = saved_next_i;
+        bool coalesced_ok = false;
+        if (never_rendered && vert_count <= cfg_.max_vertices && index_count <= cfg_.max_indices) {
+            return_free_slice(free_vbo_slices_, next_vertex_offset_, old_voff, old_vcap);
+            return_free_slice(free_ibo_slices_, next_index_offset_, old_ioff, old_icap);
+            if (alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, new_voff, new_vcap) &&
+                alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, new_ioff, new_icap)) {
+                coalesced_ok          = true;
+                old_already_reclaimed = true;
+            } else {
+                free_vbo_slices_    = saved_vbo_pool;
+                free_ibo_slices_    = saved_ibo_pool;
+                next_vertex_offset_ = saved_next_v;
+                next_index_offset_  = saved_next_i;
+            }
+        }
+        if (!coalesced_ok) {
             record_resource_error("update_static_mesh failed: unified vertex/index capacity exceeded", out_error);
             return false;
         }
     }
 
-    alloc.vertex_offset   = voff;
-    alloc.vertex_count    = vert_count;
-    alloc.vertex_capacity = vcap;
-    alloc.index_offset    = ioff;
-    alloc.index_count     = index_count;
-    alloc.index_capacity  = icap;
-    alloc.default_mat_id  = verts[0].material_index;
-
-    (void)dev_->upload_buffer_async(unified_vbo_, verts,
-                                    static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex),
-                                    static_cast<uint64_t>(alloc.vertex_offset) * sizeof(ReifyVertex));
-    (void)dev_->upload_buffer_async(unified_ibo_, indices,
-                                    static_cast<uint64_t>(index_count) * sizeof(uint32_t),
-                                    static_cast<uint64_t>(alloc.index_offset) * sizeof(uint32_t));
-
-    build_meshlets_for_mesh(verts, vert_count, indices, index_count, false,
-                            alloc.meshlet_offset, alloc.meshlet_count, alloc.bound_sphere);
-    if (cfg_.max_tier >= QualityTier::T3) {
-        alloc.blas_index = create_blas_for_mesh(alloc.vertex_offset, vert_count,
-                                                alloc.index_offset, index_count, false);
+    if (!dev_->upload_buffer_async(unified_vbo_, verts,
+                                   static_cast<uint64_t>(vert_count) * sizeof(ReifyVertex),
+                                   static_cast<uint64_t>(new_voff) * sizeof(ReifyVertex)) ||
+        !dev_->upload_buffer_async(unified_ibo_, indices,
+                                   static_cast<uint64_t>(index_count) * sizeof(uint32_t),
+                                   static_cast<uint64_t>(new_ioff) * sizeof(uint32_t))) {
+        free_vbo_slices_    = saved_vbo_pool;
+        free_ibo_slices_    = saved_ibo_pool;
+        next_vertex_offset_ = saved_next_v;
+        next_index_offset_  = saved_next_i;
+        record_resource_error("update_static_mesh failed: GPU staging upload failed (existing mesh preserved)", out_error);
+        return false;
     }
+
+    uint32_t new_ml_off = 0u, new_ml_cnt = 0u;
+    float new_sphere[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    build_meshlets_for_mesh(verts, vert_count, indices, index_count, false,
+                            new_ml_off, new_ml_cnt, new_sphere);
+    uint32_t new_blas = T1_INVALID_INDEX;
+    if (cfg_.max_tier >= QualityTier::T3) {
+        new_blas = create_blas_for_mesh(new_voff, vert_count, new_ioff, index_count, false);
+    }
+
+    alloc.vertex_offset   = new_voff;
+    alloc.vertex_count    = vert_count;
+    alloc.vertex_capacity = new_vcap;
+    alloc.index_offset    = new_ioff;
+    alloc.index_count     = index_count;
+    alloc.index_capacity  = new_icap;
+    alloc.meshlet_offset  = new_ml_off;
+    alloc.meshlet_count   = new_ml_cnt;
+    alloc.blas_index      = new_blas;
+    std::memcpy(alloc.bound_sphere, new_sphere, sizeof(new_sphere));
+    alloc.default_mat_id  = verts[0].material_index;
+    alloc.created_frame   = frame_counter_;
     upload_gpu_mesh_desc(mesh_id);
+
+    if (never_rendered) {
+        if (!old_already_reclaimed) {
+            return_free_slice(free_vbo_slices_, next_vertex_offset_, old_voff, old_vcap);
+            return_free_slice(free_ibo_slices_, next_index_offset_, old_ioff, old_icap);
+        }
+        if (old_blas != T1_INVALID_INDEX && old_blas < blases_.size()) {
+            if (blases_[old_blas].as.handle != VK_NULL_HANDLE) {
+                dev_->destroy_accel_struct(blases_[old_blas].as);
+            }
+            blases_[old_blas] = BlasEntry{};
+            while (!blases_.empty() && blases_.back().as.handle == VK_NULL_HANDLE) {
+                blases_.pop_back();
+            }
+            tlas_valid_content_ = false;
+        }
+    } else {
+        DeferredAssetReclaim d{};
+        d.retire_frame    = frame_counter_ + deferred_frame_window();
+        d.retire_timeline = dev_->submitted_timeline();
+        d.vbo_offset      = old_voff;
+        d.vbo_capacity    = old_vcap;
+        d.ibo_offset      = old_ioff;
+        d.ibo_capacity    = old_icap;
+        d.blas_index      = old_blas;
+        deferred_reclaims_.push_back(d);
+        ++total_deferred_enqueued_;
+    }
     return true;
+}
+
+bool T1Renderer::update_static_mesh(T1MeshHandle handle,
+                                    const ReifyVertex* verts, uint32_t vert_count,
+                                    const uint32_t* indices, uint32_t index_count,
+                                    std::string* out_error) {
+    if (!is_valid_mesh_handle(handle)) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: update_static_mesh rejected stale or invalid handle", out_error);
+        return false;
+    }
+    return update_static_mesh(handle.slot(), verts, vert_count, indices, index_count, out_error);
 }
 
 bool T1Renderer::unregister_static_mesh(uint32_t mesh_id, std::string* out_error) {
@@ -2643,16 +2946,21 @@ bool T1Renderer::unregister_static_mesh(uint32_t mesh_id, std::string* out_error
         return false;
     }
     if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || meshes_[mesh_id].is_skinned) {
-        record_resource_error("unregister_static_mesh failed: invalid, already unregistered, or skinned mesh_id", out_error);
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unregister_static_mesh failed: invalid, already unregistered, or skinned mesh_id", out_error);
         return false;
     }
     auto& alloc = meshes_[mesh_id];
-    const uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
-    const uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
-    return_free_slice(free_vbo_slices_, next_vertex_offset_, alloc.vertex_offset, vcap);
-    return_free_slice(free_ibo_slices_, next_index_offset_, alloc.index_offset, icap);
+    const uint32_t voff           = alloc.vertex_offset;
+    const uint32_t vcap           = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+    const uint32_t ioff           = alloc.index_offset;
+    const uint32_t icap           = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+    const uint32_t blas           = alloc.blas_index;
+    const bool     never_rendered = (alloc.created_frame == frame_counter_);
 
     alloc.alive           = false;
+    alloc.pending_retire  = !never_rendered;
+    alloc.generation      = t1_next_asset_gen(alloc.generation);
     alloc.vertex_offset   = 0u;
     alloc.vertex_count    = 0u;
     alloc.vertex_capacity = 0u;
@@ -2661,15 +2969,133 @@ bool T1Renderer::unregister_static_mesh(uint32_t mesh_id, std::string* out_error
     alloc.index_capacity  = 0u;
     alloc.meshlet_offset  = 0u;
     alloc.meshlet_count   = 0u;
+    alloc.blas_index      = T1_INVALID_INDEX;
     alloc.bound_sphere[0] = 0.0f; alloc.bound_sphere[1] = 0.0f;
     alloc.bound_sphere[2] = 0.0f; alloc.bound_sphere[3] = 0.0f;
     upload_gpu_mesh_desc(mesh_id);
 
-    auto it = std::lower_bound(free_static_mesh_slots_.begin(), free_static_mesh_slots_.end(), mesh_id);
-    if (it == free_static_mesh_slots_.end() || *it != mesh_id) {
-        free_static_mesh_slots_.insert(it, mesh_id);
+    if (never_rendered) {
+        return_free_slice(free_vbo_slices_, next_vertex_offset_, voff, vcap);
+        return_free_slice(free_ibo_slices_, next_index_offset_, ioff, icap);
+        if (blas != T1_INVALID_INDEX && blas < blases_.size()) {
+            if (blases_[blas].as.handle != VK_NULL_HANDLE) {
+                dev_->destroy_accel_struct(blases_[blas].as);
+            }
+            blases_[blas] = BlasEntry{};
+            while (!blases_.empty() && blases_.back().as.handle == VK_NULL_HANDLE) {
+                blases_.pop_back();
+            }
+            tlas_valid_content_ = false;
+        }
+        free_mesh_slots_.push_back(mesh_id);
+    } else {
+        DeferredAssetReclaim d{};
+        d.retire_frame    = frame_counter_ + deferred_frame_window();
+        d.retire_timeline = dev_->submitted_timeline();
+        d.mesh_slot       = mesh_id;
+        d.vbo_offset      = voff;
+        d.vbo_capacity    = vcap;
+        d.ibo_offset      = ioff;
+        d.ibo_capacity    = icap;
+        d.blas_index      = blas;
+        deferred_reclaims_.push_back(d);
+        ++total_deferred_enqueued_;
     }
     return true;
+}
+
+bool T1Renderer::unregister_skinned_mesh(uint32_t mesh_id, std::string* out_error) {
+    if (!initialized_) {
+        record_resource_error("unregister_skinned_mesh failed: renderer is not initialized", out_error);
+        return false;
+    }
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || !meshes_[mesh_id].is_skinned) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unregister_skinned_mesh failed: invalid, already unregistered, or non-skinned mesh_id", out_error);
+        return false;
+    }
+    auto& alloc = meshes_[mesh_id];
+    const uint32_t skin_slot = alloc.skin_slot;
+    const uint32_t voff = alloc.vertex_offset;
+    const uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
+    const uint32_t ioff = alloc.index_offset;
+    const uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
+    const uint32_t blas = alloc.blas_index;
+
+    DeferredAssetReclaim d{};
+    d.retire_frame    = frame_counter_ + deferred_frame_window();
+    d.retire_timeline = dev_->submitted_timeline();
+    d.mesh_slot       = mesh_id;
+    d.skin_slot       = skin_slot;
+    d.vbo_offset      = voff;
+    d.vbo_capacity    = vcap;
+    d.blas_index      = blas;
+
+    if (skin_slot < skin_meshes_.size()) {
+        auto& sk = skin_meshes_[skin_slot];
+        d.skin_prev_offset = sk.prev_vertex_offset;
+        d.skin_prev_cap    = (sk.prev_capacity > 0u) ? sk.prev_capacity : sk.vertex_count;
+        if (sk.owns_bind_and_ibo) {
+            d.ibo_offset       = ioff;
+            d.ibo_capacity     = icap;
+            d.skin_bind_offset = sk.bind_offset;
+            d.skin_bind_cap    = (sk.bind_capacity > 0u) ? sk.bind_capacity : sk.vertex_count;
+            d.morph_delta_off  = sk.morph_delta_offset;
+            d.morph_delta_cap  = sk.morph_delta_capacity;
+        }
+        sk.alive                = false;
+        sk.morph_target_count   = 0u;
+        sk.morph_delta_offset   = 0u;
+        sk.morph_delta_capacity = 0u;
+    }
+
+    if (mesh_id < base_skin_seed_verts_.size()) {
+        base_skin_seed_verts_[mesh_id].clear();
+    }
+
+    alloc.alive           = false;
+    alloc.pending_retire  = true;
+    alloc.is_skinned      = false;
+    alloc.skin_slot       = T1_INVALID_INDEX;
+    alloc.generation      = t1_next_asset_gen(alloc.generation);
+    alloc.vertex_offset   = 0u;
+    alloc.vertex_count    = 0u;
+    alloc.vertex_capacity = 0u;
+    alloc.index_offset    = 0u;
+    alloc.index_count     = 0u;
+    alloc.index_capacity  = 0u;
+    alloc.meshlet_offset  = 0u;
+    alloc.meshlet_count   = 0u;
+    alloc.blas_index      = T1_INVALID_INDEX;
+    alloc.bound_sphere[0] = 0.0f; alloc.bound_sphere[1] = 0.0f;
+    alloc.bound_sphere[2] = 0.0f; alloc.bound_sphere[3] = 0.0f;
+    upload_gpu_mesh_desc(mesh_id);
+
+    deferred_reclaims_.push_back(d);
+    ++total_deferred_enqueued_;
+    return true;
+}
+
+bool T1Renderer::unregister_skinned_mesh(T1MeshHandle handle, std::string* out_error) {
+    if (!is_valid_mesh_handle(handle)) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unregister_skinned_mesh rejected stale or invalid handle", out_error);
+        return false;
+    }
+    return unregister_skinned_mesh(handle.slot(), out_error);
+}
+
+bool T1Renderer::unload_mesh(T1MeshHandle handle, std::string* out_error) {
+    if (!is_valid_mesh_handle(handle)) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unload_mesh rejected stale or invalid handle", out_error);
+        return false;
+    }
+    const uint32_t s = handle.slot();
+    if (meshes_[s].is_skinned) {
+        return unregister_skinned_mesh(s, out_error);
+    }
+    return unregister_static_mesh(s, out_error);
 }
 
 uint32_t T1Renderer::register_skinned_mesh(const T1SkinBindVertex* bind_verts, uint32_t vert_count,
@@ -2700,34 +3126,86 @@ uint32_t T1Renderer::register_skinned_mesh_8(const T1SkinBindVertex8* bind_verts
         record_resource_error("register_skinned_mesh_8 failed: null data or zero vertex/index count", out_error);
         return T1_INVALID_INDEX;
     }
-    if (meshes_.size() >= cfg_.max_meshes ||
-        next_vertex_offset_ + vert_count > cfg_.max_vertices ||
-        next_index_offset_ + index_count > cfg_.max_indices ||
-        next_skin_bind_off_ + vert_count > cfg_.max_skin_bind_verts ||
-        next_skin_prev_off_ + vert_count > prev_skin_cap) {
+    const bool reuse_mesh = !free_mesh_slots_.empty();
+    const bool reuse_skin = !free_skin_slots_.empty();
+    if ((!reuse_mesh && meshes_.size() >= cfg_.max_meshes) ||
+        (!reuse_skin && skin_meshes_.size() >= cfg_.max_meshes)) {
+        record_resource_error("register_skinned_mesh_8 failed: unified skinned mesh slot capacity exceeded", out_error);
+        return T1_INVALID_INDEX;
+    }
+
+    const auto saved_vbo   = free_vbo_slices_;
+    const auto saved_ibo   = free_ibo_slices_;
+    const auto saved_sbind = free_skin_bind_slices_;
+    const auto saved_sprev = free_skin_prev_slices_;
+    const uint32_t saved_nv = next_vertex_offset_;
+    const uint32_t saved_ni = next_index_offset_;
+    const uint32_t saved_nb = next_skin_bind_off_;
+    const uint32_t saved_np = next_skin_prev_off_;
+
+    uint32_t voff = 0u, vcap = 0u, ioff = 0u, icap = 0u;
+    uint32_t boff = 0u, bcap = 0u, poff = 0u, pcap = 0u;
+    if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, vert_count, voff, vcap) ||
+        !alloc_buffer_slice(free_ibo_slices_, next_index_offset_, cfg_.max_indices, index_count, ioff, icap) ||
+        !alloc_buffer_slice(free_skin_bind_slices_, next_skin_bind_off_, cfg_.max_skin_bind_verts, vert_count, boff, bcap) ||
+        !alloc_buffer_slice(free_skin_prev_slices_, next_skin_prev_off_, prev_skin_cap, vert_count, poff, pcap)) {
+        free_vbo_slices_       = saved_vbo;
+        free_ibo_slices_       = saved_ibo;
+        free_skin_bind_slices_ = saved_sbind;
+        free_skin_prev_slices_ = saved_sprev;
+        next_vertex_offset_    = saved_nv;
+        next_index_offset_     = saved_ni;
+        next_skin_bind_off_    = saved_nb;
+        next_skin_prev_off_    = saved_np;
         record_resource_error("register_skinned_mesh_8 failed: unified skinned mesh capacity exceeded", out_error);
         return T1_INVALID_INDEX;
     }
 
+    uint32_t mesh_id = 0u;
+    uint32_t gen     = 1u;
+    if (reuse_mesh) {
+        mesh_id = free_mesh_slots_.front();
+        free_mesh_slots_.erase(free_mesh_slots_.begin());
+        gen = (meshes_[mesh_id].generation == 0u) ? 1u : meshes_[mesh_id].generation;
+    } else {
+        mesh_id = static_cast<uint32_t>(meshes_.size());
+    }
+    uint32_t skin_slot = 0u;
+    if (reuse_skin) {
+        skin_slot = free_skin_slots_.front();
+        free_skin_slots_.erase(free_skin_slots_.begin());
+    } else {
+        skin_slot = static_cast<uint32_t>(skin_meshes_.size());
+    }
+
     // Reserve output slice in the EXACT SAME unified 64B ReifyVertex buffer!
     T1SkinMeshAllocation sk{};
-    sk.skin_slot          = static_cast<uint32_t>(skin_meshes_.size());
-    sk.mesh_id            = static_cast<uint32_t>(meshes_.size());
-    sk.bind_offset        = next_skin_bind_off_;
-    sk.vertex_count       = vert_count;
-    sk.out_vertex_offset  = next_vertex_offset_;
-    sk.prev_vertex_offset = next_skin_prev_off_;
-    sk.bone_count         = bone_count;
+    sk.skin_slot            = skin_slot;
+    sk.mesh_id              = mesh_id;
+    sk.bind_offset          = boff;
+    sk.bind_capacity        = bcap;
+    sk.vertex_count         = vert_count;
+    sk.out_vertex_offset    = voff;
+    sk.prev_vertex_offset   = poff;
+    sk.prev_capacity        = pcap;
+    sk.bone_count           = bone_count;
+    sk.owns_bind_and_ibo    = true;
+    sk.alive                = true;
 
     T1MeshAllocation alloc{};
-    alloc.mesh_id        = sk.mesh_id;
-    alloc.vertex_offset  = next_vertex_offset_;
-    alloc.vertex_count   = vert_count;
-    alloc.index_offset   = next_index_offset_;
-    alloc.index_count    = index_count;
-    alloc.is_skinned     = true;
-    alloc.skin_slot      = sk.skin_slot;
-    alloc.default_mat_id = bind_verts[0].material_index;
+    alloc.mesh_id         = mesh_id;
+    alloc.generation      = gen;
+    alloc.vertex_offset   = voff;
+    alloc.vertex_count    = vert_count;
+    alloc.vertex_capacity = vcap;
+    alloc.index_offset    = ioff;
+    alloc.index_count     = index_count;
+    alloc.index_capacity  = icap;
+    alloc.alive           = true;
+    alloc.pending_retire  = false;
+    alloc.is_skinned      = true;
+    alloc.skin_slot       = sk.skin_slot;
+    alloc.default_mat_id  = bind_verts[0].material_index;
 
     (void)dev_->upload_buffer_async(skin_bind_buf_, bind_verts,
                                     static_cast<uint64_t>(vert_count) * sizeof(T1SkinBindVertex8),
@@ -2772,12 +3250,16 @@ uint32_t T1Renderer::register_skinned_mesh_8(const T1SkinBindVertex8* bind_verts
     }
     base_skin_seed_verts_[alloc.mesh_id] = std::move(seed);
 
-    next_skin_bind_off_ += vert_count;
-    next_skin_prev_off_ += vert_count;
-    next_vertex_offset_ += vert_count;
-    next_index_offset_  += index_count;
-    skin_meshes_.push_back(sk);
-    meshes_.push_back(alloc);
+    if (reuse_skin) {
+        skin_meshes_[skin_slot] = sk;
+    } else {
+        skin_meshes_.push_back(sk);
+    }
+    if (reuse_mesh) {
+        meshes_[mesh_id] = alloc;
+    } else {
+        meshes_.push_back(alloc);
+    }
     upload_gpu_mesh_desc(alloc.mesh_id);
     return alloc.mesh_id;
 }
@@ -2790,7 +3272,7 @@ bool T1Renderer::set_mesh_morph_targets(uint32_t mesh_id,
         record_resource_error("set_mesh_morph_targets failed: renderer is not initialized", out_error);
         return false;
     }
-    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].is_skinned) {
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || !meshes_[mesh_id].is_skinned) {
         record_resource_error("set_mesh_morph_targets failed: mesh_id is invalid or not a skinned/deformable mesh", out_error);
         return false;
     }
@@ -2800,7 +3282,18 @@ bool T1Renderer::set_mesh_morph_targets(uint32_t mesh_id,
     }
     auto& sk = skin_meshes_[meshes_[mesh_id].skin_slot];
     if (target_count == 0u || !targets) {
-        sk.morph_target_count = 0u;
+        if (sk.owns_bind_and_ibo && sk.morph_delta_capacity > 0u) {
+            DeferredAssetReclaim d{};
+            d.retire_frame    = frame_counter_ + deferred_frame_window();
+            d.retire_timeline = dev_->submitted_timeline();
+            d.morph_delta_off = sk.morph_delta_offset;
+            d.morph_delta_cap = sk.morph_delta_capacity;
+            deferred_reclaims_.push_back(d);
+            ++total_deferred_enqueued_;
+        }
+        sk.morph_target_count   = 0u;
+        sk.morph_delta_offset   = 0u;
+        sk.morph_delta_capacity = 0u;
         upload_gpu_mesh_desc(mesh_id);
         return true;
     }
@@ -2818,8 +3311,11 @@ bool T1Renderer::set_mesh_morph_targets(uint32_t mesh_id,
     }
 
     const uint32_t total_elems = static_cast<uint32_t>(total_elems_u64);
-    const uint64_t needed_cap_u64 = static_cast<uint64_t>(next_morph_delta_off_) + total_elems;
-    if (needed_cap_u64 > static_cast<uint64_t>(morph_delta_cap_)) {
+    uint32_t base_off = 0u;
+    uint32_t base_cap = 0u;
+    if (!alloc_buffer_slice(free_morph_delta_slices_, next_morph_delta_off_, morph_delta_cap_,
+                            total_elems, base_off, base_cap)) {
+        const uint64_t needed_cap_u64 = static_cast<uint64_t>(next_morph_delta_off_) + total_elems;
         const uint32_t new_cap = static_cast<uint32_t>(
             std::max<uint64_t>(needed_cap_u64, static_cast<uint64_t>(morph_delta_cap_) * 2ull));
         vkDeviceWaitIdle(dev_->device());
@@ -2852,18 +3348,29 @@ bool T1Renderer::set_mesh_morph_targets(uint32_t mesh_id,
             };
             vkUpdateDescriptorSets(dev_->device(), 1u, &w, 0u, nullptr);
         }
+        base_off = next_morph_delta_off_;
+        base_cap = total_elems;
+        next_morph_delta_off_ += total_elems;
     }
 
-    const uint32_t base_off = next_morph_delta_off_;
     for (uint32_t t = 0u; t < target_count; ++t) {
         const uint64_t dst_off = static_cast<uint64_t>(base_off + t * vcnt) * sizeof(T1MorphDelta);
         (void)dev_->upload_buffer_async(morph_delta_buf_, targets[t].deltas.data(),
                                         static_cast<uint64_t>(vcnt) * sizeof(T1MorphDelta), dst_off);
     }
-    next_morph_delta_off_ += total_elems;
-    sk.morph_delta_offset  = base_off;
-    sk.morph_target_count  = target_count;
-    has_any_morph_mesh_    = true;
+    if (sk.owns_bind_and_ibo && sk.morph_delta_capacity > 0u) {
+        DeferredAssetReclaim d{};
+        d.retire_frame    = frame_counter_ + deferred_frame_window();
+        d.retire_timeline = dev_->submitted_timeline();
+        d.morph_delta_off = sk.morph_delta_offset;
+        d.morph_delta_cap = sk.morph_delta_capacity;
+        deferred_reclaims_.push_back(d);
+        ++total_deferred_enqueued_;
+    }
+    sk.morph_delta_offset   = base_off;
+    sk.morph_delta_capacity = base_cap;
+    sk.morph_target_count   = target_count;
+    has_any_morph_mesh_     = true;
 
     // Expand bounding sphere slightly to avoid false frustum culling when morphs displace silhouette
     float max_disp = 0.0f;
@@ -2882,9 +3389,9 @@ bool T1Renderer::set_mesh_morph_targets(uint32_t mesh_id,
 }
 
 uint32_t T1Renderer::mesh_morph_target_count(uint32_t mesh_id) const noexcept {
-    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].is_skinned) return 0u;
+    if (mesh_id >= meshes_.size() || !meshes_[mesh_id].alive || !meshes_[mesh_id].is_skinned) return 0u;
     const uint32_t s = meshes_[mesh_id].skin_slot;
-    if (s >= skin_meshes_.size()) return 0u;
+    if (s >= skin_meshes_.size() || !skin_meshes_[s].alive) return 0u;
     return skin_meshes_[s].morph_target_count;
 }
 
@@ -2894,29 +3401,69 @@ uint32_t T1Renderer::clone_skinned_mesh_slot(uint32_t base_skin_mesh_id,
         record_resource_error("clone_skinned_mesh_slot failed: renderer is not initialized", out_error);
         return T1_INVALID_INDEX;
     }
-    if (base_skin_mesh_id >= meshes_.size() || !meshes_[base_skin_mesh_id].is_skinned) {
+    if (base_skin_mesh_id >= meshes_.size() || !meshes_[base_skin_mesh_id].alive || !meshes_[base_skin_mesh_id].is_skinned) {
         record_resource_error("clone_skinned_mesh_slot failed: invalid or non-skinned base mesh id", out_error);
         return T1_INVALID_INDEX;
     }
     const T1MeshAllocation     base_m  = meshes_[base_skin_mesh_id];
     const T1SkinMeshAllocation base_sk = skin_meshes_[base_m.skin_slot];
     const uint32_t prev_skin_cap = std::max(cfg_.max_skin_out_verts, cfg_.max_skin_bind_verts);
-    if (meshes_.size() >= cfg_.max_meshes ||
-        next_vertex_offset_ + base_m.vertex_count > cfg_.max_vertices ||
-        next_skin_prev_off_ + base_m.vertex_count > prev_skin_cap) {
+    const bool reuse_mesh = !free_mesh_slots_.empty();
+    const bool reuse_skin = !free_skin_slots_.empty();
+    if ((!reuse_mesh && meshes_.size() >= cfg_.max_meshes) ||
+        (!reuse_skin && skin_meshes_.size() >= cfg_.max_meshes)) {
+        record_resource_error("clone_skinned_mesh_slot failed: unified mesh/skin slot capacity exceeded", out_error);
+        return T1_INVALID_INDEX;
+    }
+
+    const auto saved_vbo   = free_vbo_slices_;
+    const auto saved_sprev = free_skin_prev_slices_;
+    const uint32_t saved_nv = next_vertex_offset_;
+    const uint32_t saved_np = next_skin_prev_off_;
+    uint32_t voff = 0u, vcap = 0u, poff = 0u, pcap = 0u;
+    if (!alloc_buffer_slice(free_vbo_slices_, next_vertex_offset_, cfg_.max_vertices, base_m.vertex_count, voff, vcap) ||
+        !alloc_buffer_slice(free_skin_prev_slices_, next_skin_prev_off_, prev_skin_cap, base_m.vertex_count, poff, pcap)) {
+        free_vbo_slices_       = saved_vbo;
+        free_skin_prev_slices_ = saved_sprev;
+        next_vertex_offset_    = saved_nv;
+        next_skin_prev_off_    = saved_np;
         record_resource_error("clone_skinned_mesh_slot failed: unified mesh/skin capacity exceeded", out_error);
         return T1_INVALID_INDEX;
     }
 
+    uint32_t mesh_id = 0u;
+    uint32_t gen     = 1u;
+    if (reuse_mesh) {
+        mesh_id = free_mesh_slots_.front();
+        free_mesh_slots_.erase(free_mesh_slots_.begin());
+        gen = (meshes_[mesh_id].generation == 0u) ? 1u : meshes_[mesh_id].generation;
+    } else {
+        mesh_id = static_cast<uint32_t>(meshes_.size());
+    }
+    uint32_t skin_slot = 0u;
+    if (reuse_skin) {
+        skin_slot = free_skin_slots_.front();
+        free_skin_slots_.erase(free_skin_slots_.begin());
+    } else {
+        skin_slot = static_cast<uint32_t>(skin_meshes_.size());
+    }
+
     T1SkinMeshAllocation sk = base_sk;
-    sk.skin_slot          = static_cast<uint32_t>(skin_meshes_.size());
-    sk.mesh_id            = static_cast<uint32_t>(meshes_.size());
-    sk.out_vertex_offset  = next_vertex_offset_;
-    sk.prev_vertex_offset = next_skin_prev_off_;
+    sk.skin_slot            = skin_slot;
+    sk.mesh_id              = mesh_id;
+    sk.out_vertex_offset    = voff;
+    sk.prev_vertex_offset   = poff;
+    sk.prev_capacity        = pcap;
+    sk.owns_bind_and_ibo    = false;
+    sk.alive                = true;
 
     T1MeshAllocation alloc = base_m;
-    alloc.mesh_id          = sk.mesh_id;
-    alloc.vertex_offset    = sk.out_vertex_offset;
+    alloc.mesh_id          = mesh_id;
+    alloc.generation       = gen;
+    alloc.vertex_offset    = voff;
+    alloc.vertex_capacity  = vcap;
+    alloc.alive            = true;
+    alloc.pending_retire   = false;
     alloc.skin_slot        = sk.skin_slot;
     alloc.blas_index       = T1_INVALID_INDEX;
 
@@ -2944,10 +3491,16 @@ uint32_t T1Renderer::clone_skinned_mesh_slot(uint32_t base_skin_mesh_id,
                                                 alloc.index_offset, alloc.index_count, true);
     }
 
-    next_vertex_offset_ += alloc.vertex_count;
-    next_skin_prev_off_ += alloc.vertex_count;
-    skin_meshes_.push_back(sk);
-    meshes_.push_back(alloc);
+    if (reuse_skin) {
+        skin_meshes_[skin_slot] = sk;
+    } else {
+        skin_meshes_.push_back(sk);
+    }
+    if (reuse_mesh) {
+        meshes_[mesh_id] = alloc;
+    } else {
+        meshes_.push_back(alloc);
+    }
     upload_gpu_mesh_desc(alloc.mesh_id);
     return alloc.mesh_id;
 }
@@ -2967,6 +3520,7 @@ void T1Renderer::reset_temporal_history() {
     t1_taa_hist_valid_      = false;
     prev_jitter_ndc_[0]     = 0.0f;
     prev_jitter_ndc_[1]     = 0.0f;
+    instance_prev_generation_.clear();
 }
 
 bool T1Renderer::set_aa_mode(T1AaMode mode, std::string* out_error) {
@@ -3048,6 +3602,10 @@ void T1Renderer::upload_frame_morph_weights(uint32_t ring_s, const T1FrameRecord
     for (size_t s = 0u; s < scnt; ++s) {
         const auto& sk = skin_meshes_[s];
         T1SkinMorphMetaGpu m{};
+        if (!sk.alive) {
+            meta_dst[s] = m;
+            continue;
+        }
         m.morph_delta_offset = sk.morph_delta_offset;
         if (sk.morph_target_count > 0u) {
             auto it = wmap.find(sk.mesh_id);
@@ -3089,6 +3647,10 @@ void T1Renderer::upload_batched_view_morph_weights(VkCommandBuffer cmd, uint32_t
     for (size_t s = 0u; s < scnt; ++s) {
         const auto& sk = skin_meshes_[s];
         T1SkinMorphMetaGpu m{};
+        if (!sk.alive) {
+            view_meta[s] = m;
+            continue;
+        }
         m.morph_delta_offset = sk.morph_delta_offset;
         if (sk.morph_target_count > 0u) {
             auto it = wmap.find(sk.mesh_id);
@@ -3139,22 +3701,20 @@ void T1Renderer::upload_batched_view_morph_weights(VkCommandBuffer cmd, uint32_t
     }
 }
 
-void T1Renderer::update_material_texture_descriptor(uint32_t slot, VkImageView view, VkSampler sampler) {
-    if (slot >= max_bindless_textures_) return;
+void T1Renderer::apply_material_texture_descriptor_ring(uint32_t ring_s, uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (slot >= max_bindless_textures_ || !dev_) return;
     VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     auto upd = [&](const std::vector<VkDescriptorSet>& sets, uint32_t binding) {
-        for (auto ds : sets) {
-            if (!ds) continue;
-            VkWriteDescriptorSet w{};
-            w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet          = ds;
-            w.dstBinding      = binding;
-            w.dstArrayElement = slot;
-            w.descriptorCount = 1;
-            w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo      = &ii;
-            vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
-        }
+        if (ring_s >= sets.size() || !sets[ring_s]) return;
+        VkWriteDescriptorSet w{};
+        w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet          = sets[ring_s];
+        w.dstBinding      = binding;
+        w.dstArrayElement = slot;
+        w.descriptorCount = 1;
+        w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo      = &ii;
+        vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
     };
     upd(ds_raster_, 3u);
     upd(ds_local_shadow_draw_, 3u);
@@ -3175,20 +3735,126 @@ void T1Renderer::update_material_texture_descriptor(uint32_t slot, VkImageView v
     }
 }
 
-void T1Renderer::update_ui_texture_descriptor(uint32_t slot, VkImageView view, VkSampler sampler) {
-    if (slot >= T1_MAX_UI_TEXTURES) return;
+void T1Renderer::apply_ui_texture_descriptor_ring(uint32_t ring_s, uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (slot >= T1_MAX_UI_TEXTURES || !dev_ || ring_s >= ds_ui_.size() || !ds_ui_[ring_s]) return;
     VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    for (auto ds : ds_ui_) {
-        VkWriteDescriptorSet w{};
-        w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstSet          = ds;
-        w.dstBinding      = 2;
-        w.dstArrayElement = slot;
-        w.descriptorCount = 1;
-        w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo      = &ii;
-        vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
+    VkWriteDescriptorSet w{};
+    w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet          = ds_ui_[ring_s];
+    w.dstBinding      = 2;
+    w.dstArrayElement = slot;
+    w.descriptorCount = 1;
+    w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo      = &ii;
+    vkUpdateDescriptorSets(dev_->device(), 1, &w, 0, nullptr);
+}
+
+void T1Renderer::enqueue_material_descriptor_update(uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (frame_counter_ == 0u || pending_desc_updates_.empty()) {
+        update_material_texture_descriptor(slot, view, sampler);
+        return;
     }
+    for (auto& q : pending_desc_updates_) {
+        bool replaced = false;
+        for (auto& entry : q) {
+            if (!entry.is_ui && entry.slot == slot) {
+                entry.view    = view;
+                entry.sampler = sampler;
+                replaced      = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            q.push_back(PendingDescUpdate{false, slot, view, sampler});
+        }
+    }
+}
+
+void T1Renderer::enqueue_ui_descriptor_update(uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (frame_counter_ == 0u || pending_desc_updates_.empty()) {
+        update_ui_texture_descriptor(slot, view, sampler);
+        return;
+    }
+    for (auto& q : pending_desc_updates_) {
+        bool replaced = false;
+        for (auto& entry : q) {
+            if (entry.is_ui && entry.slot == slot) {
+                entry.view    = view;
+                entry.sampler = sampler;
+                replaced      = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            q.push_back(PendingDescUpdate{true, slot, view, sampler});
+        }
+    }
+}
+
+void T1Renderer::flush_pending_descriptor_updates(uint32_t ring_s) {
+    if (ring_s >= pending_desc_updates_.size() || pending_desc_updates_[ring_s].empty()) return;
+    for (const auto& u : pending_desc_updates_[ring_s]) {
+        if (u.is_ui) {
+            apply_ui_texture_descriptor_ring(ring_s, u.slot, u.view, u.sampler);
+        } else {
+            apply_material_texture_descriptor_ring(ring_s, u.slot, u.view, u.sampler);
+        }
+    }
+    pending_desc_updates_[ring_s].clear();
+}
+
+void T1Renderer::update_material_texture_descriptor(uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (slot >= max_bindless_textures_ || !dev_) return;
+    const uint32_t ring_n = dev_->frames_in_flight();
+    for (uint32_t s = 0u; s < ring_n; ++s) {
+        apply_material_texture_descriptor_ring(s, slot, view, sampler);
+    }
+}
+
+void T1Renderer::update_ui_texture_descriptor(uint32_t slot, VkImageView view, VkSampler sampler) {
+    if (slot >= T1_MAX_UI_TEXTURES || !dev_) return;
+    const uint32_t ring_n = dev_->frames_in_flight();
+    for (uint32_t s = 0u; s < ring_n; ++s) {
+        apply_ui_texture_descriptor_ring(s, slot, view, sampler);
+    }
+}
+
+bool T1Renderer::unload_material_texture(uint32_t tex_slot, std::string* out_error) {
+    if (!initialized_) {
+        record_resource_error("unload_material_texture failed: renderer is not initialized", out_error);
+        return false;
+    }
+    if (tex_slot >= mat_textures_.size() || tex_slot >= mat_texture_alive_.size() ||
+        !mat_texture_alive_[tex_slot] || !mat_textures_[tex_slot]) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unload_material_texture rejected invalid or already unloaded slot", out_error);
+        return false;
+    }
+    TextureHandle old_th = mat_textures_[tex_slot];
+    mat_textures_[tex_slot]      = {};
+    mat_texture_alive_[tex_slot] = 0u;
+    mat_texture_gens_[tex_slot]  = t1_next_asset_gen(mat_texture_gens_[tex_slot]);
+
+    const auto& def_white = dev_->get_texture(default_white_tex_);
+    enqueue_material_descriptor_update(tex_slot, def_white.view, dev_->linear_sampler());
+
+    DeferredAssetReclaim d{};
+    d.retire_frame    = frame_counter_ + deferred_frame_window();
+    d.retire_timeline = dev_->submitted_timeline();
+    d.mat_tex_slot    = tex_slot;
+    d.tex_handle      = old_th;
+    deferred_reclaims_.push_back(d);
+    ++total_deferred_enqueued_;
+    return true;
+}
+
+bool T1Renderer::unload_texture(T1TextureHandle handle, std::string* out_error) {
+    if (!is_valid_texture_handle(handle)) {
+        ++stale_handle_rejections_;
+        record_resource_error("STALE_ASSET_HANDLE: unload_texture rejected stale or invalid handle", out_error);
+        return false;
+    }
+    return unload_material_texture(handle.slot(), out_error);
 }
 
 uint32_t T1Renderer::upload_material_texture_rgba8(const uint8_t* rgba8, uint32_t w, uint32_t h, const char* name, std::string* out_error) {
@@ -3201,22 +3867,33 @@ uint32_t T1Renderer::upload_material_texture_rgba8(const uint8_t* rgba8, uint32_
                               std::to_string(w) + "x" + std::to_string(h) + ")", out_error);
         return T1_INVALID_INDEX;
     }
-    if (mat_textures_.size() >= max_bindless_textures_) {
+    const bool reuse_slot = !free_mat_texture_slots_.empty();
+    if (!reuse_slot && mat_textures_.size() >= max_bindless_textures_) {
         record_resource_error("upload_material_texture_rgba8 failed: bindless texture capacity (" +
                               std::to_string(max_bindless_textures_) + ") exceeded", out_error);
         return T1_INVALID_INDEX;
     }
     TextureHandle th = dev_->create_texture({name, Format::RGBA8Unorm, w, h, 1, 1,
         TextureUsage::Sampled | TextureUsage::TransferDst, MemoryHint::DeviceLocal}, 1, 4);
-    if (!dev_->upload_texture_rgba8_async(th, rgba8, w, h)) {
-        dev_->destroy_texture(th);
+    if (!th || !dev_->upload_texture_rgba8_async(th, rgba8, w, h)) {
+        if (th) dev_->destroy_texture(th);
         record_resource_error("upload_material_texture_rgba8 failed: GPU upload failed for '" +
                               std::string(name ? name : "mat_tex") + "'", out_error);
         return T1_INVALID_INDEX;
     }
-    const uint32_t slot = static_cast<uint32_t>(mat_textures_.size());
-    mat_textures_.push_back(th);
-    update_material_texture_descriptor(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    uint32_t slot = 0u;
+    if (reuse_slot) {
+        slot = free_mat_texture_slots_.front();
+        free_mat_texture_slots_.erase(free_mat_texture_slots_.begin());
+        mat_textures_[slot]      = th;
+        mat_texture_alive_[slot] = 1u;
+    } else {
+        slot = static_cast<uint32_t>(mat_textures_.size());
+        mat_textures_.push_back(th);
+        mat_texture_gens_.push_back(1u);
+        mat_texture_alive_.push_back(1u);
+    }
+    enqueue_material_descriptor_update(slot, dev_->get_texture(th).view, dev_->linear_sampler());
     return slot;
 }
 
@@ -3230,64 +3907,91 @@ uint32_t T1Renderer::upload_material_texture_bc7(const uint8_t* bc7_bytes, uint6
                               std::to_string(w) + "x" + std::to_string(h) + ")", out_error);
         return T1_INVALID_INDEX;
     }
-    if (mat_textures_.size() >= max_bindless_textures_) {
+    const bool reuse_slot = !free_mat_texture_slots_.empty();
+    if (!reuse_slot && mat_textures_.size() >= max_bindless_textures_) {
         record_resource_error("upload_material_texture_bc7 failed: bindless texture capacity (" +
                               std::to_string(max_bindless_textures_) + ") exceeded", out_error);
         return T1_INVALID_INDEX;
     }
     TextureHandle th = dev_->create_texture({name, Format::BC7Unorm, w, h, 1, 1,
         TextureUsage::Sampled | TextureUsage::TransferDst, MemoryHint::DeviceLocal}, 1, 4);
-    if (!dev_->upload_texture_bytes_async(th, bc7_bytes, byte_len, w, h)) {
-        dev_->destroy_texture(th);
+    if (!th || !dev_->upload_texture_bytes_async(th, bc7_bytes, byte_len, w, h)) {
+        if (th) dev_->destroy_texture(th);
         record_resource_error("upload_material_texture_bc7 failed: GPU upload failed for '" +
                               std::string(name ? name : "mat_tex_bc7") + "'", out_error);
         return T1_INVALID_INDEX;
     }
-    const uint32_t slot = static_cast<uint32_t>(mat_textures_.size());
-    mat_textures_.push_back(th);
-    update_material_texture_descriptor(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    uint32_t slot = 0u;
+    if (reuse_slot) {
+        slot = free_mat_texture_slots_.front();
+        free_mat_texture_slots_.erase(free_mat_texture_slots_.begin());
+        mat_textures_[slot]      = th;
+        mat_texture_alive_[slot] = 1u;
+    } else {
+        slot = static_cast<uint32_t>(mat_textures_.size());
+        mat_textures_.push_back(th);
+        mat_texture_gens_.push_back(1u);
+        mat_texture_alive_.push_back(1u);
+    }
+    enqueue_material_descriptor_update(slot, dev_->get_texture(th).view, dev_->linear_sampler());
     return slot;
 }
 
 bool T1Renderer::upload_ui_texture_rgba8(uint32_t slot, const uint8_t* rgba8, uint32_t w, uint32_t h, const char* name) {
-    if (slot >= T1_MAX_UI_TEXTURES || !rgba8 || w == 0u || h == 0u) {
+    if (!initialized_ || slot >= T1_MAX_UI_TEXTURES || !rgba8 || w == 0u || h == 0u) {
         record_resource_error("upload_ui_texture_rgba8 failed: invalid slot (" + std::to_string(slot) +
                               "/" + std::to_string(T1_MAX_UI_TEXTURES) + ") or null/zero image", nullptr);
         return false;
     }
-    if (ui_textures_[slot]) {
-        dev_->destroy_texture(ui_textures_[slot]);
-    }
+    // Atomic COW replacement: create & upload NEW texture FIRST so failure leaves existing ui_textures_[slot] intact!
     TextureHandle th = dev_->create_texture({name, Format::RGBA8Unorm, w, h, 1, 1,
         TextureUsage::Sampled | TextureUsage::TransferDst, MemoryHint::DeviceLocal}, 1, 4);
-    if (!dev_->upload_texture_rgba8_async(th, rgba8, w, h)) {
-        dev_->destroy_texture(th);
+    if (!th || !dev_->upload_texture_rgba8_async(th, rgba8, w, h)) {
+        if (th) dev_->destroy_texture(th);
+        record_resource_error("upload_ui_texture_rgba8 failed: GPU upload failed (existing UI texture preserved)", nullptr);
         return false;
     }
-    ui_textures_[slot] = th;
-    ui_texture_uploaded_[slot] = true;
-    update_ui_texture_descriptor(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    TextureHandle old_th = ui_textures_[slot];
+    ui_textures_[slot]          = th;
+    ui_texture_uploaded_[slot]  = true;
+    enqueue_ui_descriptor_update(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    if (old_th) {
+        DeferredAssetReclaim d{};
+        d.retire_frame    = frame_counter_ + deferred_frame_window();
+        d.retire_timeline = dev_->submitted_timeline();
+        d.tex_handle      = old_th;
+        deferred_reclaims_.push_back(d);
+        ++total_deferred_enqueued_;
+    }
     return true;
 }
 
 bool T1Renderer::upload_ui_texture_bc7(uint32_t slot, const uint8_t* bc7_bytes, uint64_t byte_len, uint32_t w, uint32_t h, const char* name) {
-    if (slot >= T1_MAX_UI_TEXTURES || !bc7_bytes || byte_len == 0u || w == 0u || h == 0u) {
+    if (!initialized_ || slot >= T1_MAX_UI_TEXTURES || !bc7_bytes || byte_len == 0u || w == 0u || h == 0u) {
         record_resource_error("upload_ui_texture_bc7 failed: invalid slot (" + std::to_string(slot) +
                               "/" + std::to_string(T1_MAX_UI_TEXTURES) + ") or null/zero BC7 data", nullptr);
         return false;
     }
-    if (ui_textures_[slot]) {
-        dev_->destroy_texture(ui_textures_[slot]);
-    }
+    // Atomic COW replacement: create & upload NEW texture FIRST so failure leaves existing ui_textures_[slot] intact!
     TextureHandle th = dev_->create_texture({name, Format::BC7Unorm, w, h, 1, 1,
         TextureUsage::Sampled | TextureUsage::TransferDst, MemoryHint::DeviceLocal}, 1, 4);
-    if (!dev_->upload_texture_bytes_async(th, bc7_bytes, byte_len, w, h)) {
-        dev_->destroy_texture(th);
+    if (!th || !dev_->upload_texture_bytes_async(th, bc7_bytes, byte_len, w, h)) {
+        if (th) dev_->destroy_texture(th);
+        record_resource_error("upload_ui_texture_bc7 failed: GPU upload failed (existing UI texture preserved)", nullptr);
         return false;
     }
-    ui_textures_[slot] = th;
-    ui_texture_uploaded_[slot] = true;
-    update_ui_texture_descriptor(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    TextureHandle old_th = ui_textures_[slot];
+    ui_textures_[slot]          = th;
+    ui_texture_uploaded_[slot]  = true;
+    enqueue_ui_descriptor_update(slot, dev_->get_texture(th).view, dev_->linear_sampler());
+    if (old_th) {
+        DeferredAssetReclaim d{};
+        d.retire_frame    = frame_counter_ + deferred_frame_window();
+        d.retire_timeline = dev_->submitted_timeline();
+        d.tex_handle      = old_th;
+        deferred_reclaims_.push_back(d);
+        ++total_deferred_enqueued_;
+    }
     return true;
 }
 
@@ -3497,10 +4201,16 @@ bool T1Renderer::render_frame(
                     return false;
                 }
                 const auto& sk = skin_meshes_[mesh.skin_slot];
-                if (static_cast<uint64_t>(meta.skin_pose_offset) + static_cast<uint64_t>(sk.bone_count) > curr_bone_n) {
+                uint32_t pal_bones = 0u;
+                const bool pal_short = rec.lookup_skin_palette_bone_count(meta.skin_pose_offset, pal_bones) &&
+                                       (pal_bones < sk.bone_count);
+                if (!sk.alive ||
+                    static_cast<uint64_t>(meta.skin_pose_offset) + static_cast<uint64_t>(sk.bone_count) > curr_bone_n ||
+                    pal_short) {
                     ++ledger.dropped_skin_oob;
                     ledger.record_first_error(SubmissionDropReason::SkinOob, sub_idx, meta.object_id,
-                                              meta.skin_pose_offset, static_cast<uint32_t>(curr_bone_n));
+                                              pal_short ? pal_bones : meta.skin_pose_offset,
+                                              pal_short ? sk.bone_count : static_cast<uint32_t>(curr_bone_n));
                     return false;
                 }
             }
@@ -3821,6 +4531,8 @@ bool T1Renderer::render_frame(
         const uint32_t reserve_n = std::min<uint32_t>(static_cast<uint32_t>(src_insts.size()), cfg_.max_instances);
         scratch_xforms_.reserve(reserve_n);
         scratch_prev_xforms_.reserve(reserve_n);
+        scratch_inst_gens_.clear();
+        scratch_inst_gens_.reserve(reserve_n);
         scratch_metas_.reserve(reserve_n);
         if (inspect_active) scratch_draw_table_3d_.reserve(reserve_n);
         if (use_t3) {
@@ -3872,7 +4584,7 @@ bool T1Renderer::render_frame(
             uint32_t resolved_mat = T1_INVALID_INDEX;
             const char* drop_reason = nullptr;
             bool non_finite = false;
-            if (!validate_instance_3d_submission(si, i, scratch_xforms_.size(), curr_bone_n,
+            if (!validate_instance_3d_submission(si, rec, i, scratch_xforms_.size(), curr_bone_n,
                                                  use_t2, use_t3, total_meshlets, ledger,
                                                  resolved_mat, &drop_reason, &non_finite)) {
                 record_drop_3d("SUBMISSION", drop_reason ? drop_reason : "SUBMISSION_DROPPED", non_finite);
@@ -3893,9 +4605,21 @@ bool T1Renderer::render_frame(
             const uint32_t draw_idx = static_cast<uint32_t>(scratch_xforms_.size());
             const uint32_t obj_id   = (si.instance_id == 0u) ? (draw_idx + 1u) : si.instance_id;
 
+            // (instance_id, generation) motion-vector velocity cut: snap prev_transform = curr_transform on slot reuse
+            bool velocity_cut = false;
+            if (si.instance_id != 0u) {
+                auto git = instance_prev_generation_.find(si.instance_id);
+                if (git != instance_prev_generation_.end() && git->second != si.generation) {
+                    velocity_cut = true;
+                    ++velocity_cut_count_;
+                }
+                scratch_inst_gens_.emplace_back(si.instance_id, si.generation);
+            }
+            const float* eff_prev_xform = velocity_cut ? si.transform : si.prev_transform;
+
             const AeMat3x4 xf34 = ae_mat3x4_from_col_major(si.transform);
             scratch_xforms_.push_back(xf34);
-            scratch_prev_xforms_.push_back(ae_mat3x4_from_col_major(si.prev_transform));
+            scratch_prev_xforms_.push_back(ae_mat3x4_from_col_major(eff_prev_xform));
             if (!use_t3 && cfg_.enable_translucent && is_trans) {
                 push_t1_trans_item(draw_idx, xf34, mesh, mat_ref);
             }
@@ -3970,8 +4694,8 @@ bool T1Renderer::render_frame(
 
             if (use_t3) {
                 T1InstanceGpu gi{};
-                std::memcpy(gi.model,      si.transform,      sizeof(float) * 16);
-                std::memcpy(gi.prev_model, si.prev_transform, sizeof(float) * 16);
+                std::memcpy(gi.model,      si.transform,    sizeof(float) * 16);
+                std::memcpy(gi.prev_model, eff_prev_xform,  sizeof(float) * 16);
                 gi.object_id         = obj_id;
                 gi.material_override = si.material_id;
                 gi.flags             = flags;
@@ -4016,6 +4740,9 @@ bool T1Renderer::render_frame(
 
         active_n          = static_cast<uint32_t>(scratch_xforms_.size());
         active_soa_count_ = active_n;
+        for (const auto& kv : scratch_inst_gens_) {
+            instance_prev_generation_[kv.first] = kv.second;
+        }
         if (active_n > 0u) {
             delta_mode      = 2u;
             delta_upload_n  = active_n;
@@ -4184,6 +4911,9 @@ bool T1Renderer::render_frame(
 
     last_ledger_     = ledger;
     out_stats.ledger = ledger;
+    if (ledger.dropped_skin_oob > 0u) {
+        last_error_ = "RIG_POSE_APPLY_FAILED: skin palette bone count insufficient for skinned mesh";
+    }
     if (cfg_.strict_submission && ledger.has_drops()) {
         out_stats.wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wall0).count();
         return false;
@@ -4346,6 +5076,8 @@ bool T1Renderer::render_frame(
     const uint64_t fidx   = frame_counter_++;
     const uint32_t ring_s = static_cast<uint32_t>(fidx % dev_->frames_in_flight());
     T1FrameSyncSlot& slot = dev_->acquire_frame_slot(fidx);
+    flush_pending_descriptor_updates(ring_s);
+    reclaim_deferred_resources(false);
     if (retired_pipelines_ && fidx >= dev_->frames_in_flight()) {
         retired_pipelines_->collect(dev_->device(), fidx);
     }
@@ -5338,6 +6070,7 @@ bool T1Renderer::render_frame(
     // Wait on this slot's fence only when readback/exact current-frame capture is requested
     if (do_readback) {
         dev_->wait_frame_slot(slot);
+        reclaim_deferred_resources(false);
         std::vector<double> ts;
         if (dev_->read_slot_timestamps_ms(slot, ts_end_idx + 1u, ts)) {
             parse_gpu_ts(active_tier_, ts, out_stats);
@@ -5442,6 +6175,7 @@ bool T1Renderer::render_frame(
 
 bool T1Renderer::validate_instance_3d_submission(
     const AeFrameInstance3DV3& si,
+    const T1FrameRecorder& rec,
     uint32_t sub_idx,
     size_t accepted_count,
     size_t curr_bone_n,
@@ -5471,7 +6205,7 @@ bool T1Renderer::validate_instance_3d_submission(
         return false;
     }
 
-    if (si.mesh_id >= meshes_.size() || meshes_[si.mesh_id].index_count == 0u) {
+    if (si.mesh_id >= meshes_.size() || !meshes_[si.mesh_id].alive || meshes_[si.mesh_id].index_count == 0u) {
         ++ledger.dropped_invalid_mesh;
         ledger.record_first_error(SubmissionDropReason::InvalidMesh, sub_idx, si.instance_id, si.mesh_id,
                                   static_cast<uint32_t>(meshes_.size()));
@@ -5494,7 +6228,9 @@ bool T1Renderer::validate_instance_3d_submission(
     uint32_t bad_mat_tex = T1_INVALID_INDEX;
     for (int ti = 0; ti < 4; ++ti) {
         const uint32_t tid = mat_ref.tex_indices[ti];
-        if (tid != T1_INVALID_INDEX && (tid >= mat_textures_.size() || tid >= max_bindless_textures_)) {
+        if (tid != T1_INVALID_INDEX &&
+            (tid >= mat_textures_.size() || tid >= max_bindless_textures_ ||
+             tid >= mat_texture_alive_.size() || !mat_texture_alive_[tid])) {
             bad_mat_tex = tid;
             break;
         }
@@ -5508,7 +6244,7 @@ bool T1Renderer::validate_instance_3d_submission(
     }
 
     if (mesh.is_skinned) {
-        if (mesh.skin_slot >= skin_meshes_.size()) {
+        if (mesh.skin_slot >= skin_meshes_.size() || !skin_meshes_[mesh.skin_slot].alive) {
             ++ledger.dropped_skin_oob;
             ledger.record_first_error(SubmissionDropReason::SkinOob, sub_idx, si.instance_id, mesh.skin_slot,
                                       static_cast<uint32_t>(skin_meshes_.size()));
@@ -5517,10 +6253,15 @@ bool T1Renderer::validate_instance_3d_submission(
         }
         if (si.skin_pose_offset != T1_INVALID_INDEX) {
             const auto& sk = skin_meshes_[mesh.skin_slot];
-            if (static_cast<uint64_t>(si.skin_pose_offset) + static_cast<uint64_t>(sk.bone_count) > curr_bone_n) {
+            uint32_t pal_bones = 0u;
+            const bool pal_short = rec.lookup_skin_palette_bone_count(si.skin_pose_offset, pal_bones) &&
+                                   (pal_bones < sk.bone_count);
+            if (static_cast<uint64_t>(si.skin_pose_offset) + static_cast<uint64_t>(sk.bone_count) > curr_bone_n ||
+                pal_short) {
                 ++ledger.dropped_skin_oob;
-                ledger.record_first_error(SubmissionDropReason::SkinOob, sub_idx, si.instance_id, si.skin_pose_offset,
-                                          static_cast<uint32_t>(curr_bone_n));
+                ledger.record_first_error(SubmissionDropReason::SkinOob, sub_idx, si.instance_id,
+                                          pal_short ? pal_bones : si.skin_pose_offset,
+                                          pal_short ? sk.bone_count : static_cast<uint32_t>(curr_bone_n));
                 if (out_drop_reason) *out_drop_reason = "SKIN_POSE_MISSING_OR_OOB";
                 return false;
             }
@@ -5687,7 +6428,7 @@ bool T1Renderer::render_batched_views(
             const auto& si = src_insts[i];
             ++ledger.submitted_3d;
             uint32_t resolved_mat = T1_INVALID_INDEX;
-            if (!validate_instance_3d_submission(si, static_cast<uint32_t>(i), out.xforms.size(),
+            if (!validate_instance_3d_submission(si, rec, static_cast<uint32_t>(i), out.xforms.size(),
                                                  out.bone_count, false, false, 0u, ledger, resolved_mat)) {
                 continue;
             }
@@ -5787,6 +6528,9 @@ bool T1Renderer::render_batched_views(
 
     last_ledger_     = ledger;
     out_stats.ledger = ledger;
+    if (ledger.dropped_skin_oob > 0u) {
+        last_error_ = "RIG_POSE_APPLY_FAILED: skin palette bone count insufficient for skinned mesh";
+    }
     if (cfg_.strict_submission && ledger.has_drops()) {
         out_stats.wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_wall0).count();
         return false;
@@ -5795,6 +6539,8 @@ bool T1Renderer::render_batched_views(
     const uint64_t fidx   = frame_counter_++;
     const uint32_t ring_s = static_cast<uint32_t>(fidx % dev_->frames_in_flight());
     T1FrameSyncSlot& slot = dev_->acquire_frame_slot(fidx);
+    flush_pending_descriptor_updates(ring_s);
+    reclaim_deferred_resources(false);
     if (retired_pipelines_ && fidx >= dev_->frames_in_flight()) {
         retired_pipelines_->collect(dev_->device(), fidx);
     }
@@ -8122,7 +8868,9 @@ bool T1Renderer::ensure_t1_trans_resources(bool need_wboit) {
         std::vector<VkDescriptorImageInfo> mat_imgs(desc_cnt);
         for (uint32_t ti = 0u; ti < desc_cnt; ++ti) {
             mat_imgs[ti].sampler     = dev_->linear_sampler();
-            mat_imgs[ti].imageView   = (ti < mat_textures_.size()) ? dev_->get_texture(mat_textures_[ti]).view : def_white.view;
+            mat_imgs[ti].imageView   = (ti < mat_textures_.size() && ti < mat_texture_alive_.size() &&
+                                        mat_texture_alive_[ti] && mat_textures_[ti])
+                ? dev_->get_texture(mat_textures_[ti]).view : def_white.view;
             mat_imgs[ti].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
         VkDescriptorBufferInfo b_sxf{dev_->get_buffer(scene_xforms_).buf, 0, VK_WHOLE_SIZE};

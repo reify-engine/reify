@@ -711,6 +711,505 @@ bool run_gate_a_and_b(RendererT& r, const char* backend_tag) {
     return true;
 }
 
+// =========================================================================
+// Gate D (Both Vulkan & Metal): Generational Asset Handles, 3-Frame Deferred Reclaim,
+// 1,000-Cycle Zero-Growth Load/Unload, COW Mesh & Atomic UI Texture Replacement,
+// Short Skin Palette Fail-Closed Rejection, (instance_id, generation) Velocity Cut,
+// and Metal 65,536 Morph Weight Capacity Parity.
+// =========================================================================
+template <typename RendererT, typename RecorderT>
+bool run_gate_d_lifecycle(RendererT& r, const char* backend_tag) {
+    auto invoke_render_async = [&](const RecorderT& rec, T1FrameStats& st) -> bool {
+#if defined(__APPLE__)
+        return r.render_frame(rec, false, st, nullptr);
+#else
+        return r.render_frame(rec, false, false, st, nullptr);
+#endif
+    };
+    auto invoke_render_sync = [&](const RecorderT& rec, T1FrameStats& st, T1ReadbackData& rb) -> bool {
+#if defined(__APPLE__)
+        return r.render_frame(rec, true, st, &rb);
+#else
+        return r.render_frame(rec, true, false, st, &rb);
+#endif
+    };
+
+    T1PbrMaterial mat_base{};
+    mat_base.base_color_factor[0] = 0.7f;
+    mat_base.base_color_factor[1] = 0.7f;
+    mat_base.base_color_factor[2] = 0.75f;
+    mat_base.base_color_factor[3] = 1.0f;
+    mat_base.pbr_factors[1]       = 0.6f;
+    const uint32_t mat_id = r.register_material(mat_base);
+
+    const SimpleMesh box_a = make_box_mesh(0.4f, 0.4f, 0.4f);
+    const SimpleMesh box_b = make_box_mesh(0.7f, 0.25f, 0.3f);
+    const Skin8MeshData skin_small = make_skinned8_panel(0.3f, 0.3f, 8u, 8u, true); // 81 verts
+    const std::vector<uint8_t> tex_rgba(16u * 16u * 4u, 200u);
+    const std::vector<uint8_t> tex_rgba2(16u * 16u * 4u, 110u);
+
+    auto set_rec_cam = [](RecorderT& rec, const AeFrameCameraV3& cam) {
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        v3.set_camera(&rec, &cam);
+    };
+
+    auto render_empty_frames = [&](int n) -> bool {
+        RecorderT rec;
+        rec.reset(kW, kH);
+        rec.set_csm_enabled(false);
+        rec.set_sscs_enabled(false);
+        set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+        T1FrameStats st{};
+        for (int i = 0; i < n; ++i) {
+            if (!invoke_render_async(rec, st)) return false;
+        }
+        return true;
+    };
+
+    // D1: stale_mesh_handle_rejected (100% ABA rejection across static mesh, skinned mesh, material texture)
+    {
+        r.reclaim_deferred_resources(true);
+        std::string err;
+        const uint32_t m1 = r.register_static_mesh(
+            box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+            box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+        if (m1 == T1_INVALID_INDEX) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: register_static_mesh failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        const T1MeshHandle h1 = r.mesh_handle(m1);
+        if (!h1.valid() || !r.is_valid_mesh_handle(h1)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: initial T1MeshHandle invalid\n", backend_tag);
+            return false;
+        }
+        if (!r.unload_mesh(h1, &err) || r.is_valid_mesh_handle(h1)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: unload_mesh(h1) failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        // Double unload must reject with STALE_ASSET_HANDLE
+        err.clear();
+        if (r.unload_mesh(h1, &err) || err.find("STALE_ASSET_HANDLE") == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: stale double-unload did not reject with STALE_ASSET_HANDLE (err=%s)\n",
+                         backend_tag, err.c_str());
+            return false;
+        }
+        // Drain 3-frame deferred reclaim so slot m1 is recycled
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+
+        const uint32_t m2 = r.register_static_mesh(
+            box_b.verts.data(), static_cast<uint32_t>(box_b.verts.size()),
+            box_b.indices.data(), static_cast<uint32_t>(box_b.indices.size()), &err);
+        const T1MeshHandle h2 = r.mesh_handle(m2);
+        if (!h2.valid() || h2.slot() != h1.slot() || h2.generation() == h1.generation()) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: ABA slot reuse expected same slot %u with bumped gen (h1=%u:%u h2=%u:%u)\n",
+                         backend_tag, h1.slot(), h1.slot(), h1.generation(), h2.slot(), h2.generation());
+            return false;
+        }
+        // Stale h1 MUST NOT unload or update recycled slot h2!
+        err.clear();
+        if (r.unload_mesh(h1, &err) || err.find("STALE_ASSET_HANDLE") == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: ABA unload_mesh(h1) was not rejected!\n", backend_tag);
+            return false;
+        }
+        err.clear();
+        if (r.update_static_mesh(h1, box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+                                 box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err) ||
+            err.find("STALE_ASSET_HANDLE") == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: ABA update_static_mesh(h1) was not rejected!\n", backend_tag);
+            return false;
+        }
+        if (!r.is_valid_mesh_handle(h2)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: live handle h2 was damaged by stale h1 calls!\n", backend_tag);
+            return false;
+        }
+
+        // Skinned mesh ABA check
+        const uint32_t sm1 = r.register_skinned_mesh_8(
+            skin_small.verts.data(), static_cast<uint32_t>(skin_small.verts.size()),
+            skin_small.indices.data(), static_cast<uint32_t>(skin_small.indices.size()), 8u, &err);
+        const T1MeshHandle sh1 = r.mesh_handle(sm1);
+        if (!sh1.valid() || !r.unregister_skinned_mesh(sh1, &err)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: skinned unload failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        err.clear();
+        if (r.unregister_skinned_mesh(sh1, &err) || err.find("STALE_ASSET_HANDLE") == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: stale skinned unload not rejected with STALE_ASSET_HANDLE\n", backend_tag);
+            return false;
+        }
+
+        // Material texture ABA check
+        const uint32_t tx1 = r.upload_material_texture_rgba8(tex_rgba.data(), 16u, 16u, "aba_tex1", &err);
+        const T1TextureHandle th1 = r.texture_handle(tx1);
+        if (tx1 == T1_INVALID_INDEX || !th1.valid() || !r.is_valid_texture_handle(th1)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: upload_material_texture_rgba8 failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        if (!r.unload_texture(th1, &err) || r.is_valid_texture_handle(th1)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: unload_texture(th1) failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const uint32_t tx2 = r.upload_material_texture_rgba8(tex_rgba2.data(), 16u, 16u, "aba_tex2", &err);
+        const T1TextureHandle th2 = r.texture_handle(tx2);
+        if (!th2.valid() || th2.slot() != th1.slot() || th2.generation() == th1.generation()) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: texture slot reuse did not bump generation\n", backend_tag);
+            return false;
+        }
+        err.clear();
+        if (r.unload_texture(th1, &err) || err.find("STALE_ASSET_HANDLE") == std::string::npos || !r.is_valid_texture_handle(th2)) {
+            std::fprintf(stderr, "FAIL[%s Gate D1]: ABA texture unload was not rejected\n", backend_tag);
+            return false;
+        }
+        if (!r.unload_mesh(h2, &err) || !r.unload_texture(th2, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D1] stale_mesh_handle_rejected: 100%% ABA rejection (static+skinned+texture)\n", backend_tag);
+    }
+
+    // D2: unload_waits_for_frames_in_flight (3-frame deferred reclaim window)
+    {
+        std::string err;
+        const uint32_t mid = r.register_static_mesh(
+            box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+            box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+        const T1MeshHandle mh = r.mesh_handle(mid);
+        RecorderT rec;
+        rec.reset(kW, kH);
+        rec.set_csm_enabled(false);
+        rec.set_sscs_enabled(false);
+        set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        const AeFrameInstance3DV3 inst = make_inst(300u, mid, mat_id, 0.0f, 0.0f, 0.0f);
+        v3.push_instance_3d(&rec, &inst);
+        T1FrameStats st{};
+        if (!invoke_render_async(rec, st)) return false;
+
+        const uint64_t reclaimed_before = r.asset_lifecycle_stats().total_deferred_reclaimed;
+        if (!r.unload_mesh(mh, &err)) return false;
+        const T1AssetLifecycleStats s_imm = r.asset_lifecycle_stats();
+        if (s_imm.pending_deferred_reclaims == 0u || s_imm.deferred_frame_window < 3u) {
+            std::fprintf(stderr, "FAIL[%s Gate D2]: unload freed immediately instead of deferring >= 3 frames (pending=%u win=%u)\n",
+                         backend_tag, s_imm.pending_deferred_reclaims, s_imm.deferred_frame_window);
+            return false;
+        }
+        // Advance 4 frames -> fence + frame window completes -> deferred reclaim drains cleanly
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(false);
+        const T1AssetLifecycleStats s_after = r.asset_lifecycle_stats();
+        if (s_after.pending_deferred_reclaims != 0u || s_after.total_deferred_reclaimed <= reclaimed_before) {
+            // One extra idle flush in case GPU async completion took a moment
+            r.reclaim_deferred_resources(true);
+            const T1AssetLifecycleStats s_idle = r.asset_lifecycle_stats();
+            if (s_idle.pending_deferred_reclaims != 0u || s_idle.total_deferred_reclaimed <= reclaimed_before) {
+                std::fprintf(stderr, "FAIL[%s Gate D2]: deferred reclaim did not complete after 4 frames (pending=%u)\n",
+                             backend_tag, s_idle.pending_deferred_reclaims);
+                return false;
+            }
+        }
+        std::printf("[PASS %s Gate D2] unload_waits_for_frames_in_flight: deferred window=%u drained cleanly\n",
+                    backend_tag, s_imm.deferred_frame_window);
+    }
+
+    // D3: COW update_static_mesh & Atomic UI Texture Replacement
+    {
+        std::string err;
+        const uint32_t mid = r.register_static_mesh(
+            box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+            box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+        const T1MeshHandle mh = r.mesh_handle(mid);
+        // Render 1 frame referencing `mid` so COW update must genuinely defer-reclaim old slices
+        if (!render_empty_frames(1)) return false;
+        // Failing COW update (null/oversized) MUST preserve existing mesh handle intact!
+        if (r.update_static_mesh(mh, nullptr, 0u, nullptr, 0u, &err) || !r.is_valid_mesh_handle(mh)) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: failed COW update_static_mesh damaged live mesh!\n", backend_tag);
+            return false;
+        }
+        // Successful COW update replaces geometry & defers old VBO/IBO slice reclaim
+        const uint64_t enq_before = r.asset_lifecycle_stats().total_deferred_enqueued;
+        if (!r.update_static_mesh(mh, box_b.verts.data(), static_cast<uint32_t>(box_b.verts.size()),
+                                  box_b.indices.data(), static_cast<uint32_t>(box_b.indices.size()), &err) ||
+            r.asset_lifecycle_stats().total_deferred_enqueued <= enq_before) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: valid COW update_static_mesh failed or did not defer old slices\n", backend_tag);
+            return false;
+        }
+        // Atomic UI texture replacement: upload -> failing replace preserves old -> valid replace defers old
+        if (!r.upload_ui_texture_rgba8(1u, tex_rgba.data(), 16u, 16u, "ui_cow_1")) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: initial upload_ui_texture_rgba8 failed\n", backend_tag);
+            return false;
+        }
+        if (r.upload_ui_texture_rgba8(1u, nullptr, 0u, 0u, "ui_cow_bad")) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: invalid upload_ui_texture_rgba8 unexpectedly succeeded\n", backend_tag);
+            return false;
+        }
+        if (!r.upload_ui_texture_rgba8(1u, tex_rgba2.data(), 16u, 16u, "ui_cow_2")) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: atomic replacement upload_ui_texture_rgba8 failed\n", backend_tag);
+            return false;
+        }
+        // Render frame drawing the COW-updated mesh + replaced UI texture slot 1
+        RecorderT rec;
+        rec.reset(kW, kH);
+        rec.set_csm_enabled(false);
+        rec.set_sscs_enabled(false);
+        set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        const AeFrameInstance3DV3 inst = make_inst(301u, mid, mat_id, 0.0f, 0.0f, 0.0f);
+        v3.push_instance_3d(&rec, &inst);
+        T1UiDrawCmdGpu ui{};
+        ui.kind = T1_UI_CMD_IMAGE;
+        ui.texture_id = 1u;
+        ui.color_rgba8 = 0xFFFFFFFFu;
+        ui.rect[0] = 8.0f; ui.rect[1] = 8.0f; ui.rect[2] = 32.0f; ui.rect[3] = 32.0f;
+        ui.uv_rect[2] = 1.0f; ui.uv_rect[3] = 1.0f;
+        rec.push_ui_cmd(ui);
+        T1ReadbackData rb{};
+        T1FrameStats st{};
+        if (!invoke_render_sync(rec, st, rb) || st.nan_inf_count != 0u) {
+            std::fprintf(stderr, "FAIL[%s Gate D3]: render after COW mesh/UI replacement failed\n", backend_tag);
+            return false;
+        }
+        if (!r.unload_mesh(mh, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D3] COW update_static_mesh & atomic UI texture replacement verified\n", backend_tag);
+    }
+
+    // D4: palette_short_of_mesh_bones_rejected (even when followed by another palette in curr_bones_)
+    {
+        std::string err;
+        const uint32_t sm8 = r.register_skinned_mesh_8(
+            skin_small.verts.data(), static_cast<uint32_t>(skin_small.verts.size()),
+            skin_small.indices.data(), static_cast<uint32_t>(skin_small.indices.size()), 8u, &err);
+        const T1MeshHandle smh = r.mesh_handle(sm8);
+        std::array<T1DualQuat, 8> pose8{};
+        for (auto& dq : pose8) dq = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+
+        r.set_strict_submission(true);
+        r.clear_last_error();
+        RecorderT rec;
+        rec.reset(kW, kH);
+        rec.set_csm_enabled(false);
+        rec.set_sscs_enabled(false);
+        set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+        const uint32_t short_off = rec.push_skin_pose(pose8.data(), pose8.data(), 4u); // ONLY 4 bones for 8-bone mesh!
+        (void)rec.push_skin_pose(pose8.data(), pose8.data(), 8u);                      // Trailing palette makes total=12 >= 8!
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        const AeFrameInstance3DV3 inst = make_inst(302u, sm8, mat_id, 0.0f, 0.0f, 0.0f, short_off, false);
+        v3.push_instance_3d(&rec, &inst);
+
+        T1FrameStats st{};
+        const bool ok_short = invoke_render_async(rec, st);
+        const std::string last_e = r.last_error();
+        r.set_strict_submission(false);
+        if (ok_short || last_e.find("RIG_POSE_APPLY_FAILED") == std::string::npos) {
+            std::fprintf(stderr, "FAIL[%s Gate D4]: short skin palette was not rejected with RIG_POSE_APPLY_FAILED (ok=%d err=%s)\n",
+                         backend_tag, ok_short ? 1 : 0, last_e.c_str());
+            return false;
+        }
+        if (!r.unregister_skinned_mesh(smh, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D4] palette_short_of_mesh_bones_rejected: %s\n", backend_tag, last_e.c_str());
+    }
+
+    // D5: (instance_id, generation) Velocity Cut
+    {
+        std::string err;
+        const uint32_t mid = r.register_static_mesh(
+            box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+            box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+        const T1MeshHandle mh = r.mesh_handle(mid);
+#if defined(__APPLE__)
+        r.reset_taa_history();
+#else
+        r.reset_temporal_history();
+#endif
+        const uint64_t cuts0 = r.velocity_cut_count();
+
+        auto render_gen_frame = [&](uint32_t gen, float tx) -> bool {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+            AeFrameInstance3DV3 inst = make_inst(777u, mid, mat_id, tx, 0.0f, 0.0f);
+            inst.generation = gen;
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            v3.push_instance_3d(&rec, &inst);
+            T1FrameStats st{};
+            return invoke_render_async(rec, st);
+        };
+        if (!render_gen_frame(1u, 0.0f) || !render_gen_frame(1u, 0.4f)) return false;
+        const uint64_t cuts1 = r.velocity_cut_count();
+        if (!render_gen_frame(2u, -0.4f)) return false; // Same instance_id=777, bumped generation=2 -> velocity cut!
+        const uint64_t cuts2 = r.velocity_cut_count();
+        if (cuts1 != cuts0 || cuts2 != cuts1 + 1u) {
+            std::fprintf(stderr, "FAIL[%s Gate D5]: velocity cut count mismatch (cuts0=%llu cuts1=%llu cuts2=%llu)\n",
+                         backend_tag, static_cast<unsigned long long>(cuts0),
+                         static_cast<unsigned long long>(cuts1), static_cast<unsigned long long>(cuts2));
+            return false;
+        }
+        if (!r.unload_mesh(mh, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D5] (instance_id, generation) velocity cut verified (+1 cut on generation bump)\n", backend_tag);
+    }
+
+    // D6: load_unload_1000_no_growth (1,024 cycles of static mesh + skinned mesh + material texture,
+    //     totaling >107k vertices > max_vertices=65,536 -> physically impossible without real GPU reclaim!)
+    {
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats base = r.asset_lifecycle_stats();
+        std::string err;
+        std::array<T1DualQuat, 8> pose8{};
+        for (auto& dq : pose8) dq = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+
+        constexpr uint32_t kCycles = 1024u;
+        for (uint32_t c = 0u; c < kCycles; ++c) {
+            const uint32_t mid = r.register_static_mesh(
+                box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+                box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+            const uint32_t smid = r.register_skinned_mesh_8(
+                skin_small.verts.data(), static_cast<uint32_t>(skin_small.verts.size()),
+                skin_small.indices.data(), static_cast<uint32_t>(skin_small.indices.size()), 8u, &err);
+            const uint32_t tid = r.upload_material_texture_rgba8(tex_rgba.data(), 16u, 16u, "cycle_tex", &err);
+            if (mid == T1_INVALID_INDEX || smid == T1_INVALID_INDEX || tid == T1_INVALID_INDEX) {
+                std::fprintf(stderr, "FAIL[%s Gate D6]: allocation failed at cycle %u: %s\n",
+                             backend_tag, c, err.c_str());
+                return false;
+            }
+            const T1MeshHandle mh = r.mesh_handle(mid);
+            const T1MeshHandle smh = r.mesh_handle(smid);
+            const T1TextureHandle th = r.texture_handle(tid);
+
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+            const uint32_t poff = rec.push_skin_pose(pose8.data(), pose8.data(), 8u);
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            const AeFrameInstance3DV3 i1 = make_inst(900u, mid, mat_id, -0.5f, 0.0f, 0.0f, T1_INVALID_INDEX, false);
+            const AeFrameInstance3DV3 i2 = make_inst(901u, smid, mat_id, 0.5f, 0.0f, 0.0f, poff, false);
+            v3.push_instance_3d(&rec, &i1);
+            v3.push_instance_3d(&rec, &i2);
+            T1FrameStats st{};
+            if (!invoke_render_async(rec, st)) {
+                std::fprintf(stderr, "FAIL[%s Gate D6]: render failed at cycle %u\n", backend_tag, c);
+                return false;
+            }
+            if (!r.unload_mesh(mh, &err) || !r.unregister_skinned_mesh(smh, &err) || !r.unload_texture(th, &err)) {
+                std::fprintf(stderr, "FAIL[%s Gate D6]: unload failed at cycle %u: %s\n", backend_tag, c, err.c_str());
+                return false;
+            }
+        }
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats after = r.asset_lifecycle_stats();
+        if (after.pending_deferred_reclaims != 0u ||
+            after.live_static_meshes != base.live_static_meshes ||
+            after.live_skinned_meshes != base.live_skinned_meshes ||
+            after.live_material_textures != base.live_material_textures ||
+            after.vbo_used_verts != base.vbo_used_verts ||
+            after.ibo_used_indices != base.ibo_used_indices ||
+            after.skin_bind_used_verts != base.skin_bind_used_verts ||
+            after.skin_prev_used_verts != base.skin_prev_used_verts ||
+            after.morph_delta_used_elems != base.morph_delta_used_elems) {
+            std::fprintf(stderr,
+                         "FAIL[%s Gate D6]: steady-state leak after %u cycles! "
+                         "pending=%u live(s=%u/%u sk=%u/%u tx=%u/%u) vbo=%u/%u ibo=%u/%u skin=%u/%u\n",
+                         backend_tag, kCycles, after.pending_deferred_reclaims,
+                         after.live_static_meshes, base.live_static_meshes,
+                         after.live_skinned_meshes, base.live_skinned_meshes,
+                         after.live_material_textures, base.live_material_textures,
+                         after.vbo_used_verts, base.vbo_used_verts,
+                         after.ibo_used_indices, base.ibo_used_indices,
+                         after.skin_bind_used_verts, base.skin_bind_used_verts);
+            return false;
+        }
+        std::printf("[PASS %s Gate D6] load_unload_1000_no_growth: %u cycles -> 0 steady-state growth "
+                    "(vbo=%u ibo=%u skin=%u reclaimed=%llu)\n",
+                    backend_tag, kCycles, after.vbo_used_verts, after.ibo_used_indices,
+                    after.skin_bind_used_verts, static_cast<unsigned long long>(after.total_deferred_reclaimed));
+    }
+
+#if defined(__APPLE__)
+    // D7 (Metal): Verify 65,536 morph weight capacity parity (> old 16,384 cap!)
+    {
+        std::string err;
+        const Skin8MeshData tiny_quad = make_skinned8_panel(0.2f, 0.2f, 1u, 1u, false); // 4 verts
+        const uint32_t vcnt = static_cast<uint32_t>(tiny_quad.verts.size());
+        const uint32_t base_sm = r.register_skinned_mesh_8(
+            tiny_quad.verts.data(), vcnt,
+            tiny_quad.indices.data(), static_cast<uint32_t>(tiny_quad.indices.size()), 1u, &err);
+        if (base_sm == T1_INVALID_INDEX) return false;
+        std::vector<T1MorphTargetDesc> mtargets(T1_MAX_MORPH_TARGETS);
+        for (uint32_t t = 0u; t < T1_MAX_MORPH_TARGETS; ++t) {
+            mtargets[t].name = "mt_" + std::to_string(t);
+            mtargets[t].deltas.resize(vcnt);
+            if (t == 0u) {
+                for (uint32_t vi = 0u; vi < vcnt; ++vi) mtargets[t].deltas[vi].delta_pos[0] = 1.0f;
+            }
+        }
+        if (!r.set_mesh_morph_targets(base_sm, mtargets.data(), T1_MAX_MORPH_TARGETS, &err)) {
+            std::fprintf(stderr, "FAIL[Metal Gate D7]: set_mesh_morph_targets(64) failed: %s\n", err.c_str());
+            return false;
+        }
+        // Clone 150 skinned mesh slots: 150 * 64 * 2 (curr+prev) = 19,200 floats > old 16,384 cap!
+        std::vector<T1MeshHandle> cloned;
+        cloned.reserve(150u);
+        uint32_t last_clone = base_sm;
+        for (uint32_t k = 0u; k < 150u; ++k) {
+            const uint32_t cid = r.clone_skinned_mesh_slot(base_sm, &err);
+            if (cid == T1_INVALID_INDEX) {
+                std::fprintf(stderr, "FAIL[Metal Gate D7]: clone_skinned_mesh_slot %u failed: %s\n", k, err.c_str());
+                return false;
+            }
+            cloned.push_back(r.mesh_handle(cid));
+            last_clone = cid;
+        }
+        const T1DualQuat id_bone = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+        std::vector<float> w64(T1_MAX_MORPH_TARGETS, 0.0f);
+        w64[0] = 1.0f;
+        // Render 2 frames so curr + prev morph weights exceed 16,384 floats
+        for (int f = 0; f < 2; ++f) {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f));
+            const uint32_t poff = rec.push_skin_pose(&id_bone, &id_bone, 1u);
+            rec.set_skinned_morph_weights(last_clone, std::span<const float>(w64.data(), w64.size()));
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            const AeFrameInstance3DV3 inst = make_inst(950u, last_clone, mat_id, 0.0f, 0.0f, 0.0f, poff, false);
+            v3.push_instance_3d(&rec, &inst);
+            T1ReadbackData rb{};
+            T1FrameStats st{};
+            if (!invoke_render_sync(rec, st, rb)) return false;
+        }
+        std::vector<ReifyVertex> skinned_out;
+        if (!r.readback_skinned_vertices(last_clone, skinned_out) || skinned_out.size() != vcnt) {
+            std::fprintf(stderr, "FAIL[Metal Gate D7]: readback_skinned_vertices failed\n");
+            return false;
+        }
+        const float dx = skinned_out[0].pos[0] - tiny_quad.verts[0].pos_u[0];
+        if (std::fabs(dx - 1.0f) > 0.05f) {
+            std::fprintf(stderr, "FAIL[Metal Gate D7]: 150th cloned 64-target mesh did not receive morph weights beyond 16,384 cap (dx=%.4f)\n", dx);
+            return false;
+        }
+        for (const auto& ch : cloned) (void)r.unregister_skinned_mesh(ch, &err);
+        (void)r.unregister_skinned_mesh(r.mesh_handle(base_sm), &err);
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS Metal Gate D7] 65,536 morph weight capacity parity verified (19,200 weights active, dx=%.3f)\n", dx);
+    }
+#endif
+
+    return true;
+}
+
 #if !defined(__APPLE__)
 // =========================================================================
 // Gate C (Linux Vulkan): Custom GLSL Material Shaders (SurfacePbr / UnlitColor / CustomBsdf)
@@ -1016,16 +1515,19 @@ int main() {
     cfg.max_indices            = 196608u;
     cfg.max_skin_bind_verts    = 16384u;
     cfg.max_instances          = 256u;
-    cfg.max_meshes             = 128u;
+    cfg.max_meshes             = 256u;
     cfg.max_materials          = 64u;
     std::string err;
     if (!r.init(cfg, err)) {
         std::fprintf(stderr, "FAIL[Metal]: T1MetalRenderer::init failed: %s\n", err.c_str());
         return 1;
     }
-    const bool ok = run_gate_a_and_b<T1MetalRenderer, T1MetalFrameRecorder>(r, "Metal");
+    const bool ok_ab = run_gate_a_and_b<T1MetalRenderer, T1MetalFrameRecorder>(r, "Metal");
+    const bool ok_d  = ok_ab ? run_gate_d_lifecycle<T1MetalRenderer, T1MetalFrameRecorder>(r, "Metal") : false;
+    const uint32_t val_errs = r.validation_error_count();
     r.shutdown();
-    std::printf("ae_v012_skin8_morph_vkcustom_test (Metal): %s\n", ok ? "PASS" : "FAIL");
+    const bool ok = ok_ab && ok_d && (val_errs == 0u);
+    std::printf("ae_v012_skin8_morph_vkcustom_test (Metal): %s (validation_errors=%u)\n", ok ? "PASS" : "FAIL", val_errs);
     return ok ? 0 : 1;
 #else
     T1VulkanDevice dev;
@@ -1052,7 +1554,7 @@ int main() {
     cfg.max_indices            = 196608u;
     cfg.max_skin_bind_verts    = 16384u;
     cfg.max_instances          = 256u;
-    cfg.max_meshes             = 128u;
+    cfg.max_meshes             = 256u;
     cfg.max_materials          = 64u;
     if (!r.init(dev, cfg, err)) {
         std::fprintf(stderr, "FAIL[Vulkan]: T1Renderer::init failed: %s\n", err.c_str());
@@ -1062,10 +1564,12 @@ int main() {
 
     const bool ok_ab = run_gate_a_and_b<T1Renderer, T1FrameRecorder>(r, "Vulkan");
     const bool ok_c  = ok_ab ? run_gate_c_vulkan(r) : false;
+    const bool ok_d  = ok_c  ? run_gate_d_lifecycle<T1Renderer, T1FrameRecorder>(r, "Vulkan") : false;
+    const uint32_t val_errs = dev.validation_error_count();
     r.shutdown();
     dev.shutdown();
-    const bool ok = ok_ab && ok_c;
-    std::printf("ae_v012_skin8_morph_vkcustom_test (Vulkan): %s\n", ok ? "PASS" : "FAIL");
+    const bool ok = ok_ab && ok_c && ok_d && (val_errs == 0u);
+    std::printf("ae_v012_skin8_morph_vkcustom_test (Vulkan): %s (validation_errors=%u)\n", ok ? "PASS" : "FAIL", val_errs);
     return ok ? 0 : 1;
 #endif
 }

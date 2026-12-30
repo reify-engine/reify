@@ -7,6 +7,9 @@
 #if defined(AE_VFX_HAS_VULKAN)
 #include "ae/gfx/t1_renderer.hpp"
 #include "ae/gfx/t1_types.hpp"
+#elif defined(AE_VFX_HAS_METAL)
+#include "ae/gfx/t1_metal.hpp"
+#include "ae/gfx/t1_types.hpp"
 #endif
 
 #include <algorithm>
@@ -43,9 +46,10 @@ inline ImageDiffMetrics compute_rgb_diff(const std::vector<uint8_t>& a, const st
     return m;
 }
 
-#if defined(AE_VFX_HAS_VULKAN)
+#if defined(AE_VFX_HAS_VULKAN) || defined(AE_VFX_HAS_METAL)
 
-inline uint32_t register_box_mesh(ae::gfx::T1Renderer& t1, float hx, float hy, float hz, uint32_t mat_id = 0u) {
+template <typename RendererT>
+inline uint32_t register_box_mesh(RendererT& t1, float hx, float hy, float hz, uint32_t mat_id = 0u) {
     using ae::gfx::ReifyVertex;
     std::vector<ReifyVertex> verts;
     std::vector<uint32_t>    idx;
@@ -77,7 +81,8 @@ inline uint32_t register_box_mesh(ae::gfx::T1Renderer& t1, float hx, float hy, f
                                    idx.data(), static_cast<uint32_t>(idx.size()));
 }
 
-inline uint32_t register_ramp_mesh(ae::gfx::T1Renderer& t1, float w, float h, float len, uint32_t mat_id = 0u) {
+template <typename RendererT>
+inline uint32_t register_ramp_mesh(RendererT& t1, float w, float h, float len, uint32_t mat_id = 0u) {
     using ae::gfx::ReifyVertex;
     std::vector<ReifyVertex> verts;
     std::vector<uint32_t>    idx;
@@ -195,7 +200,7 @@ inline void overlay_causal_id_inset(std::vector<uint8_t>& rgb, uint32_t w, uint3
     }
 }
 
-#endif // AE_VFX_HAS_VULKAN
+#endif // AE_VFX_HAS_VULKAN || AE_VFX_HAS_METAL
 
 // Build deterministic 100k-particle + 256-ribbon + 1,024-decal benchmark & cross-arch SHA-256 workload
 inline void populate_full_benchmark_world(VfxWorld& world) {
