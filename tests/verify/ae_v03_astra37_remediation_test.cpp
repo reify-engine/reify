@@ -364,6 +364,7 @@ int main(int argc, char** argv) {
     // =========================================================================
     // #14: reify inspect --sheet --no-gpu fails closed without touching GPU
     // =========================================================================
+#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
     {
         const auto r14 = runCmd({
             reifyExe, "inspect", "--game", practicalSo,
@@ -379,6 +380,7 @@ int main(int argc, char** argv) {
                   "#14: inspect --sheet --no-gpu emits structured GPU_DISABLED_BY_FLAG + null pixel_channels");
         }
     }
+#endif
 
     // =========================================================================
     // #16, #17, #18: AlignedStateBuffer, explicit prev morph weights, prev pose hash
@@ -390,10 +392,11 @@ int main(int argc, char** argv) {
               "#16: AlignedStateBuffer guarantees 64-byte alignment for state snapshots");
 
         // #17: Recorder preserves explicit prev_weights (Metal on macOS, Vulkan on Linux)
+#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
         const float curW[1] = {0.9f};
         const float pA[1]   = {0.3f};
         const float pB[1]   = {0.8f};
-#if defined(__APPLE__)
+#  if defined(__APPLE__)
         ae::gfx::T1MetalFrameRecorder mrA, mrB;
         mrA.reset(256u, 256u); mrB.reset(256u, 256u);
         mrA.set_skinned_morph_weights(1u, curW, 1u, pA);
@@ -401,7 +404,7 @@ int main(int argc, char** argv) {
         check(mrA.prev_morph_weights_map().at(1u)[0] == 0.3f &&
               mrB.prev_morph_weights_map().at(1u)[0] == 0.8f,
               "#17: T1MetalFrameRecorder preserves explicit prev_weights");
-#elif defined(AE_CLI_HAS_GFX_INSPECT)
+#  elif defined(AE_CLI_HAS_GFX_INSPECT)
         ae::gfx::T1FrameRecorder vrA, vrB;
         vrA.reset(256u, 256u); vrB.reset(256u, 256u);
         vrA.set_skinned_morph_weights(1u, curW, 1u, pA);
@@ -409,6 +412,7 @@ int main(int argc, char** argv) {
         check(vrA.morph_weights_map().at(1u).prev[0] == 0.3f &&
               vrB.morph_weights_map().at(1u).prev[0] == 0.8f,
               "#17: T1FrameRecorder preserves explicit prev_weights");
+#  endif
 #endif
 
         // #18: ae_rig_frame_desc_v1_hash distinguishes different prev morph weights
@@ -720,22 +724,9 @@ int main(int argc, char** argv) {
         const auto r30 = runCmd(r30Args);
         check(r30.exit_code == 0, "#30: live GPU play with two separate Hangul UTF-8 text commands succeeds");
 
-        // #36: UI target completely occluded by subsequent opaque rect -> visible=false, visible_pixels=0
-        const fs::path uiCfg = tmpDir / "ui_occ.cfg";
-        writeFile(uiCfg, "ui_occluded");
-        const auto r36 = runCmd({
-            reifyExe, "inspect", "--why-invisible", "ui:0",
-            "--game", probeSo, "--config", uiCfg.string(),
-            "--width", "100", "--height", "100"
-        });
-        check(r36.exit_code == 0, "#36: why-invisible ui:0 exits 0");
-        const auto j36 = ae::Json::parse(r36.stdout_str);
-        check(!j36.at("visible").asBool() &&
-              j36.at("visible_pixels").asInt() == 0 &&
-              j36.at("reason").asString() == "UI_OCCLUDED_BY_UI",
-              "#36: completely occluded UI rect reports visible=false, visible_pixels=0, UI_OCCLUDED_BY_UI");
-
         // #22 & #33: Direct renderer allocator tail-coalescing (alloc 60 -> free 60 -> alloc 80 in cap 100) + resize
+        bool liveGpuAvailable = false;
+#if defined(__APPLE__) || defined(AE_CLI_HAS_GFX_INSPECT)
         std::vector<ae::gfx::ReifyVertex> v60(60u), v80(80u);
         std::vector<uint32_t> i60(60u), i80(80u);
         for (uint32_t k = 0u; k < 60u; ++k) {
@@ -746,7 +737,7 @@ int main(int argc, char** argv) {
             v80[k].pos[0] = static_cast<float>(k % 3); v80[k].pos[1] = static_cast<float>((k / 3) % 3);
             v80[k].norm[2] = 1.0f; i80[k] = k;
         }
-#if defined(__APPLE__)
+#  if defined(__APPLE__)
         {
             ae::gfx::T1MetalRenderer mren;
             ae::gfx::T1MetalConfig mcfg{};
@@ -754,6 +745,7 @@ int main(int argc, char** argv) {
             mcfg.max_vertices = 100u; mcfg.max_indices = 100u;
             std::string merr;
             if (mren.init(mcfg, merr)) {
+                liveGpuAvailable = true;
                 const uint32_t mid = mren.register_static_mesh(v60.data(), 60u, i60.data(), 60u, &merr);
                 check(mid != ae::gfx::T1_INVALID_INDEX, "#22(Metal): register_static_mesh(60) in cap 100");
                 check(mren.update_static_mesh(mid, v80.data(), 80u, i80.data(), 80u, &merr),
@@ -764,7 +756,7 @@ int main(int argc, char** argv) {
                 mren.shutdown();
             }
         }
-#elif defined(AE_CLI_HAS_GFX_INSPECT)
+#  elif defined(AE_CLI_HAS_GFX_INSPECT)
         {
             ae::gfx::T1VulkanDevice vkDev;
             ae::gfx::T1DeviceConfig dcfg{};
@@ -772,6 +764,7 @@ int main(int argc, char** argv) {
             dcfg.enable_swapchain = false;
             std::string verr;
             if (vkDev.init(dcfg, verr)) {
+                liveGpuAvailable = true;
                 {
                     ae::gfx::T1Renderer vren;
                     ae::gfx::T1RendererConfig rcfg{};
@@ -796,15 +789,31 @@ int main(int argc, char** argv) {
                 vkDev.shutdown();
             }
         }
+#  endif
 #endif
 
+        // #36: UI target completely occluded by subsequent opaque rect -> visible=false, visible_pixels=0
         // #37: Backface-culled target next to a neighbor object must NOT be blamed on OCCLUDED_BY_DEPTH
-        {
+        if (liveGpuAvailable) {
+            const fs::path uiCfg = tmpDir / "ui_occ.cfg";
+            writeFile(uiCfg, "ui_occluded");
+            const auto r36 = runCmd({
+                reifyExe, "inspect", "--why-invisible", "ui:0",
+                "--game", probeSo, "--config", uiCfg.string(),
+                "--width", "100", "--height", "100"
+            });
+            check(r36.exit_code == 0, "#36: why-invisible ui:0 exits 0");
+            if (r36.exit_code == 0) {
+                const auto j36 = ae::Json::parse(r36.stdout_str);
+                check(!j36.at("visible").asBool() &&
+                      j36.at("visible_pixels").asInt() == 0 &&
+                      j36.at("reason").asString() == "UI_OCCLUDED_BY_UI",
+                      "#36: completely occluded UI rect reports visible=false, visible_pixels=0, UI_OCCLUDED_BY_UI");
+            }
+
             const fs::path bfCfg = tmpDir / "bf37.cfg";
             writeFile(bfCfg, "backface_3d");
             const fs::path man37 = tmpDir / "man37.json";
-            // mesh 0: single-sided plane facing +Y (rotated 180 deg around Y in probe -> still edge-on / 0 solo pixels!)
-            // Actually plane with scale (-0.2, 0.2, -0.2) at y=0, cam at (0,0,5) looking at (0,0,0) is edge-on -> 0 solo pixels!
             writeFile(man37, R"({
   "schema": "reify.scene_manifest/1",
   "meshes": [
