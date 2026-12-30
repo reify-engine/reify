@@ -244,7 +244,15 @@ int handleObligationsCommand(const CliCommandContext& ctx) {
     if (!out_path.empty()) writeTextFile(out_path, dumped);
     std::cout << dumped;
 
-    return result.ok ? 0 : 1;
+    if (result.ok) return 0;
+    // Exit code 1 is reserved strictly for obligation verdict failures; operational/input/header/
+    // ABI/config/datapack/clock/base-tick mismatches fail closed with exit code 2.
+    const bool is_verdict_failure =
+        (result.error_code == "LEAK_DETECTED") ||
+        (result.error_code == "LOST_DISTINCTION") ||
+        (result.error_code == "OBSERVATION_OVERFLOW") ||
+        (result.error_code == "UNREACHABLE_SAVE_PAIR");
+    return is_verdict_failure ? 1 : 2;
 }
 
 const CliCommandRegistrar kRegObligations(

@@ -101,6 +101,9 @@ void ElementalField::init(const ElementalFieldConfig& cfg) {
         cfg_.pool.max_active_bricks = 64u;
     }
     grid_.init(cfg_.pool);
+    // Synchronize normalized BrickGrid pool parameters (e.g. cell_size_m <= 0 -> 0.125f)
+    // so step_checked substep calculation is 0-bit identical before and after save/load.
+    cfg_.pool = grid_.config();
     const u32 cap = grid_.capacity();
     curr_.assign(cap, FieldBrick{});
     next_.assign(cap, FieldBrick{});

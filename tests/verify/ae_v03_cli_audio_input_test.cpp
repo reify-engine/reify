@@ -250,6 +250,18 @@ int main(int argc, char** argv) {
               playRepJ.at("state_chain_sha256").asString() == p2Chain,
               "S1: reify play --resume-save --replay matches 0-bit state hash and chain");
 
+        // Explicit --ticks 2 on `reify play --resume-save --replay` strictly bounds replay to 2 ticks (4 -> 6)
+        const auto playRepLim = runCmd({
+            reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+            "--resume-save", saveT4.string(), "--replay", seg8.string(), "--ticks", "2"
+        });
+        check(playRepLim.rc == 0, "S1: reify play --resume-save --replay --ticks 2 exits 0: " + playRepLim.out);
+        const auto playRepLimJ = parseFirstJson(playRepLim.out);
+        check(playRepLimJ.has("base_tick") && playRepLimJ.at("base_tick").asInt() == 4 &&
+              playRepLimJ.has("replayed_ticks") && playRepLimJ.at("replayed_ticks").asInt() == 2 &&
+              playRepLimJ.has("final_tick") && playRepLimJ.at("final_tick").asInt() == 6,
+              "S1: reify play --resume-save --replay --ticks 2 commits strictly 2 ticks (final_tick=6): " + playRepLim.out);
+
         // Record a full 16-tick base_tick=0 tape
         const auto pFull = runCmd({
             reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
@@ -440,6 +452,41 @@ int main(int argc, char** argv) {
             const ae::session::SaveV3 keptInjSv = ae::session::SaveV3::read(keptInjSave.string());
             check(keptInjSv.tick == 7u,
                   "S1: injected resume+record persisted valid save at tick 7");
+        }
+
+        // Atomic temp-path isolation: --save-out X.part with --record targeting existing directory X
+        // must NOT clobber X.part (uses unique hidden sibling temp path instead of dest + ".part").
+        {
+            const fs::path targetDirX  = tmpDir / "record_dir_x";
+            const fs::path saveDotPart = tmpDir / "record_dir_x.part";
+            fs::create_directories(targetDirX);
+            const auto dotPartRes = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--resume-save", saveT4.string(), "--ticks", "3",
+                "--save-out", saveDotPart.string(), "--record", targetDirX.string()
+            });
+            check(dotPartRes.rc != 0 && fs::exists(saveDotPart),
+                  "S1: --save-out X.part + --record <dir X> must fail tape write without deleting X.part");
+            if (fs::exists(saveDotPart)) {
+                const ae::session::SaveV3 svDotPart = ae::session::SaveV3::read(saveDotPart.string());
+                check(svDotPart.tick == 7u,
+                      "S1: --save-out X.part remains byte-intact LSS2 at tick 7 when --record targets dir X");
+            }
+        }
+
+        // Explicit missing --font in `reify fork-patch` must fail closed with SCENE_MANIFEST_FONT_LOAD_FAILED
+        {
+            const fs::path fpOutDir   = tmpDir / "fork_patch_bad_font";
+            const fs::path missingFnt = tmpDir / "does_not_exist_font.ttf";
+            const auto fpRes = runCmd({
+                reifyExe, "fork-patch",
+                "--before", playableSo, "--after", playableSo,
+                "--snapshot", saveT4.string(), "--ticks", "2",
+                "--font", missingFnt.string(),
+                "--out", fpOutDir.string()
+            });
+            check(fpRes.rc != 0 && fpRes.out.find("SCENE_MANIFEST_FONT_LOAD_FAILED") != std::string::npos,
+                  "S1: reify fork-patch with explicit missing --font must fail closed with SCENE_MANIFEST_FONT_LOAD_FAILED: " + fpRes.out);
         }
 
 #if defined(__APPLE__) && defined(AE_CLI_HAS_METAL_GFX)

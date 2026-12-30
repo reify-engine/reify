@@ -209,6 +209,125 @@ private:
     bool                   failed_    = false;
 };
 
+enum class JoltPreflightResult : core::u8 {
+    ExactValidNoBackup,
+    NeedsBackupFallback,
+    Invalid,
+};
+
+// Read-only pre-flight validator matching Jolt v5.7.0 PhysicsSystem::SaveState/RestoreState
+// wire layout. Rejects truncated, trailing-byte, or unknown-BodyID streams BEFORE mutating
+// live physics state without incurring a full SaveState backup on every fast-path restore.
+JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
+                                                const PhysicsWorldConfig& cfg,
+                                                const core::u8* ptr,
+                                                core::usize len) noexcept {
+    if (!ptr || len < sizeof(JPH::EStateRecorderState)) return JoltPreflightResult::Invalid;
+    core::usize pos = 0u;
+    auto skip = [&](core::usize n) noexcept -> bool {
+        if (n > len - pos) return false;
+        pos += n;
+        return true;
+    };
+    auto read_raw = [&](auto& out) noexcept -> bool {
+        if (sizeof(out) > len - pos) return false;
+        std::memcpy(&out, ptr + pos, sizeof(out));
+        pos += sizeof(out);
+        return true;
+    };
+
+    JPH::EStateRecorderState state{};
+    if (!read_raw(state)) return JoltPreflightResult::Invalid;
+    const core::u8 state_bits = static_cast<core::u8>(state);
+    if ((state_bits & ~static_cast<core::u8>(JPH::EStateRecorderState::All)) != 0u) {
+        return JoltPreflightResult::Invalid;
+    }
+
+    constexpr core::usize kVec3WireBytes  = 3u * sizeof(float);
+    constexpr core::usize kRVec3WireBytes = 3u * sizeof(JPH::Real);
+
+    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Global)) {
+        if (!skip(sizeof(float) + kVec3WireBytes)) return JoltPreflightResult::Invalid;
+    }
+
+    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Bodies)) {
+        core::u32 num_bodies = 0u;
+        if (!read_raw(num_bodies)) return JoltPreflightResult::Invalid;
+        const auto& bli = sys.GetBodyLockInterfaceNoLock();
+        constexpr core::usize kBodyBaseBytes =
+            sizeof(bool) + kRVec3WireBytes + sizeof(JPH::Quat);
+        constexpr core::usize kMotionBytes =
+            kVec3WireBytes + kVec3WireBytes +
+            sizeof(JPH::Float3) + sizeof(JPH::Float3) +
+#ifdef JPH_DOUBLE_PRECISION
+            sizeof(JPH::Double3) +
+#endif
+            sizeof(JPH::Sphere) * 3u + sizeof(float) + sizeof(bool);
+        for (core::u32 i = 0u; i < num_bodies; ++i) {
+            JPH::BodyID bid;
+            if (!read_raw(bid)) return JoltPreflightResult::Invalid;
+            const JPH::Body* b = bli.TryGetBody(bid);
+            if (!b) return JoltPreflightResult::Invalid;
+            if (b->IsSoftBody()) return JoltPreflightResult::NeedsBackupFallback;
+            const core::usize need = kBodyBaseBytes +
+                (b->GetMotionPropertiesUnchecked() != nullptr ? kMotionBytes : 0u);
+            if (!skip(need)) return JoltPreflightResult::Invalid;
+        }
+    }
+
+    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Contacts)) {
+        core::u32 num_body_pairs = 0u;
+        if (!read_raw(num_body_pairs)) return JoltPreflightResult::Invalid;
+        if (num_body_pairs > cfg.max_body_pairs) return JoltPreflightResult::Invalid;
+        core::u64 total_manifolds = 0u;
+        constexpr core::usize kBodyPairHeaderBytes =
+            sizeof(JPH::BodyPair) + sizeof(JPH::Float3) + sizeof(JPH::Float3);
+        constexpr core::usize kManifoldFixedBytes =
+            sizeof(JPH::Float3) + sizeof(JPH::Vector<2>) + sizeof(float);
+        constexpr core::usize kContactPointBytes =
+            sizeof(JPH::Float3) + sizeof(JPH::Float3) + sizeof(float);
+        for (core::u32 i = 0u; i < num_body_pairs; ++i) {
+            if (!skip(kBodyPairHeaderBytes)) return JoltPreflightResult::Invalid;
+            core::u32 num_manifolds = 0u;
+            if (!read_raw(num_manifolds)) return JoltPreflightResult::Invalid;
+            total_manifolds += num_manifolds;
+            if (total_manifolds > cfg.max_contact_constraints) {
+                return JoltPreflightResult::NeedsBackupFallback;
+            }
+            for (core::u32 j = 0u; j < num_manifolds; ++j) {
+                if (!skip(sizeof(JPH::SubShapeIDPair))) return JoltPreflightResult::Invalid;
+                core::u16 num_contact_points = 0u;
+                if (!read_raw(num_contact_points)) return JoltPreflightResult::Invalid;
+                if (num_contact_points > 4u) {
+                    return JoltPreflightResult::NeedsBackupFallback;
+                }
+                const core::usize cp_bytes =
+                    static_cast<core::usize>(num_contact_points) * kContactPointBytes;
+                if (!skip(kManifoldFixedBytes + cp_bytes)) return JoltPreflightResult::Invalid;
+            }
+        }
+        core::u32 num_ccd = 0u;
+        if (!read_raw(num_ccd)) return JoltPreflightResult::Invalid;
+        total_manifolds += num_ccd;
+        if (total_manifolds > cfg.max_contact_constraints) {
+            return JoltPreflightResult::NeedsBackupFallback;
+        }
+        if (num_ccd > (len - pos) / sizeof(JPH::SubShapeIDPair)) {
+            return JoltPreflightResult::Invalid;
+        }
+        pos += static_cast<core::usize>(num_ccd) * sizeof(JPH::SubShapeIDPair);
+    }
+
+    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Constraints)) {
+        core::u32 num_constraints = 0u;
+        if (!read_raw(num_constraints)) return JoltPreflightResult::Invalid;
+        if (num_constraints > 0u) return JoltPreflightResult::NeedsBackupFallback;
+    }
+
+    if (pos != len) return JoltPreflightResult::Invalid;
+    return JoltPreflightResult::ExactValidNoBackup;
+}
+
 enum class TrackedShapeKind : core::u8 {
     Box         = 1,
     Sphere      = 2,
@@ -549,6 +668,7 @@ struct PhysicsWorld::Impl {
     std::vector<core::u32>   free_char_slots;
     core::u64                tick                    = 0;
     core::u32                next_gen                = 1;
+    core::u32                next_visual_gen_b       = 1;
     core::u32                layer_a_tracked_count   = 0;
     bool                     initialized             = false;
     bool                     owns_runtime_ref        = false;
@@ -588,6 +708,7 @@ struct PhysicsWorld::Impl {
         std::vector<core::u8> cv_state;
     };
     std::vector<CharBackupSlot>                  char_backup_scratch;
+    std::vector<core::u8>                        jolt_backup_scratch;
 
     core::u32 alloc_next_gen() noexcept {
         const core::u32 g = next_gen++;
@@ -740,6 +861,7 @@ struct PhysicsWorld::Impl {
         if (visual) return visual->initialized;
         auto vw = std::make_unique<VisualWorld>();
         if (!vw->init(cfg)) return false;
+        vw->next_gen_b = (next_visual_gen_b == 0u) ? 1u : next_visual_gen_b;
         visual = std::move(vw);
         for (core::u32 i = 0u; i < bodies.size(); ++i) {
             if (bodies[i].alive && bodies[i].is_static != 0u && ObjectLayers::is_layer_a(bodies[i].layer)) {
@@ -888,7 +1010,7 @@ struct PhysicsWorld::Impl {
         for (core::u32 i = 0u; i < active_cnt; ++i) {
             PhysicsContactEvent ev{};
             if (!read_contact_event(tr, ev)) return false;
-            if (ev.body_a > ev.body_b ||
+            if (ev.body_a >= ev.body_b ||
                 ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size() ||
                 !target_bodies[ev.body_a].alive || !target_bodies[ev.body_b].alive ||
                 !ObjectLayers::is_layer_a(target_bodies[ev.body_a].layer) ||
@@ -909,7 +1031,7 @@ struct PhysicsWorld::Impl {
             PhysicsContactEvent ev{};
             if (!read_contact_event(tr, ev)) return false;
             if (ev.kind != static_cast<core::u8>(ContactKind::Separate) ||
-                ev.body_a > ev.body_b ||
+                ev.body_a >= ev.body_b ||
                 ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size()) {
                 return false;
             }
@@ -928,6 +1050,17 @@ struct PhysicsWorld::Impl {
         out_active.clear();
         out_pending.clear();
         if (topo_ptr == nullptr || topo_len == 0u) return false;
+
+        // Fast path: when topology_bytes_dirty is false and the snapshot's topology prefix matches
+        // cached_topology_bytes byte-for-byte, every body/slot/material/mesh/character descriptor
+        // is already 100% identical to the live world; validate only the optional AECT contact trailer.
+        if (!topology_bytes_dirty && !cached_topology_bytes.empty() &&
+            topo_len >= cached_topology_bytes.size() &&
+            std::memcmp(topo_ptr, cached_topology_bytes.data(), cached_topology_bytes.size()) == 0) {
+            core::LeReader tail_tr(topo_ptr + cached_topology_bytes.size(),
+                                   topo_len - cached_topology_bytes.size());
+            return read_optional_contact_extension(tail_tr, bodies, out_active, out_pending);
+        }
 
         core::LeReader tr(topo_ptr, topo_len);
         core::u32 saved_next_gen = 0u, saved_next_jolt_idx = 0u, jolt_free_cnt = 0u, jolt_seq_cnt = 0u;
@@ -995,6 +1128,29 @@ struct PhysicsWorld::Impl {
                 is_stat != cur.is_static || skind != cur.shape_kind) {
                 return false;
             }
+            // Enforce exact parity with compute_topology_hash_uncached() so tampered metadata
+            // (e.g. modified friction with stale header topo_hash) fails closed identically to rebuild.
+            if (core::f32_to_bits(d0) != core::f32_to_bits(cur.dim0) ||
+                core::f32_to_bits(d1) != core::f32_to_bits(cur.dim1) ||
+                core::f32_to_bits(d2) != core::f32_to_bits(cur.dim2) ||
+                core::f32_to_bits(mass) != core::f32_to_bits(cur.mass) ||
+                core::f32_to_bits(fric) != core::f32_to_bits(cur.friction) ||
+                core::f32_to_bits(rest) != core::f32_to_bits(cur.restitution) ||
+                core::f32_to_bits(ldamp) != core::f32_to_bits(cur.linear_damping) ||
+                core::f32_to_bits(adamp) != core::f32_to_bits(cur.angular_damping) ||
+                user_id != cur.user_id || shash != cur.shape_hash) {
+                return false;
+            }
+            if (is_stat != 0u &&
+                (core::f32_to_bits(spx) != core::f32_to_bits(cur.static_pos.x) ||
+                 core::f32_to_bits(spy) != core::f32_to_bits(cur.static_pos.y) ||
+                 core::f32_to_bits(spz) != core::f32_to_bits(cur.static_pos.z) ||
+                 core::f32_to_bits(srx) != core::f32_to_bits(cur.static_rot.x) ||
+                 core::f32_to_bits(sry) != core::f32_to_bits(cur.static_rot.y) ||
+                 core::f32_to_bits(srz) != core::f32_to_bits(cur.static_rot.z) ||
+                 core::f32_to_bits(srw) != core::f32_to_bits(cur.static_rot.w))) {
+                return false;
+            }
             if (!core::is_finite_f32(fric) || fric < 0.0f ||
                 !core::is_finite_f32(rest) || rest < 0.0f ||
                 !core::is_finite_f32(ldamp) || ldamp < 0.0f ||
@@ -1045,18 +1201,24 @@ struct PhysicsWorld::Impl {
                 }
             }
 
-            StagedBodyMetadata meta{};
-            meta.slot_idx              = i;
-            meta.friction              = fric;
-            meta.restitution           = rest;
-            meta.linear_damping        = ldamp;
-            meta.angular_damping       = adamp;
-            meta.characteristic_radius = crad;
-            meta.gravity_factor        = (is_stat != 0u) ? 0.0f : 1.0f;
-            meta.entity_id             = entity_id;
-            meta.material_id           = material_id;
-            meta.user_id               = user_id;
-            out_meta.push_back(meta);
+            const core::f32 gf = (is_stat != 0u) ? 0.0f : 1.0f;
+            if (core::f32_to_bits(crad) != core::f32_to_bits(cur.characteristic_radius) ||
+                core::f32_to_bits(gf) != core::f32_to_bits(cur.gravity_factor) ||
+                entity_id != cur.entity_id ||
+                material_id != cur.material_id) {
+                StagedBodyMetadata meta{};
+                meta.slot_idx              = i;
+                meta.friction              = fric;
+                meta.restitution           = rest;
+                meta.linear_damping        = ldamp;
+                meta.angular_damping       = adamp;
+                meta.characteristic_radius = crad;
+                meta.gravity_factor        = gf;
+                meta.entity_id             = entity_id;
+                meta.material_id           = material_id;
+                meta.user_id               = user_id;
+                out_meta.push_back(meta);
+            }
         }
 
         core::u32 char_slots = 0u;
@@ -1071,12 +1233,19 @@ struct PhysicsWorld::Impl {
             if (!tr.read_f32(rad) || !tr.read_f32(hh) || !tr.read_f32(msl) || !tr.read_f32(cmass)) {
                 return false;
             }
+            if (core::f32_to_bits(rad) != core::f32_to_bits(chars[ci].radius) ||
+                core::f32_to_bits(hh) != core::f32_to_bits(chars[ci].half_height) ||
+                core::f32_to_bits(msl) != core::f32_to_bits(chars[ci].max_slope) ||
+                core::f32_to_bits(cmass) != core::f32_to_bits(chars[ci].mass)) {
+                return false;
+            }
         }
 
         return read_optional_contact_extension(tr, bodies, out_active, out_pending);
     }
 
     void apply_staged_body_metadata(const std::vector<StagedBodyMetadata>& staged_meta) noexcept {
+        if (staged_meta.empty()) return;
         auto& lock_iface = system.GetBodyLockInterfaceNoLock();
         for (const auto& m : staged_meta) {
             TrackedBody& tb = bodies[m.slot_idx];
@@ -1118,6 +1287,7 @@ struct PhysicsWorld::Impl {
                 }
             }
         }
+        topology_dirty       = true;
         topology_bytes_dirty = true;
     }
 
@@ -1288,7 +1458,7 @@ struct PhysicsWorld::Impl {
                                  bool is_added) noexcept {
         const core::u32 idx1 = find_tracked_index(inBody1.GetID());
         const core::u32 idx2 = find_tracked_index(inBody2.GetID());
-        if (idx1 == 0xFFFFFFFFu || idx2 == 0xFFFFFFFFu) return;
+        if (idx1 == 0xFFFFFFFFu || idx2 == 0xFFFFFFFFu || idx1 == idx2) return;
 
         const TrackedBody& tb1 = bodies[idx1];
         const TrackedBody& tb2 = bodies[idx2];
@@ -3738,9 +3908,12 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         new_impl->contact_discarded_count    = 0u;
         new_impl->last_step_errors           = StepErrorBits::kNone;
 
-        // Atomic commit: transfer runtime ref ownership, detach old listener, clear non-snapshotted Layer B, and swap
-        new_impl->owns_runtime_ref = impl_->owns_runtime_ref;
-        impl_->owns_runtime_ref    = false;
+        // Atomic commit: preserve monotonic Layer-B visual generation counter so pre-restore
+        // Layer-B handles remain permanently invalidated after rebuild, then swap.
+        const core::u32 carried_gen_b = impl_->visual ? impl_->visual->next_gen_b : impl_->next_visual_gen_b;
+        new_impl->next_visual_gen_b   = (carried_gen_b == 0u) ? 1u : carried_gen_b;
+        new_impl->owns_runtime_ref    = impl_->owns_runtime_ref;
+        impl_->owns_runtime_ref       = false;
         impl_->system.SetContactListener(nullptr);
         impl_->visual.reset();
         impl_.swap(new_impl);
@@ -3796,6 +3969,13 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         return false;
     }
 
+    // 3b. Pre-flight validate Jolt state stream bounds & BodyIDs BEFORE mutating chars/nav/PhysicsSystem
+    const JoltPreflightResult jolt_pf =
+        preflight_jolt_state_stream(impl_->system, impl_->cfg, jolt_ptr, jolt_len);
+    if (jolt_pf == JoltPreflightResult::Invalid) {
+        return false;
+    }
+
     // 4. Stage character & nav rollback backups BEFORE mutating PhysicsSystem
     NavSnapshot backup_nav{};
     if (nav_included != 0u) {
@@ -3842,10 +4022,32 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         }
     }
 
-    // 5. All pre-flight checks, CharacterVirtual, and Nav passed -> Direct 1-pass Jolt restore
+    // 5. Restore Jolt PhysicsSystem state. When pre-flight proved exact byte consumption and zero
+    // constraints, skip the expensive SaveState backup on the hot rollback path; otherwise capture
+    // a zero-alloc scratch backup so any failure rolls back atomically.
+    const bool use_jolt_backup = (jolt_pf == JoltPreflightResult::NeedsBackupFallback);
+    if (use_jolt_backup) {
+        auto& jolt_bk = impl_->jolt_backup_scratch;
+        jolt_bk.clear();
+        if (jolt_bk.capacity() < jolt_len) {
+            jolt_bk.reserve(jolt_len);
+        }
+        FlatStateRecorder bk_jolt_rec(jolt_bk);
+        impl_->system.SaveState(bk_jolt_rec, JPH::EStateRecorderState::All, nullptr);
+        if (bk_jolt_rec.IsFailed()) {
+            if (nav_included != 0u) (void)nav->restore_snapshot(backup_nav);
+            rollback_chars(char_cnt);
+            return false;
+        }
+    }
+
     FlatStateRecorder jolt_rec(jolt_ptr, jolt_len);
     if (!impl_->system.RestoreState(jolt_rec, nullptr) ||
         jolt_rec.IsFailed() || jolt_rec.bytes_read() != jolt_len) {
+        if (use_jolt_backup) {
+            FlatStateRecorder rb_jolt(impl_->jolt_backup_scratch.data(), impl_->jolt_backup_scratch.size());
+            (void)impl_->system.RestoreState(rb_jolt, nullptr);
+        }
         if (nav_included != 0u) (void)nav->restore_snapshot(backup_nav);
         rollback_chars(char_cnt);
         return false;

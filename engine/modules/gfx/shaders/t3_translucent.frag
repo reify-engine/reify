@@ -119,14 +119,22 @@ vec3 trace_reflection(vec3 origin, vec3 refl_dir) {
 
     vec3 rad = hm.emissive_alpha.rgb + hit_alb * (amb * 0.75);
     vec3 sh_origin = hit_pos + hit_n * 0.025;
+    uint lc = min(ubo.dims_counts.z, 24u);
+    bool primary_sun_no_shadow = false;
+    for (uint li = 0u; li < lc; ++li) {
+        if (lights[li].light_type == 0u) {
+            primary_sun_no_shadow = (lights[li].flags & T1_LIGHT_FLAG_NO_SHADOW) != 0u;
+            break;
+        }
+    }
     if (ubo.sun_dir.w > 1e-6 && nol_sun > 0.002) {
-        if (trace_shadow_ray(sh_origin, Lsun, 80.0)) {
+        bool sun_lit = primary_sun_no_shadow || trace_shadow_ray(sh_origin, Lsun, 80.0);
+        if (sun_lit) {
             rad += (hit_alb / T1_PI) * ubo.sun_color.rgb * (ubo.sun_dir.w * nol_sun);
         }
     }
 
     // Secondary directional + local point/spot/area lights with spot-cone attenuation & shadow rays
-    uint lc = min(ubo.dims_counts.z, 24u);
     bool seen_primary_dir = false;
     for (uint li = 0u; li < lc; ++li) {
         T1LightGpu lg = lights[li];

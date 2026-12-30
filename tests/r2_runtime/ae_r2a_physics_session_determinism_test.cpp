@@ -759,6 +759,189 @@ void testPhysicsRollbackFreshProcessDeterminism() {
                 static_cast<unsigned long long>(s_live_next.xxh3_hash));
 }
 
+void testPhysicsSnapshotAndLayerBSoundness() {
+    using namespace ae::physics;
+
+    auto reseal_snapshot = [](PhysicsSnapshot& s, uint32_t new_jolt_len, uint32_t new_topo_len) {
+        const size_t payload_len = s.bytes.size() - 88u;
+        const uint8_t* payload   = s.bytes.data() + 88u;
+        const uint64_t xxh3      = ae::core::xxh3_64(payload, payload_len, s.tick ^ s.topology_hash ^ s.navmesh_hash_64);
+        const uint64_t fnv       = ae::core::xxh3_64(
+            payload, payload_len, 0x9E3779B97F4A7C15ULL ^ xxh3 ^ (s.tick * 0xBF58476D1CE4E5B9ULL));
+        auto patch_u32 = [&](size_t off, uint32_t v) {
+            s.bytes[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            s.bytes[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            s.bytes[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            s.bytes[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        auto patch_u64 = [&](size_t off, uint64_t v) {
+            for (size_t i = 0; i < 8u; ++i) s.bytes[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        };
+        patch_u32(40u, new_jolt_len);
+        patch_u32(52u, new_topo_len);
+        patch_u64(56u, static_cast<uint64_t>(s.bytes.size()));
+        patch_u64(64u, xxh3);
+        patch_u64(72u, fnv);
+        s.xxh3_hash  = xxh3;
+        s.fnv1a_hash = fnv;
+    };
+
+    // (A) Full-rebuild restore must NOT reset Layer-B visual pool generations to 1 (no stale handle aliasing)
+    {
+        PhysicsWorld w;
+        require(w.init(), "layer-B gen test init failed");
+        require(w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f}).valid(), "floor failed");
+        const BodyHandle a0 = w.add_dynamic_sphere({0.0f, 2.0f, 0.0f}, 0.5f, 1.0f, false);
+        require(a0.valid() && w.try_step(1.0f / 60.0f), "a0 step failed");
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "save_snapshot failed");
+
+        // Trigger topology divergence so restore executes full-rebuild path
+        const BodyHandle extraA = w.add_dynamic_box({2.0f, 2.0f, 0.0f}, {0.4f, 0.4f, 0.4f}, 1.0f, false);
+        require(extraA.valid(), "extraA spawn failed");
+
+        // Spawn Layer-B visual body before full-rebuild restore
+        const BodyHandle staleB = w.add_dynamic_sphere({-2.0f, 3.0f, 0.0f}, 0.25f, 0.5f, true);
+        require(staleB.valid() && staleB.is_visual_layer_b(), "staleB spawn failed");
+
+        // Full-rebuild restore clears Layer-B visual world while advancing Layer-B generation monotonically
+        require(w.restore_snapshot(snap, nullptr, true), "full-rebuild restore failed");
+        BodyTransform dummy{};
+        require(!w.try_get_body_transform(staleB, dummy), "staleB must be invalid after full-rebuild restore");
+
+        // Spawn new Layer-B visual body in slot 0: MUST receive a strictly newer generation than staleB!
+        const BodyHandle freshB = w.add_dynamic_sphere({-2.0f, 4.0f, 0.0f}, 0.25f, 0.5f, true);
+        require(freshB.valid() && freshB.is_visual_layer_b(), "freshB spawn failed");
+        require(freshB.generation != staleB.generation,
+                "Layer-B generation reset to stale value across full-rebuild restore");
+        require(!w.remove_body(staleB), "staleB handle must be rejected and never alias freshB");
+        require(w.try_get_body_transform(freshB, dummy), "freshB must remain alive after staleB removal attempt");
+    }
+
+    // (B) Trailing byte in Jolt snapshot section fails restore AND leaves live physics world 0-bit unchanged
+    {
+        PhysicsWorld w;
+        require(w.init(), "trailing-jolt init failed");
+        require(w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f}).valid(), "floor failed");
+        const BodyHandle s = w.add_dynamic_sphere({0.0f, 3.0f, 0.0f}, 0.5f, 1.0f, false);
+        require(s.valid() && w.try_step(1.0f / 60.0f), "initial step failed");
+
+        PhysicsSnapshot snap_t1{};
+        require(w.save_snapshot(snap_t1), "save snap_t1 failed");
+
+        // Advance world so live state differs markedly from snap_t1
+        for (int t = 0; t < 15; ++t) {
+            require(w.try_step(1.0f / 60.0f), "advance step failed");
+        }
+        const uint64_t live_hash_before = w.compute_layer_a_hash();
+        require(live_hash_before != 0u, "live hash must be non-zero");
+
+        // Inject 1 trailing byte at the end of the Jolt section and reseal header checksums
+        uint32_t jolt_len = 0u, topo_len = 0u;
+        ae::core::LeReader rj(snap_t1.bytes.data() + 40u, 4u);
+        ae::core::LeReader rt(snap_t1.bytes.data() + 52u, 4u);
+        require(rj.read_u32(jolt_len) && rt.read_u32(topo_len), "read section lengths failed");
+
+        PhysicsSnapshot bad_jolt = snap_t1;
+        bad_jolt.bytes.insert(bad_jolt.bytes.begin() + static_cast<std::ptrdiff_t>(88u + jolt_len), 0x7Fu);
+        reseal_snapshot(bad_jolt, jolt_len + 1u, topo_len);
+
+        require(!w.restore_snapshot(bad_jolt, nullptr, false),
+                "trailing byte in Jolt section must fail same-topology restore");
+        require(w.compute_layer_a_hash() == live_hash_before,
+                "failed Jolt restore with trailing byte corrupted live physics world state");
+    }
+
+    // (C) Same-topology restore rejects tampered friction with stale topo_hash identically to full-rebuild
+    {
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "tampered-friction init failed");
+        require(w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f}).valid(), "floor failed");
+        BodyMaterialOptions mat{};
+        mat.friction = 0.4375f; // distinct exact float pattern
+        const BodyHandle s = w.add_dynamic_sphere({0.0f, 2.0f, 0.0f}, 0.5f, 1.0f, false, mat);
+        require(s.valid() && w.try_step(1.0f / 60.0f), "step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "save failed");
+        uint32_t jolt_len = 0u, char_len = 0u, nav_len = 0u, topo_len = 0u;
+        ae::core::LeReader hr(snap.bytes.data() + 40u, 16u);
+        require(hr.read_u32(jolt_len) && hr.read_u32(char_len) && hr.read_u32(nav_len) && hr.read_u32(topo_len),
+                "read header section lengths failed");
+
+        const size_t topo_start = 88u + jolt_len + char_len + nav_len;
+        const uint32_t orig_bits = ae::core::f32_to_bits(0.4375f);
+        const uint32_t new_bits  = ae::core::f32_to_bits(0.9375f);
+        uint8_t needle[4]{
+            static_cast<uint8_t>(orig_bits & 0xFFu),
+            static_cast<uint8_t>((orig_bits >> 8) & 0xFFu),
+            static_cast<uint8_t>((orig_bits >> 16) & 0xFFu),
+            static_cast<uint8_t>((orig_bits >> 24) & 0xFFu),
+        };
+        size_t found_pos = snap.bytes.size();
+        for (size_t p = topo_start; p + 4u <= snap.bytes.size(); ++p) {
+            if (std::memcmp(snap.bytes.data() + p, needle, 4u) == 0) {
+                found_pos = p;
+                break;
+            }
+        }
+        require(found_pos < snap.bytes.size(), "expected serialized friction 0.4375f in topology section");
+
+        PhysicsSnapshot tampered = snap;
+        tampered.bytes[found_pos + 0] = static_cast<uint8_t>(new_bits & 0xFFu);
+        tampered.bytes[found_pos + 1] = static_cast<uint8_t>((new_bits >> 8) & 0xFFu);
+        tampered.bytes[found_pos + 2] = static_cast<uint8_t>((new_bits >> 16) & 0xFFu);
+        tampered.bytes[found_pos + 3] = static_cast<uint8_t>((new_bits >> 24) & 0xFFu);
+        reseal_snapshot(tampered, jolt_len, topo_len); // keep stale topo_hash!
+
+        const bool same_ok  = w.restore_snapshot(tampered, nullptr, false);
+        const bool build_ok = fresh.restore_snapshot(tampered, nullptr, true);
+        require(!same_ok && !build_ok,
+                "tampered friction with stale topo_hash must be rejected by BOTH same-topology and full-rebuild");
+    }
+
+    // (D) Corrupt AECT trailer with body_a == body_b must be rejected by restore_snapshot
+    {
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "self-contact AECT init failed");
+        require(w.add_static_box({0.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 3.0f}).valid(), "floor failed");
+        const BodyHandle s = w.add_dynamic_sphere({0.0f, 0.97f, 0.0f}, 1.0f, 1.0f, false);
+        require(s.valid() && w.try_step(1.0f / 60.0f), "contact step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "save failed");
+        uint32_t jolt_len = 0u, topo_len = 0u;
+        ae::core::LeReader rj(snap.bytes.data() + 40u, 4u);
+        ae::core::LeReader rt(snap.bytes.data() + 52u, 4u);
+        require(rj.read_u32(jolt_len) && rt.read_u32(topo_len), "read lengths failed");
+
+        const uint8_t aect_le[4] = {0x54u, 0x43u, 0x45u, 0x41u}; // 0x41454354 LE
+        size_t aect_pos = snap.bytes.size();
+        for (size_t p = 88u; p + 20u <= snap.bytes.size(); ++p) {
+            if (std::memcmp(snap.bytes.data() + p, aect_le, 4u) == 0) {
+                aect_pos = p;
+                break;
+            }
+        }
+        require(aect_pos < snap.bytes.size(), "expected AECT trailer in contact snapshot");
+
+        // Layout after AECT magic(4): version(4), active_cnt(4), first entry: sub_shape_key(8), body_a(4), body_b(4)
+        PhysicsSnapshot self_contact = snap;
+        const size_t first_body_a = aect_pos + 20u;
+        const size_t first_body_b = aect_pos + 24u;
+        std::memcpy(self_contact.bytes.data() + first_body_b,
+                    self_contact.bytes.data() + first_body_a, 4u);
+        reseal_snapshot(self_contact, jolt_len, topo_len);
+
+        require(!w.restore_snapshot(self_contact, nullptr, false),
+                "AECT trailer with body_a == body_b must fail same-topology restore");
+        require(!fresh.restore_snapshot(self_contact, nullptr, true),
+                "AECT trailer with body_a == body_b must fail full-rebuild restore");
+    }
+
+    std::printf("[PASS] Layer-B monotonic generation, Jolt trailing-byte rollback, friction parity, and AECT self-contact rejection\n");
+}
+
 // =============================================================================
 // 3. StepperV3 Amend Atomicity, Paused Payload Exposure, Summary Consistency, Hot-Reload
 // =============================================================================
@@ -1101,6 +1284,7 @@ int main(int argc, char** argv) {
         testPhysicsSeparateEventAfterRestore();
         testPhysicsLegacyV4SnapshotCompatibility();
         testPhysicsRollbackFreshProcessDeterminism();
+        testPhysicsSnapshotAndLayerBSoundness();
         testStepperAndSessionLifecycle(pluginPath);
         testStateSpaceExplorerScratchDestroy();
         std::printf("[PASS] ae_r2a_physics_session_determinism_test: ALL CHECKS PASSED\n");

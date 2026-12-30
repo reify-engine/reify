@@ -423,6 +423,7 @@ SessionDigestV3 SessionV3::digest() const {
     d.ticksCommitted       = ticksCommitted_;
     d.amendedFrames        = amendedFrames_;
     d.finalStateHash       = hasher_->finalStateHash;
+    d.finished             = (phase_ == Phase::Ended);
     d.stateChainSha256     = hasher_->stateChain.hexDigest();
     d.commandResultsSha256 = hasher_->cmdResults.hexDigest();
     d.audioEventsSha256    = hasher_->audioEvents.hexDigest();
@@ -567,7 +568,19 @@ uint64_t SessionV3::advancedTicks() const {
 }
 
 TapeV3 SessionV3::buildWalTail() const {
-    std::lock_guard<std::mutex> g(m_);
+    std::unique_lock<std::mutex> g(m_);
+    ++quiesceWaiters_;
+    struct QuiesceGuard {
+        const SessionV3* self;
+        ~QuiesceGuard() {
+            --self->quiesceWaiters_;
+            self->cv_.notify_all();
+        }
+    } qg{this};
+    cv_.wait(g, [&] {
+        return !stepInProgress_ ||
+               phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
+    });
     if (tapeStream_) {
         throw SessionError("TAPE_STREAMING",
                            "SessionV3 is streaming tape directly to disk; use writeWalTail(path) instead of buildWalTail()");
@@ -596,7 +609,6 @@ TapeV3 SessionV3::buildWalTail() const {
     t.header.config_xxh3_64    = stepper_->configHash();
     t.header.data_pack_xxh3_64 = stepper_->dataPackHash();
     t.header.tick_count        = static_cast<uint32_t>(deltaTicks);
-    t.header.event_count       = static_cast<uint32_t>(tapeEvents_.size());
     t.header.payload_bytes     = static_cast<uint32_t>(tapePayload_.size());
     t.header.speed_num         = req_.initialSpeed.speed_num;
     t.header.speed_den         = req_.initialSpeed.speed_den;
@@ -609,16 +621,32 @@ TapeV3 SessionV3::buildWalTail() const {
         if (srcEv.tick < initialTick_) {
             throw SessionError("TAPE_DAMAGED", "Recorded WAL tail event tick precedes session base_tick");
         }
+        if (srcEv.tick > ticksCommitted_) {
+            continue;
+        }
         AeInputEventV3 relEv = srcEv;
         relEv.tick           = srcEv.tick - initialTick_;
         t.events.push_back(relEv);
     }
+    t.header.event_count = static_cast<uint32_t>(t.events.size());
     t.payload_bytes = tapePayload_;
     return t;
 }
 
 void SessionV3::writeWalTail(const std::string& path) const {
-    std::lock_guard<std::mutex> g(m_);
+    std::unique_lock<std::mutex> g(m_);
+    ++quiesceWaiters_;
+    struct QuiesceGuard {
+        const SessionV3* self;
+        ~QuiesceGuard() {
+            --self->quiesceWaiters_;
+            self->cv_.notify_all();
+        }
+    } qg{this};
+    cv_.wait(g, [&] {
+        return !stepInProgress_ ||
+               phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
+    });
     if (ticksCommitted_ < initialTick_) {
         throw SessionError("TAPE_DAMAGED", "Committed tick precedes initial base tick");
     }
@@ -669,7 +697,6 @@ void SessionV3::writeWalTail(const std::string& path) const {
     t.header.config_xxh3_64    = stepper_->configHash();
     t.header.data_pack_xxh3_64 = stepper_->dataPackHash();
     t.header.tick_count        = static_cast<uint32_t>(deltaTicks);
-    t.header.event_count       = static_cast<uint32_t>(tapeEvents_.size());
     t.header.payload_bytes     = static_cast<uint32_t>(tapePayload_.size());
     t.header.speed_num         = req_.initialSpeed.speed_num;
     t.header.speed_den         = req_.initialSpeed.speed_den;
@@ -681,10 +708,14 @@ void SessionV3::writeWalTail(const std::string& path) const {
         if (srcEv.tick < initialTick_) {
             throw SessionError("TAPE_DAMAGED", "Recorded WAL tail event tick precedes session base_tick");
         }
+        if (srcEv.tick > ticksCommitted_) {
+            continue;
+        }
         AeInputEventV3 relEv = srcEv;
         relEv.tick           = srcEv.tick - initialTick_;
         t.events.push_back(relEv);
     }
+    t.header.event_count = static_cast<uint32_t>(t.events.size());
     t.payload_bytes = tapePayload_;
     t.write(path);
 }
@@ -704,8 +735,18 @@ void SessionV3::save(const std::string& path) const {
 
 HostCheckpointV3 SessionV3::buildHostCheckpoint() const {
     std::unique_lock<std::mutex> l(m_);
+    // Quiesce the worker at the next step boundary so unpaced loops cannot starve checkpointing,
+    // and never wake early on stopping_ while the worker is still mutating baseSlot_ in place.
+    ++quiesceWaiters_;
+    struct QuiesceGuard {
+        const SessionV3* self;
+        ~QuiesceGuard() {
+            --self->quiesceWaiters_;
+            self->cv_.notify_all();
+        }
+    } qg{this};
     cv_.wait(l, [&] {
-        return !stepInProgress_ || stopping_ ||
+        return !stepInProgress_ ||
                phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
     });
     if (stepper_) {
@@ -747,7 +788,11 @@ HotReloadResultV3 SessionV3::hotReload(const std::string& newLibraryPath) {
         return !stepInProgress_ ||
                phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
     });
-    return stepper_->hotReload(newLibraryPath);
+    const HotReloadResultV3 r = stepper_->hotReload(newLibraryPath);
+    if (r.ok && hasher_) {
+        hasher_->finalStateHash = stepper_->lastCommitted().state_hash_64;
+    }
+    return r;
 }
 
 int SessionV3::buildFrame(double alpha, const AeFrameRecorderV3* rec, void* recCtx,
@@ -764,8 +809,9 @@ std::shared_ptr<const CommittedFrameSnapshotV3> SessionV3::acquireCommittedSnaps
     return stepper_ ? stepper_->acquireCommittedSnapshot() : nullptr;
 }
 
-void SessionV3::finalizeCommittedStep() {
+uint32_t SessionV3::finalizeCommittedStep() {
     CommittedStepV3& c = scratchCommit_;
+    const uint32_t committedExecState = c.summary.exec_state;
     if (rec_) {
         rec_->recordStep(c);
         const uint32_t keepEvery = std::max<uint32_t>(1u, req_.plugin->tickHz());
@@ -829,11 +875,12 @@ void SessionV3::finalizeCommittedStep() {
         if (keptCount_ < keptRing_.size()) ++keptCount_;
     }
     cv_.notify_all();
+    return committedExecState;
 }
 
-void SessionV3::commitOpenStep() {
+uint32_t SessionV3::commitOpenStep() {
     stepper_->commitInto(scratchCommit_);
-    finalizeCommittedStep();
+    return finalizeCommittedStep();
 }
 
 void SessionV3::finish(Phase p, std::string failMsg) {
@@ -885,14 +932,14 @@ void SessionV3::loop() {
 
             {
                 std::unique_lock<std::mutex> l(m_);
-                // Wait while 0x PAUSED, pause transition, or hot-reload is settling
-                while ((speed_.speed_num == 0u || pauseTransitioning_ || hotReloading_) && !stopping_) {
+                // Wait while 0x PAUSED, pause transition, hot-reload, or checkpoint/WAL quiesce is settling
+                while ((speed_.speed_num == 0u || pauseTransitioning_ || hotReloading_ || quiesceWaiters_ > 0u) && !stopping_) {
                     if (speed_.speed_num == 0u || pauseTransitioning_) {
                         phase_ = Phase::Paused;
                     }
                     cv_.notify_all();
                     cv_.wait(l, [&] {
-                        return (speed_.speed_num > 0u && !pauseTransitioning_ && !hotReloading_) || stopping_;
+                        return (speed_.speed_num > 0u && !pauseTransitioning_ && !hotReloading_ && quiesceWaiters_ == 0u) || stopping_;
                     });
                 }
                 if (stopping_) break;
@@ -951,6 +998,7 @@ void SessionV3::loop() {
                 rec_->recordInputs(stepTick, batchEvs, batchPl, false);
             }
 
+            uint32_t committedExecState = AE_EXEC_RUNNING;
             if (lateWindowNs <= 0) {
                 const int64_t tA = nowNs();
                 stepper_->stepCommittedInto(batchEvs, batchPl, curSpeed, scratchCommit_);
@@ -960,7 +1008,7 @@ void SessionV3::loop() {
                     stepMsRing_.push(static_cast<float>(static_cast<double>(tB - tA) * 1e-6));
                     lateMsRing_.push(static_cast<float>(static_cast<double>(tB - edge) * 1e-6));
                 }
-                finalizeCommittedStep();
+                committedExecState = finalizeCommittedStep();
             } else {
                 const int64_t tA = nowNs();
                 stepper_->begin(batchEvs, batchPl, curSpeed);
@@ -1011,12 +1059,12 @@ void SessionV3::loop() {
                     }
                 }
 
-                commitOpenStep();
+                committedExecState = commitOpenStep();
             }
             ++stepsRun;
             edge += wallStepNs;
 
-            if (stepper_->lastCommitted().exec_state == AE_EXEC_FINISHED) {
+            if (committedExecState == AE_EXEC_FINISHED) {
                 finish(Phase::Ended);
                 return;
             }

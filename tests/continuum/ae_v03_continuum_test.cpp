@@ -1065,6 +1065,38 @@ void testContinuumHardeningRegressions() {
             }
         }
     }
+
+    // 6i. ElementalField with cell_size_m == 0.0f normalizes consistently with BrickGrid (0.125f) before & after save/load
+    {
+        ElementalFieldConfig zero_cell_cfg{};
+        zero_cell_cfg.pool.max_active_bricks = 16u;
+        zero_cell_cfg.pool.cell_size_m       = 0.0f;
+        zero_cell_cfg.enable_hibernation     = false;
+
+        ElementalField live;
+        live.init(zero_cell_cfg);
+        CHECK(live.config().pool.cell_size_m == live.grid().config().cell_size_m &&
+              live.config().pool.cell_size_m == 0.125f,
+              "ElementalField::init must normalize cell_size_m <= 0.0f to 0.125f matching BrickGrid");
+        (void)live.allocate_box_bricks(2, 2, 2, false);
+        live.seed_closed_conservation_box();
+
+        std::vector<u8> snap;
+        CHECK(live.save_snapshot(snap), "save_snapshot with normalized cell_size_m failed");
+
+        ElementalField loaded;
+        CHECK(loaded.load_snapshot(snap), "load_snapshot with normalized cell_size_m failed");
+        CHECK(loaded.config().pool.cell_size_m == 0.125f &&
+              loaded.state_hash() == live.state_hash(),
+              "Loaded ElementalField must match normalized cell_size_m and initial state_hash");
+
+        for (u32 t = 0u; t < 10u; ++t) {
+            const bool r_live = live.step_checked(0.5f, 1u);
+            const bool r_load = loaded.step_checked(0.5f, 1u);
+            CHECK(r_live && r_load && live.state_hash() == loaded.state_hash(),
+                  "ElementalField step_checked must remain 0-bit identical across save/load when initialized with cell_size_m=0");
+        }
+    }
 }
 
 } // namespace

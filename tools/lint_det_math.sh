@@ -97,9 +97,12 @@ SQRT_BASE_FUNCS = ('sqrt', 'cbrt', 'hypot')
 
 NM_BASE_FUNCS = (
     'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
-    'exp', 'exp2', 'log', 'log2', 'log10', 'pow',
+    'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+    'pow', 'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'log1p',
     'sqrt', 'cbrt', 'hypot',
-    'sinh', 'cosh', 'tanh',
+    'fmod', 'remainder', 'remquo', 'fma',
+    'erf', 'erfc', 'tgamma', 'lgamma',
+    'j0', 'j1', 'jn', 'y0', 'y1', 'yn',
 )
 
 def expand_suffixes(base_funcs):
@@ -119,12 +122,13 @@ for fn in expand_suffixes(NM_BASE_FUNCS):
     NM_FORBIDDEN_SYMS.add('__ieee754_' + fn)
     NM_FORBIDDEN_SYMS.add('__' + fn + '_finite')
 
-# Full-file token-stream regex (catches multiline calls like `std::sqrt\n(x)` or `sqrt /* comment */ (x)`).
+# Full-file token-stream regex (catches multiline calls like `std::sqrt\n(x)`, `sqrt /* comment */ (x)`,
+# and parenthesized callees like `(std::expm1)(x)` or `(::sqrt)(x)`).
 # Excludes identifiers ending in `_sqrt` (e.g. `det_sqrt(`, `inv_sqrt(`), member access (`.` / `->`),
 # and scoped non-std calls (e.g. `Fixed32_32::sqrt(`).
 def make_call_regex(funcs):
     return re.compile(
-        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)?(?:' + '|'.join(funcs) + r')\b\s*\(',
+        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)?(?:' + '|'.join(funcs) + r')\b(?:\s*\))*\s*\(',
         re.MULTILINE,
     )
 

@@ -1206,6 +1206,18 @@ void testConsensusHardeningRegressions() {
               "reset must update base/current/confirmed ticks to 100");
         CHECK(restored.submitPeerInput(0u, 99u, PeerInput{}).error == RollbackError::InputOutsideWindow,
               "Input below reset base_tick 100 must reject with InputOutsideWindow");
+
+        // Self-aliasing reset(tl.stateBytesPtr(), tl.stateSize(), ...) must copy before freeing (0 UAF under ASan)
+        const Hash256 pre_alias_root = restored.confirmedRoot();
+        CHECK(restored.reset(restored.stateBytesPtr(), restored.stateSize(), 200u) == RollbackError::Ok,
+              "self-aliasing reset(stateBytesPtr(), stateSize(), 200) must succeed without UAF");
+        CHECK(restored.baseTick() == 200u && restored.currentTick() == 200u && restored.confirmedTick() == 200u,
+              "self-aliasing reset must update base/current/confirmed ticks to 200");
+        CHECK(restored.confirmedRoot() == pre_alias_root,
+              "self-aliasing reset must preserve state bytes and Merkle root 0-bit identically");
+        std::vector<u8> self_alias_bytes;
+        CHECK(restored.copyConfirmedState(self_alias_bytes) && self_alias_bytes == snap_at_4,
+              "self-aliasing reset must retain exact state payload bytes");
     }
 }
 

@@ -511,8 +511,9 @@ struct CanonicalTapeStepperV3::Impl {
     uint32_t            tapeTicks     = 0;
     uint32_t            plannedTicks  = 0;
     uint32_t            nextTick      = 0;
-    bool                trailingDone  = false;
-    bool                haltedPaused  = false;
+    bool                trailingDone   = false;
+    bool                haltedPaused   = false;
+    bool                haltedFinished = false;
 
     const uint8_t*      payloadBytes  = nullptr;
     size_t              payloadSize   = 0;
@@ -802,6 +803,15 @@ CanonicalError CanonicalTapeStepperV3::stepNextTick(CanonicalStepOutputV3& outSt
     if (!impl_->created || !impl_->api) {
         return CanonicalError::fail("STEPPER_STATE", "CanonicalTapeStepperV3 not initialized");
     }
+    if (impl_->haltedFinished) {
+        outStep.tick_index = impl_->nextTick;
+        outStep.advanced   = false;
+        outStep.paused     = false;
+        outStep.finished   = true;
+        outStep.step_speed = impl_->curSpeed;
+        outStep.summary    = impl_->lastSummary;
+        return CanonicalError::success();
+    }
     if (impl_->haltedPaused) {
         outStep.tick_index = impl_->nextTick;
         outStep.advanced   = false;
@@ -1004,6 +1014,28 @@ CanonicalError CanonicalTapeStepperV3::stepNextTick(CanonicalStepOutputV3& outSt
     }
 
     ++impl_->nextTick;
+
+    // Enforce unified AE_EXEC_FINISHED terminal boundary identically to save+WAL replay:
+    // stop advancing at the finishing tick and fail closed if any executable input remains at a later tick.
+    if (sum.exec_state == AE_EXEC_FINISHED) {
+        impl_->haltedFinished = true;
+        impl_->trailingDone   = true;
+        outStep.finished      = true;
+        const size_t maxBucket = impl_->byTick.size();
+        for (size_t k = static_cast<size_t>(t) + 1u; k < maxBucket; ++k) {
+            for (const auto& rem : impl_->byTick[k]) {
+                const bool isHostSpeed =
+                    (rem.source == kTapeSourceHostControl && rem.action == kTapeHostActionSpeed);
+                if (!isHostSpeed) {
+                    return CanonicalError::fail(
+                        "INPUT_AFTER_FINISH",
+                        "Executable input at tick " + std::to_string(k) +
+                            " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                            std::to_string(sum.tick));
+                }
+            }
+        }
+    }
     return CanonicalError::success();
 }
 
@@ -1065,6 +1097,7 @@ CanonicalTapeResultV3 CanonicalTapeStepperV3::finishResult() const {
     r.last_summary           = impl_->lastSummary;
     r.final_speed            = impl_->curSpeed;
     r.paused                 = (impl_->curSpeed.paused_flag != 0u);
+    r.finished               = impl_->haltedFinished || (impl_->lastSummary.exec_state == AE_EXEC_FINISHED);
     r.config_hash            = impl_->configHash;
     r.data_pack_hash         = impl_->dataPackHash;
     r.clock                  = impl_->clock;
@@ -1083,6 +1116,7 @@ uint32_t CanonicalTapeStepperV3::currentTickIndex() const noexcept { return impl
 uint64_t CanonicalTapeStepperV3::finalStateHash() const noexcept { return impl_->finalStateHash; }
 AeHostSpeedV3 CanonicalTapeStepperV3::currentSpeed() const noexcept { return impl_->curSpeed; }
 bool CanonicalTapeStepperV3::haltedWhilePaused() const noexcept { return impl_->haltedPaused; }
+bool CanonicalTapeStepperV3::haltedFinished() const noexcept { return impl_->haltedFinished; }
 const AeStepSummaryV3& CanonicalTapeStepperV3::lastSummary() const noexcept { return impl_->lastSummary; }
 const RationalClockInfo& CanonicalTapeStepperV3::clockInfo() const noexcept { return impl_->clock; }
 const void* CanonicalTapeStepperV3::state() const noexcept { return impl_->state; }
@@ -1121,6 +1155,9 @@ CanonicalError runCanonicalTapeV3(const AeGameV3* api,
         }
         if (onTick) {
             onTick(step, stepper.state(), stepper.prevState());
+        }
+        if (step.finished) {
+            break;
         }
     }
 

@@ -665,9 +665,10 @@ void testGateAtomicReceiptRollback(const std::string& reifyBin,
     bundle["abi_layout_hash"] = abiJ.at("abi_v3_layout_hash");
     bundle["plugin_sha256"] = arts.at("plugin_so").at("sha256");
     bundle["input_tape_sha256"] = arts.at("input_tape").at("sha256");
-    bundle["tick_count"] = 60;
+    const int64_t actualBotTicks = botJ.at("ticks").asInt();
+    bundle["tick_count"] = actualBotTicks;
     bundle["sample_rate"] = 48000;
-    bundle["audio_frames"] = 60 * 800;
+    bundle["audio_frames"] = actualBotTicks * 800;
     ae::Json caps = ae::Json::array();
     caps.asArray().push_back("custom_invariants");
     bundle["artifacts"] = arts;

@@ -565,6 +565,56 @@ void testSpecialFpBoundariesAndMxcsr() {
         }
         const u64 nan_canon_hash = ae::core::xxh3_64(nw.data(), sizeof(nw), 0x4E414E43414E3033ULL);
         std::printf("  NAN_CANON_HASH=%s\n", hex64(nan_canon_hash).c_str());
+
+        // Portable IEEE-754 detSqrtIeeeF32Generic must match detSqrtIeeeF32 0-bit on all edge cases & 100k random bits
+        const u32 edge_bits[] = {
+            0x00000000u, // +0.0f
+            0x80000000u, // -0.0f -> +0.0f (canonicalized)
+            0xBF800000u, // -1.0f -> canonical qNaN 0x7FC00000
+            0x80000001u, // -min subnormal -> canonical qNaN 0x7FC00000
+            0xFF800000u, // -Inf -> canonical qNaN 0x7FC00000
+            0x7F800000u, // +Inf -> +Inf
+            0x7FC00001u, // non-canonical qNaN -> canonical qNaN 0x7FC00000
+            0xFFC01234u, // negative NaN -> canonical qNaN 0x7FC00000
+            0x00000001u, // min positive subnormal
+            0x00000002u,
+            0x00400000u, // mid subnormal
+            0x007FFFFFu, // max positive subnormal
+            0x00800000u, // min positive normal
+            0x3F000000u, // 0.5f
+            0x3F800000u, // 1.0f
+            0x40000000u, // 2.0f
+            0x40400000u, // 3.0f
+            0x40800000u, // 4.0f
+            0x7F7FFFFFu, // FLT_MAX
+        };
+        CHECK(std::bit_cast<u32>(detSqrtIeeeF32Generic(-1.0f)) == kCanonicalQNaNBits,
+              "detSqrtIeeeF32Generic(-1.0f) must return canonical qNaN 0x7FC00000");
+        CHECK(std::bit_cast<u32>(detSqrtIeeeF32Generic(-0.0f)) == 0x00000000u,
+              "detSqrtIeeeF32Generic(-0.0f) must canonicalize to +0.0f");
+        CHECK(std::bit_cast<u32>(detSqrtIeeeF32Generic(std::bit_cast<f32>(0x7F800000u))) == 0x7F800000u,
+              "detSqrtIeeeF32Generic(+Inf) must return +Inf");
+        bool generic_sqrt_parity = true;
+        for (u32 b : edge_bits) {
+            const f32 x = std::bit_cast<f32>(b);
+            if (std::bit_cast<u32>(detSqrtIeeeF32Generic(x)) != std::bit_cast<u32>(detSqrtIeeeF32(x))) {
+                generic_sqrt_parity = false;
+            }
+        }
+        u64 rng = 0x517CC1B727220A95ULL;
+        for (u32 i = 0u; i < 100000u; ++i) {
+            rng ^= rng >> 12u;
+            rng ^= rng << 25u;
+            rng ^= rng >> 27u;
+            const u32 bits = static_cast<u32>((rng * 0x2545F4914F6CDD1DULL) >> 32u);
+            const f32 x = std::bit_cast<f32>(bits);
+            if (std::bit_cast<u32>(detSqrtIeeeF32Generic(x)) != std::bit_cast<u32>(detSqrtIeeeF32(x))) {
+                generic_sqrt_parity = false;
+                break;
+            }
+        }
+        CHECK(generic_sqrt_parity,
+              "detSqrtIeeeF32Generic must be 0-bit identical to detSqrtIeeeF32 across edge cases and 100k random floats");
     }
 }
 

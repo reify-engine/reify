@@ -648,24 +648,7 @@ void writeSaveV3Atomic(const ae::session::SaveV3& sv, const std::string& dstPath
         std::error_code ec;
         fs::create_directories(dst.parent_path(), ec);
     }
-    const auto stamp = static_cast<unsigned long long>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    const fs::path tmp = dst.parent_path() /
-        (dst.filename().string() + ".tmp." + std::to_string(stamp));
-    try {
-        sv.write(tmp.string());
-        std::error_code ec;
-        fs::rename(tmp, dst, ec);
-        if (ec) {
-            std::error_code rmEc;
-            fs::remove(tmp, rmEc);
-            throw std::runtime_error("SAVE_OUT_ATOMIC_RENAME_FAILED: " + dstPath + ": " + ec.message());
-        }
-    } catch (...) {
-        std::error_code rmEc;
-        fs::remove(tmp, rmEc);
-        throw;
-    }
+    sv.write(dstPath);
 }
 
 void updateAudioListenerFromCamera(const AeFrameCameraV3& cam, ae::audio::TickAudioPipeline& pipe) {
@@ -1218,6 +1201,10 @@ int cmdRun(const ArgMap& args) {
         rep["ticks"]                  = static_cast<int64_t>(wres.replayed_ticks);
         rep["final_tick"]             = static_cast<int64_t>(wres.final_tick);
         rep["paused"]                 = wres.paused;
+        rep["finished"]               = wres.finished;
+        if (!wres.stopped_reason.empty()) {
+            rep["stopped_reason"] = wres.stopped_reason;
+        }
         rep["final_state_hash_64"]    = hexU64(wres.final_state_hash);
         rep["state_chain_sha256"]     = wres.state_chain_sha256;
         rep["command_results_sha256"] = wres.command_results_sha256;
@@ -1622,6 +1609,9 @@ int cmdRun(const ArgMap& args) {
                                   img.width, img.height, img.rgb.data());
                 }
             }
+            if (step.finished) {
+                break;
+            }
         }
         ae::core::CanonicalTrailingOutputV3 trailing{};
         const auto terr = canonicalStepper.applyTrailingBoundary(&trailing);
@@ -1773,6 +1763,9 @@ int cmdRun(const ArgMap& args) {
                                   img.width, img.height, img.rgb.data());
                 }
             }
+            if (st.exec_state == AE_EXEC_FINISHED) {
+                break;
+            }
         }
 
         if (is_paused_speed) {
@@ -1820,10 +1813,16 @@ int cmdRun(const ArgMap& args) {
     rep["speed_num"] = static_cast<int64_t>(host_speed.speed_num);
     rep["speed_den"] = static_cast<int64_t>(host_speed.speed_den);
     rep["paused"] = is_paused_speed;
+    const bool run_finished = (last_sum.exec_state == AE_EXEC_FINISHED);
+    rep["finished"] = run_finished;
+    if (run_finished) {
+        rep["stopped_reason"] = "finished";
+    }
     rep["seed"] = seed;
     rep["ticks_requested"] = static_cast<int64_t>(ticks);
     rep["ticks_advanced"] = static_cast<int64_t>(ticks_advanced);
     rep["ticks"] = static_cast<int64_t>(ticks_advanced);
+    rep["final_tick"] = static_cast<int64_t>(ticks_advanced);
     rep["elapsed_ms"] = elapsed_ms;
     rep["exec_state"] = static_cast<int64_t>(last_sum.exec_state);
     rep["outcome_id"] = static_cast<int64_t>(last_sum.outcome_id);
@@ -5389,7 +5388,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
         }
         ae::session::SaveWalReplayOptions walOpts{};
-        walOpts.tick_mode = resolvedMode;
+        walOpts.tick_mode      = resolvedMode;
+        walOpts.has_tick_limit = args.has("--ticks");
+        walOpts.tick_limit     = maxTicks;
         const auto wres = ae::session::replaySaveWithWalFilesV3(
             plugin, resumeSavePath, replayPath, cfgBytes, dpBytes, walOpts, nullptr);
         if (!wres.ok) {
@@ -5420,6 +5421,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["advanced_ticks"]         = static_cast<int64_t>(wres.replayed_ticks);
         rep["final_tick"]             = static_cast<int64_t>(wres.final_tick);
         rep["paused"]                 = wres.paused;
+        rep["finished"]               = wres.finished;
+        if (!wres.stopped_reason.empty()) {
+            rep["stopped_reason"] = wres.stopped_reason;
+        }
         rep["final_state_hash_64"]    = hexU64(wres.final_state_hash);
         rep["state_chain_sha256"]     = wres.state_chain_sha256;
         rep["command_results_sha256"] = wres.command_results_sha256;
@@ -5514,6 +5519,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             if (renderSink.hasLastCamera) {
                 updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
             }
+            if (step.finished) {
+                break;
+            }
         }
         ae::core::CanonicalTrailingOutputV3 trailing{};
         const auto terr = cstep.applyTrailingBoundary(&trailing);
@@ -5587,6 +5595,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["ticks_committed"]        = static_cast<int64_t>(cr.ticks_executed);
         rep["advanced_ticks"]         = static_cast<int64_t>(cr.ticks_executed);
         rep["paused"]                 = cr.paused;
+        rep["finished"]               = cr.finished;
+        if (cr.finished) {
+            rep["stopped_reason"] = "finished";
+        }
         rep["amended_frames"]         = static_cast<int64_t>(0);
         rep["final_state_hash_64"]    = hexU64(cr.final_state_hash);
         rep["state_chain_sha256"]     = cr.state_chain_sha256;
@@ -5848,6 +5860,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
         };
 
+        bool reachedFinished = false;
         if (isPaused) {
             // 0/1 PAUSED with injected inputs: apply baseTick paused commands without advancing ticks.
             std::vector<AeInputEventV3> tickEvs;
@@ -5939,7 +5952,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     fakeDev.pumpDirect(static_cast<int>(blocks * ae::audio::kDeviceBlockFrames));
                 }
 
-                const bool isLast = (t + 1u == totalTicks);
+                const bool stepFinished = (cs.summary.exec_state == AE_EXEC_FINISHED);
+                const bool isLast = stepFinished || (t + 1u == totalTicks);
                 auto snap = stepper.acquireCommittedSnapshot();
                 const uint64_t snapTick = snap ? snap->committed_tick : cs.summary.tick;
                 const auto& snapPlugin = (snap && snap->plugin) ? snap->plugin : plugin;
@@ -5951,9 +5965,24 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 if (renderSink.hasLastCamera) {
                     updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
                 }
+                if (stepFinished) {
+                    reachedFinished = true;
+                    break;
+                }
             }
         }
         fakeDev.close();
+
+        // Reject identical --save-out and --record paths before touching either file.
+        if (!saveOutPath.empty() && !recordPath.empty()) {
+            std::error_code pEc;
+            const fs::path sp = fs::weakly_canonical(fs::path(saveOutPath), pEc);
+            const fs::path rp = fs::weakly_canonical(fs::path(recordPath), pEc);
+            if (!pEc && sp == rp) {
+                return emitPlayError("SAVE_RECORD_PATH_COLLISION",
+                                     "--save-out and --record must not resolve to the same path: " + saveOutPath, 2);
+            }
+        }
 
         // Persist --save-out atomically BEFORE exporting --record so tape I/O failure never loses save state.
         if (!saveOutPath.empty()) {
@@ -6013,6 +6042,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["final_tick"]             = static_cast<int64_t>(baseTick + ticksCommitted);
         rep["relative_mouse"]         = window.relativeMouseMode();
         rep["paused"]                 = isPaused;
+        rep["finished"]               = reachedFinished;
+        if (reachedFinished) {
+            rep["stopped_reason"] = "finished";
+        }
         rep["amended_frames"]         = static_cast<int64_t>(0);
         rep["final_state_hash_64"]    = hexU64(finalStateHash);
         rep["state_chain_sha256"]     = Sha256::toHex(scb.data());
@@ -6269,6 +6302,15 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     const ae::session::SessionDigestV3 dig = session->digest();
 
     if (!sessionFailed) {
+        if (!saveOutPath.empty() && !recordPath.empty()) {
+            std::error_code pEc;
+            const fs::path sp = fs::weakly_canonical(fs::path(saveOutPath), pEc);
+            const fs::path rp = fs::weakly_canonical(fs::path(recordPath), pEc);
+            if (!pEc && sp == rp) {
+                return emitPlayError("SAVE_RECORD_PATH_COLLISION",
+                                     "--save-out and --record must not resolve to the same path: " + saveOutPath, 2);
+            }
+        }
         // Persist --save-out atomically BEFORE exporting --record so tape export errors never lose save state.
         if (!saveOutPath.empty()) {
             const fs::path dst(saveOutPath);
@@ -6276,24 +6318,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 std::error_code ec;
                 fs::create_directories(dst.parent_path(), ec);
             }
-            const auto stamp = static_cast<unsigned long long>(
-                std::chrono::steady_clock::now().time_since_epoch().count());
-            const fs::path tmp = dst.parent_path() /
-                (dst.filename().string() + ".tmp." + std::to_string(stamp));
-            try {
-                session->save(tmp.string());
-                std::error_code ec;
-                fs::rename(tmp, dst, ec);
-                if (ec) {
-                    std::error_code rmEc;
-                    fs::remove(tmp, rmEc);
-                    throw std::runtime_error("SAVE_OUT_ATOMIC_RENAME_FAILED: " + saveOutPath + ": " + ec.message());
-                }
-            } catch (...) {
-                std::error_code rmEc;
-                fs::remove(tmp, rmEc);
-                throw;
-            }
+            session->save(saveOutPath);
         }
         if (!recordPath.empty()) {
             if (session->baseTick() > 0ULL) {
@@ -6306,6 +6331,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
     const bool finalPaused = headlessPausedNoResume || (session->currentSpeed().speed_num == 0u) ||
                              (session->phase() == ae::session::Phase::Paused);
+    const bool finalFinished = dig.finished || (session->phase() == ae::session::Phase::Ended);
     renderSink.shutdown();
 
     const uint64_t rtFinalTick     = dig.ticksCommitted;
@@ -6331,6 +6357,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["ticks_committed"]        = static_cast<int64_t>(rtAdvancedTicks);
     rep["advanced_ticks"]         = static_cast<int64_t>(rtAdvancedTicks);
     rep["paused"]                 = finalPaused;
+    rep["finished"]               = finalFinished;
+    if (finalFinished) {
+        rep["stopped_reason"] = "finished";
+    }
     rep["amended_frames"]         = static_cast<int64_t>(dig.amendedFrames);
     rep["final_state_hash_64"]    = hexU64(dig.finalStateHash);
     rep["state_chain_sha256"]     = dig.stateChainSha256;

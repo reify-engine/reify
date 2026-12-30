@@ -1255,7 +1255,119 @@ int main(int argc, char** argv) {
                     "[5d-commit] live state hash must 0-bit match continuous 10120");
         }
 
-        std::cout << "[PASS] [5] 10,000-tick LSS2 + 120-tick WAL 0-bit parity & 6 hostile 0-byte-mutation checks PASS\n";
+        // 5e. Unified AE_EXEC_FINISHED end-to-end parity across continuous replay, play --resume-save --record,
+        //     and run --mode replay --resume-save, plus symmetric INPUT_AFTER_FINISH rejection!
+        {
+            const fs::path finDir     = walDir / "exec_finished_parity";
+            fs::create_directories(finDir);
+            const fs::path saveAt4    = finDir / "s4.lss2";
+            const fs::path recTail    = finDir / "tail.aei3";
+            const fs::path contTape   = finDir / "cont_finish.aei3";
+            const fs::path badContTap = finDir / "cont_after_finish.aei3";
+            const fs::path badWalTap  = finDir / "wal_after_finish.aei3";
+
+            // Step 0..3 -> save at tick 4
+            auto pPrefix = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                   "--ticks", "4", "--seed", "77", "--save-out", saveAt4.string()});
+            require(pPrefix.rc == 0 && fs::exists(saveAt4), "[5e] 4-tick prefix save failed: " + pPrefix.out);
+
+            // Resume from tick 4, request 5 ticks, inject finish action 4 (outcome=1) at tick 5 -> must stop at tick 6!
+            auto pRec = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                "--resume-save", saveAt4.string(), "--ticks", "5",
+                                "--inject-cmd", "5:4:1", "--record", recTail.string()});
+            require(pRec.rc == 0 && fs::exists(recTail), "[5e] play --resume-save --record failed: " + pRec.out);
+            Json jRec = parseFirstJsonObject(pRec.out, "[5e-play-rec]");
+            require(jRec.at("base_tick").asU64() == 4u &&
+                    jRec.at("final_tick").asU64() == 6u &&
+                    jRec.at("finished").asBool() &&
+                    jRec.at("stopped_reason").asString() == "finished",
+                    "[5e] play --resume-save --record must stop cleanly at tick 6 with finished=true: " + pRec.out);
+            const std::string recHash = jRec.at("final_state_hash_64").asString();
+
+            // Recorded tail tape must contain exact 2 ticks (tick 4 and tick 5) and zero ticks past finish
+            const ae::session::TapeV3 tailTape = ae::session::TapeV3::read(recTail.string());
+            require(tailTape.header._pad0 == 4u && tailTape.header.tick_count == 2u,
+                    "[5e] recorded tail tape must stop at finish tick (base_tick=4, tick_count=2)");
+
+            // Replay save + recorded tail via `reify run --mode replay --resume-save`
+            auto pWalRep = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                   "--resume-save", saveAt4.string(), "--input", recTail.string()});
+            require(pWalRep.rc == 0, "[5e] run --mode replay --resume-save failed: " + pWalRep.out);
+            Json jWal = parseFirstJsonObject(pWalRep.out, "[5e-wal-rep]");
+            require(jWal.at("final_tick").asU64() == 6u &&
+                    jWal.at("finished").asBool() &&
+                    jWal.at("stopped_reason").asString() == "finished" &&
+                    jWal.at("final_state_hash_64").asString() == recHash,
+                    "[5e] save+WAL replay must 0-bit match play --resume-save --record: " + pWalRep.out);
+
+            // Continuous replay from tick 0 with 9-tick tape containing finish action 4 at tick 5 (no post-finish input)
+            auto buildFullTape = [&](bool addPostFinishInput) -> ae::session::TapeV3 {
+                ae::session::TapeV3 t{};
+                std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                t.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                t.header.tick_hz     = plugin->tickHz();
+                t.header.seed        = 77ULL;
+                t.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                t.header.tick_count  = 9u;
+                t.header.speed_num   = 1u;
+                t.header.speed_den   = 1u;
+                std::snprintf(t.header.game_id, sizeof(t.header.game_id), "%.*s",
+                              static_cast<int>(sizeof(t.header.game_id) - 1), plugin->spec().game_id);
+                AeInputEventV3 finEv{};
+                finEv.tick       = 5u;
+                finEv.command_id = 1u;
+                finEv.source     = 1u;
+                finEv.action     = 4u;
+                finEv.v[0]       = 1;
+                t.events.push_back(finEv);
+                if (addPostFinishInput) {
+                    AeInputEventV3 lateEv{};
+                    lateEv.tick       = 6u;
+                    lateEv.command_id = 2u;
+                    lateEv.source     = 1u;
+                    lateEv.action     = 1u;
+                    lateEv.v[0]       = 1;
+                    t.events.push_back(lateEv);
+                }
+                t.header.event_count = static_cast<uint32_t>(t.events.size());
+                return t;
+            };
+            buildFullTape(false).write(contTape.string());
+            auto pCont = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                 "--input", contTape.string()});
+            require(pCont.rc == 0, "[5e] continuous replay with AE_EXEC_FINISHED failed: " + pCont.out);
+            Json jCont = parseFirstJsonObject(pCont.out, "[5e-cont]");
+            require(jCont.at("final_tick").asU64() == 6u &&
+                    jCont.at("finished").asBool() &&
+                    jCont.at("stopped_reason").asString() == "finished" &&
+                    jCont.at("final_state_hash_64").asString() == recHash,
+                    "[5e] continuous replay must 0-bit match save+WAL and play --record at tick 6: " + pCont.out);
+
+            // Both continuous replay AND save+WAL replay must fail closed with INPUT_AFTER_FINISH when tick 6 has input
+            buildFullTape(true).write(badContTap.string());
+            auto pBadCont = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                    "--input", badContTap.string()});
+            require(pBadCont.rc != 0 && pBadCont.out.find("INPUT_AFTER_FINISH") != std::string::npos,
+                    "[5e] continuous replay must reject post-finish input with INPUT_AFTER_FINISH: " + pBadCont.out);
+
+            ae::session::TapeV3 badWal = tailTape;
+            badWal.header.tick_count = 5u;
+            AeInputEventV3 lateRel{};
+            lateRel.tick       = 2u; // absolute tick 4 + 2 = 6 (strictly after finish tick 5!)
+            lateRel.command_id = 2u;
+            lateRel.source     = 1u;
+            lateRel.action     = 1u;
+            lateRel.v[0]       = 1;
+            badWal.events.push_back(lateRel);
+            badWal.header.event_count = static_cast<uint32_t>(badWal.events.size());
+            badWal.write(badWalTap.string());
+            auto pBadWal = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                   "--resume-save", saveAt4.string(), "--input", badWalTap.string()});
+            require(pBadWal.rc != 0 && pBadWal.out.find("INPUT_AFTER_FINISH") != std::string::npos,
+                    "[5e] save+WAL replay must reject post-finish input with INPUT_AFTER_FINISH: " + pBadWal.out);
+        }
+
+        std::cout << "[PASS] [5] 10,000-tick LSS2 + 120-tick WAL 0-bit parity, AE_EXEC_FINISHED parity & 6 hostile checks PASS\n";
     }
 
     fs::remove_all(workRoot, ec);

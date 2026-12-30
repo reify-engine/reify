@@ -402,9 +402,9 @@ int main(int argc, char** argv) {
             (void)stepper.stepCommitted(no_ev, no_pay, spd1x);
         }
         const auto sr1 = stepper.hotReload(after_so);
-        require(sr1.ok && sr1.zero_copy_handoff && !sr1.schema_migrated &&
+        require(sr1.ok && !sr1.zero_copy_handoff && !sr1.schema_migrated &&
                 sr1.config_preserved && sr1.data_pack_preserved,
-                "[Gate 2c] StepperV3 zero-copy hotReload failed: " + sr1.error_message);
+                "[Gate 2c] StepperV3 same-schema on_hot_reload copy-on-write handoff failed: " + sr1.error_message);
         require(sr1.state_handoff_ms <= 2.0 * budget_mult,
                 "[Gate 2c] StepperV3 zero-copy handoff > 2.0 ms: " + std::to_string(sr1.state_handoff_ms));
         const auto step101 = stepper.stepCommitted(no_ev, no_pay, spd1x);
@@ -436,7 +436,7 @@ int main(int argc, char** argv) {
             sess->start();
             require(sess->wait(5000.0), "[Gate 2c] SessionV3 wait timed out");
             const auto sess_hr = sess->hotReload(after_so);
-            require(sess_hr.ok && sess_hr.zero_copy_handoff &&
+            require(sess_hr.ok && !sess_hr.zero_copy_handoff &&
                     sess_hr.config_preserved && sess_hr.data_pack_preserved,
                     "[Gate 2c] SessionV3::hotReload failed: " + sess_hr.error_message);
             sess->stop();

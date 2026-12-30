@@ -640,7 +640,12 @@ std::string StepperV3::statePoisonReason() const {
 
 std::vector<PendingPausedCommandV3> StepperV3::pendingPausedCommands() const {
     std::vector<PendingPausedCommandV3> out;
-    out.reserve(pausedQueue_.size());
+    out.reserve(openDrainedPaused_.size() + pausedQueue_.size());
+    // Include in-flight drained paused commands from an open (uncommitted) begin() so
+    // saveHostCheckpoint() between begin() and commit() never omits queued inputs.
+    for (const auto& q : openDrainedPaused_) {
+        out.push_back(PendingPausedCommandV3{q.ev, q.payload});
+    }
     for (const auto& q : pausedQueue_) {
         out.push_back(PendingPausedCommandV3{q.ev, q.payload});
     }
@@ -649,7 +654,10 @@ std::vector<PendingPausedCommandV3> StepperV3::pendingPausedCommands() const {
 
 void StepperV3::clearPendingPaused() noexcept {
     pausedQueue_.clear();
-    pendingPausedAtomic_.store(0u, std::memory_order_release);
+    if (!isOpen_) {
+        openDrainedPaused_.clear();
+    }
+    pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
 }
 
 void StepperV3::captureSaveBytes(const void* statePtr, std::vector<uint8_t>& outBytes) const {
@@ -954,7 +962,8 @@ const AeStepSummaryV3& StepperV3::begin(const std::vector<AeInputEventV3>& event
     openDrainedPaused_.clear();
     if (hostSpeed.speed_num > 0u && !pausedQueue_.empty()) {
         openDrainedPaused_.swap(pausedQueue_);
-        pendingPausedAtomic_.store(0u, std::memory_order_release);
+        // Retain pending count until commitInto() publishes the step into baseSlot_.
+        pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
     }
     openRevision_ = 0;
     return openSummary_;
@@ -1039,6 +1048,7 @@ void StepperV3::commitInto(CommittedStepV3& out) {
     openPayload_.clear();
     openCmdResults_.clear();
     openDrainedPaused_.clear();
+    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
 }
 
 CommittedStepV3 StepperV3::commit() {
@@ -1207,7 +1217,10 @@ SaveV3 StepperV3::captureSaveUnchecked() const {
     s.tick              = committedTicks_;
     s.elapsed_ms        = committedSummary_.elapsed_ms;
     s.state_hash_64     = committedSummary_.state_hash_64;
-    captureSaveBytes(baseSlot_->data, s.payload);
+    {
+        std::lock_guard<std::mutex> ig(inPlaceMu_);
+        captureSaveBytes(baseSlot_->data, s.payload);
+    }
     s.payload_xxh3_64   = s.payload.empty()
         ? ae::core::xxh3_64("", 0, ae::core::kSaveLss2PayloadSeed)
         : ae::core::xxh3_64(s.payload.data(), s.payload.size(), ae::core::kSaveLss2PayloadSeed);
@@ -1216,10 +1229,11 @@ SaveV3 StepperV3::captureSaveUnchecked() const {
 
 SaveV3 StepperV3::save() const {
     ensureNotPoisoned("save");
-    if (!pausedQueue_.empty()) {
+    const size_t totalPending = pausedQueue_.size() + openDrainedPaused_.size();
+    if (totalPending > 0u) {
         throw SessionError("SAVE_PENDING_QUEUE_NONEMPTY",
                            "Cannot write standalone LSS2 save while " +
-                               std::to_string(pausedQueue_.size()) +
+                               std::to_string(totalPending) +
                                " unconsumed paused command(s) remain in host queue; step/resume, call "
                                "clearPendingPaused(), or use saveHostCheckpoint()");
     }
@@ -1570,15 +1584,19 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
                               std::to_string(newApi->state_align) + ")");
     }
 
+    const uint32_t prevExecState = committedSummary_.exec_state;
+
     if (sameSchemaVersion && nextPlugin->onHotReloadFn() != nullptr) {
-        // NEVER mutate committed/held baseSlot_ in place: copy into a fresh candidate slot owned by nextPlugin,
-        // run on_hot_reload on the candidate, recompute canonical state hash, and publish atomically.
+        // Copy-on-write candidate handoff: NEVER mutate committed/held baseSlot_ in place so held
+        // snapshots remain immutable and rejected on_hot_reload hooks leave baseSlot_ 0-byte untouched.
         auto candidate = std::make_shared<StateSlot>(nextPlugin, stateBytes_, stateAlign_);
         if (!candidate || !candidate->data) {
             res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
             return failReload("OUT_OF_MEMORY", "Hot-reload candidate slot allocation failed");
         }
         std::memcpy(candidate->data, baseSlot_->data, stateBytes_);
+        ++stateCopyCount_;
+        stateCopyBytesTotal_ += stateBytes_;
         const int hrc = nextPlugin->onHotReloadFn()(
             candidate->data,
             configBytes_.empty() ? nullptr : configBytes_.data(),
@@ -1622,6 +1640,7 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             newApi->state_schema_version,
             committedSummary_.speed_num,
             committedSummary_.speed_den);
+        committedSummary_.exec_state = prevExecState;
         openSummary_  = committedSummary_;
         commitWallNs_ = nowNs();
         if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
@@ -1630,7 +1649,7 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
         }
         publishCommittedSnapshot();
         res.ok                  = true;
-        res.zero_copy_handoff   = true;
+        res.zero_copy_handoff   = false;
         res.schema_migrated     = false;
         res.config_preserved    = true;
         res.data_pack_preserved = true;
@@ -1701,6 +1720,7 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             newApi->state_schema_version,
             committedSummary_.speed_num,
             committedSummary_.speed_den);
+        committedSummary_.exec_state = prevExecState;
         openSummary_  = committedSummary_;
         commitWallNs_ = nowNs();
         if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {

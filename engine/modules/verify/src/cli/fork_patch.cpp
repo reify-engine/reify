@@ -19,6 +19,9 @@
 #include "ae/gfx/rhi_vulkan.hpp"
 #include "ae/gfx/t1_renderer.hpp"
 #include "ae/gfx/t1_types.hpp"
+#elif defined(AE_CLI_HAS_METAL_GFX)
+#include "ae/gfx/t1_metal.hpp"
+#include "ae/gfx/t1_types.hpp"
 #endif
 
 #if defined(AE_CLI_HAS_RUNTIME)
@@ -484,7 +487,7 @@ CompileSoResult compileSingleTuPatch(const ForkPatchOptions& opts) {
 #endif
 }
 
-#if defined(AE_CLI_HAS_GFX_INSPECT)
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
 // Crisp embedded 5x7 physical bitmap font (zero GUI widgets)
 std::array<uint8_t, 7> glyph5x7(char c) {
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
@@ -667,7 +670,7 @@ struct VisualDiffStats {
     uint64_t      color_only_changed_pixels = 0ULL;
 };
 
-#if defined(AE_CLI_HAS_GFX_INSPECT)
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
 inline float linearizeRevZ(float d, float zn, float zf) noexcept {
     const float clamped = std::clamp(d, 0.0f, 1.0f);
     const float denom   = zn + clamped * (zf - zn);
@@ -881,7 +884,9 @@ VisualDiffStats buildSurgicalDiffSheet2x2(
 
     return st;
 }
+#endif
 
+#if defined(AE_CLI_HAS_GFX_INSPECT)
 bool parseShaderSlotName(const std::string& name, ae::gfx::T1ShaderSlot& out_slot) {
     if (name == "T1_RASTER_FRAG" || name == "t1_raster.frag" || name == "raster") {
         out_slot = ae::gfx::T1ShaderSlot::T1_RASTER_FRAG;
@@ -964,12 +969,12 @@ bool populateRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
         });
     }
 #endif
+    AeFrameRecorderV3 tbl = rec.make_v3_table();
     if (frame.has_camera) {
         AeFrameCameraV3 cam = frame.camera;
         if (cam.aspect <= 1e-4f) cam.aspect = static_cast<float>(w) / static_cast<float>(std::max(1u, h));
-        rec.set_camera_override(cam);
+        (void)tbl.set_camera(&rec, &cam);
     }
-    AeFrameRecorderV3 tbl = rec.make_v3_table();
     for (size_t i = 0u; i < frame.instances.size(); ++i) {
         const int rc = tbl.push_instance_3d(&rec, &frame.instances[i]);
         if (rc != AE_V3_OK) {
@@ -1102,6 +1107,203 @@ void registerFallbackMeshesAndPalette(ae::gfx::T1Renderer& renderer,
 }
 #endif // AE_CLI_HAS_GFX_INSPECT
 
+#if defined(AE_CLI_HAS_METAL_GFX)
+bool populateMetalRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
+                                       uint32_t w,
+                                       uint32_t h,
+                                       uint64_t tick,
+                                       uint32_t tick_hz,
+                                       const SceneManifest* manifest,
+                                       const SceneManifestBindResult* bind_res,
+                                       ae::gfx::T1MetalRenderer& renderer,
+                                       SkinnedMeshSlotPool& slot_pool,
+                                       const ProbedRigPoseV1* rig_pose,
+                                       const void* state_buf,
+                                       const void* prev_state_buf,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                       const ae::ui::FontAtlas* ui_atlas,
+#endif
+                                       bool studio_light_override,
+                                       bool& out_studio_light_applied,
+                                       ae::gfx::T1MetalFrameRecorder& rec,
+                                       std::string& out_error) {
+    rec.reset(w, h);
+    if (manifest) {
+        (void)applyManifestUiCausalToMetalRecorder(*manifest, rec);
+    }
+#if defined(AE_CLI_HAS_RUNTIME)
+    if (ui_atlas) {
+        rec.set_text_expander([ui_atlas, w, h](
+            const AeFrame2DTextV3& desc, const char* utf8,
+            std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+            ae::ui::AeUiDrawList dl;
+            dl.clear(w, h, 1.0f);
+            const ae::ui::AeUiRect clip{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+            const float fontPx = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
+            dl.push_2d_text_utf8(*ui_atlas, desc.elem_id, 10, desc.x, desc.y + fontPx, fontPx, clip, desc.color_rgba8,
+                                 std::string_view(utf8 ? utf8 : "", desc.text_byte_len));
+            for (const auto& c : dl.commands) {
+                ae::gfx::T1UiDrawCmdGpu gc{};
+                gc.kind          = c.kind;
+                gc.flags         = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
+                gc.texture_id    = 0u;
+                gc.color_rgba8   = c.color_rgba8;
+                gc.rect[0]       = c.rect.x;
+                gc.rect[1]       = c.rect.y;
+                gc.rect[2]       = c.rect.w;
+                gc.rect[3]       = c.rect.h;
+                gc.clip_rect[0]  = c.clip_rect.x;
+                gc.clip_rect[1]  = c.clip_rect.y;
+                gc.clip_rect[2]  = c.clip_rect.w;
+                gc.clip_rect[3]  = c.clip_rect.h;
+                gc.uv_rect[0]    = c.uv_rect.x;
+                gc.uv_rect[1]    = c.uv_rect.y;
+                gc.uv_rect[2]    = c.uv_rect.w;
+                gc.uv_rect[3]    = c.uv_rect.h;
+                gc.sdf_px_range  = c.sdf_px_range;
+                gc.extra[0]      = static_cast<float>(ui_atlas->width());
+                gc.extra[1]      = static_cast<float>(ui_atlas->height());
+                outCmds.push_back(gc);
+            }
+        });
+    }
+#endif
+    AeFrameRecorderV3 tbl = rec.make_v3_table();
+    if (frame.has_camera) {
+        AeFrameCameraV3 cam = frame.camera;
+        if (cam.aspect <= 1e-4f) cam.aspect = static_cast<float>(w) / static_cast<float>(std::max(1u, h));
+        (void)tbl.set_camera(&rec, &cam);
+    }
+    for (size_t i = 0u; i < frame.instances.size(); ++i) {
+        const int rc = tbl.push_instance_3d(&rec, &frame.instances[i]);
+        if (rc != AE_V3_OK) {
+            out_error = "push_instance_3d failed at draw index " + std::to_string(i) +
+                        " (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+    if (!frame.lights.empty()) {
+        for (size_t i = 0u; i < frame.lights.size(); ++i) {
+            const int rc = tbl.push_light(&rec, &frame.lights[i]);
+            if (rc != AE_V3_OK) {
+                out_error = "push_light failed at index " + std::to_string(i) +
+                            " (rc=" + std::to_string(rc) + ")";
+                return false;
+            }
+        }
+    } else if (studio_light_override) {
+        AeFrameLightV3 sun{};
+        sun.light_type   = 0u;
+        sun.direction[0] = -0.45f;
+        sun.direction[1] = -0.82f;
+        sun.direction[2] = -0.35f;
+        sun.color[0]     = 1.0f;
+        sun.color[1]     = 0.96f;
+        sun.color[2]     = 0.90f;
+        sun.intensity    = 2.8f;
+        const int rc = tbl.push_light(&rec, &sun);
+        if (rc != AE_V3_OK) {
+            out_error = "push_light(studio_override) failed (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+        out_studio_light_applied = true;
+    }
+    for (size_t i = 0u; i < frame.rects.size(); ++i) {
+        const int rc = tbl.push_2d_rect(&rec, &frame.rects[i]);
+        if (rc != AE_V3_OK) {
+            out_error = "push_2d_rect failed at index " + std::to_string(i) +
+                        " (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < frame.images.size(); ++i) {
+        const int rc = tbl.push_2d_image(&rec, &frame.images[i]);
+        if (rc != AE_V3_OK) {
+            out_error = "push_2d_image failed at index " + std::to_string(i) +
+                        " (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < frame.texts.size(); ++i) {
+        const int rc = tbl.push_2d_text_utf8(&rec, &frame.texts[i].desc, frame.texts[i].utf8.c_str());
+        if (rc != AE_V3_OK) {
+            out_error = "push_2d_text_utf8 failed at index " + std::to_string(i) +
+                        " (rc=" + std::to_string(rc) + ")";
+            return false;
+        }
+    }
+    if (bind_res && bind_res->ok && bind_res->atmosphere_applied) {
+        rec.set_atmosphere(bind_res->atmosphere);
+    }
+    const bool need_rig = (bind_res && bind_res->ok) || (rig_pose && rig_pose->present);
+    if (need_rig) {
+        SceneManifestBindResult empty_bind{};
+        const auto rrep = applyUnifiedRigPosesToMetalRecorder(
+            bind_res ? *bind_res : empty_bind,
+            renderer, slot_pool, rec,
+            (rig_pose && rig_pose->present) ? rig_pose : nullptr,
+            state_buf, prev_state_buf, 1.0, tick, tick_hz,
+            "", false, 0.0f, nullptr, false);
+        if (!rrep.ok) {
+            out_error = "rig pose apply failed: " + rrep.error_message;
+            return false;
+        }
+    }
+    return true;
+}
+
+void registerFallbackMeshesAndPaletteMetal(ae::gfx::T1MetalRenderer& renderer,
+                                           const CapturedFrameCommandsV3& frame_a,
+                                           const CapturedFrameCommandsV3& frame_b) {
+    uint32_t max_mesh = 0u;
+    uint32_t max_mat  = 0u;
+    auto scan = [&](const CapturedFrameCommandsV3& f) {
+        for (const auto& inst : f.instances) {
+            if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id < 512u && inst.mesh_id > max_mesh) {
+                max_mesh = inst.mesh_id;
+            }
+            if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id < 512u && inst.material_id > max_mat) {
+                max_mat = inst.material_id;
+            }
+        }
+    };
+    scan(frame_a);
+    scan(frame_b);
+
+    std::vector<ae::gfx::ReifyVertex> verts;
+    std::vector<uint32_t> indices;
+    (void)buildProceduralReifyMesh("unit_cube", {1.0f, 1.0f, 1.0f}, 1.0f, 0u, verts, indices);
+    for (uint32_t mid = 0u; mid <= max_mesh; ++mid) {
+        (void)renderer.register_static_mesh(verts.data(), static_cast<uint32_t>(verts.size()),
+                                            indices.data(), static_cast<uint32_t>(indices.size()));
+    }
+
+    static constexpr float kPalette[8][3] = {
+        {0.72f, 0.72f, 0.74f},
+        {0.85f, 0.22f, 0.18f},
+        {0.18f, 0.65f, 0.88f},
+        {0.22f, 0.78f, 0.34f},
+        {0.92f, 0.74f, 0.18f},
+        {0.68f, 0.26f, 0.84f},
+        {0.90f, 0.48f, 0.16f},
+        {0.88f, 0.88f, 0.92f},
+    };
+    while (renderer.material_count() <= max_mat) {
+        const uint32_t idx = renderer.material_count();
+        ae::gfx::T1PbrMaterial m{};
+        m.base_color_factor[0] = kPalette[idx % 8u][0];
+        m.base_color_factor[1] = kPalette[idx % 8u][1];
+        m.base_color_factor[2] = kPalette[idx % 8u][2];
+        m.base_color_factor[3] = 1.0f;
+        m.pbr_factors[0]       = (idx % 3u == 1u) ? 0.35f : 0.08f;
+        m.pbr_factors[1]       = 0.42f;
+        m.pbr_factors[2]       = 1.0f;
+        m.pbr_factors[3]       = 1.0f;
+        (void)renderer.register_material(m);
+    }
+}
+#endif // AE_CLI_HAS_METAL_GFX
+
 } // namespace
 
 ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
@@ -1132,6 +1334,15 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
         out.error_message = "reify fork-patch panel dimensions must be >= 64x64 (got " +
                             std::to_string(opts.panel_width) + "x" + std::to_string(opts.panel_height) + ")";
         return out;
+    }
+    if (!opts.font_path.empty()) {
+        std::error_code fec;
+        if (!fs::is_regular_file(fs::path(opts.font_path), fec)) {
+            out.exit_code     = 1;
+            out.error_code    = "SCENE_MANIFEST_FONT_LOAD_FAILED";
+            out.error_message = "Explicit --font file does not exist or is not a regular file: " + opts.font_path;
+            return out;
+        }
     }
     if (has_shader) {
 #if !defined(AE_CLI_HAS_GFX_INSPECT)
@@ -1387,6 +1598,13 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
             fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
             if (!eff_font.empty()) {
                 fallback_atlas_built = ui_atlas.build_from_ttf_file(eff_font, cps, fcfg);
+                if (!fallback_atlas_built) {
+                    if (gpu_init_thread.joinable()) gpu_init_thread.join();
+                    out.exit_code     = 1;
+                    out.error_code    = "SCENE_MANIFEST_FONT_LOAD_FAILED";
+                    out.error_message = "Failed loading explicit --font TTF file: " + eff_font;
+                    return out;
+                }
             } else {
                 ui_atlas.build_fallback_only(cps, fcfg);
                 fallback_atlas_built = !ui_atlas.pixels().empty();
@@ -1592,7 +1810,270 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
         out.sheet_sha256 = png_sha;
         sheet_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_sh0).count();
     }
-#endif // AE_CLI_HAS_GFX_INSPECT
+#elif defined(AE_CLI_HAS_METAL_GFX)
+    if (!opts.no_gpu && diff_res.has_captured_render_frames) {
+        const auto t_ren0 = Clock::now();
+        const uint32_t pw = opts.panel_width;
+        const uint32_t ph = opts.panel_height;
+
+        std::vector<std::string> collected_texts;
+        for (const auto& t : diff_res.before_render_frame.texts) {
+            if (!t.utf8.empty()) collected_texts.push_back(t.utf8);
+        }
+        for (const auto& t : diff_res.after_render_frame.texts) {
+            if (!t.utf8.empty()) collected_texts.push_back(t.utf8);
+        }
+
+        const char* env_font_c = std::getenv("REIFY_FONT_PATH");
+        const std::string eff_font = !opts.font_path.empty()
+            ? opts.font_path
+            : ((env_font_c && env_font_c[0] != '\0') ? std::string(env_font_c) : std::string{});
+
+#if defined(AE_CLI_HAS_RUNTIME)
+        ae::ui::FontAtlas ui_atlas;
+        bool has_ui_atlas = false;
+        bool fallback_atlas_built = false;
+        if (opts.assets_manifest_path.empty() && !collected_texts.empty()) {
+            std::vector<uint32_t> cps;
+            cps.push_back(0x20u);
+            for (const auto& s : collected_texts) {
+                for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
+                    if (cp >= 0x20u) cps.push_back(cp);
+                }
+            }
+            std::sort(cps.begin(), cps.end());
+            cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+            ae::ui::FontAtlasConfig fcfg{};
+            fcfg.atlas_width      = 256u;
+            fcfg.atlas_height     = 256u;
+            fcfg.em_size_px       = 24.0f;
+            fcfg.auto_expand      = true;
+            fcfg.max_atlas_width  = 4096u;
+            fcfg.max_atlas_height = 4096u;
+            fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
+            if (!eff_font.empty()) {
+                fallback_atlas_built = ui_atlas.build_from_ttf_file(eff_font, cps, fcfg);
+                if (!fallback_atlas_built) {
+                    out.exit_code     = 1;
+                    out.error_code    = "SCENE_MANIFEST_FONT_LOAD_FAILED";
+                    out.error_message = "Failed loading explicit --font TTF file: " + eff_font;
+                    return out;
+                }
+            } else {
+                ui_atlas.build_fallback_only(cps, fcfg);
+                fallback_atlas_built = !ui_atlas.pixels().empty();
+            }
+        }
+#endif
+
+        ae::gfx::T1MetalRenderer renderer;
+        ae::gfx::T1MetalConfig mcfg{};
+        mcfg.width               = pw;
+        mcfg.height              = ph;
+        mcfg.csm_resolution      = 1024u;
+        mcfg.max_instances       = 2048u;
+        mcfg.max_meshes          = 256u;
+        mcfg.max_materials       = 256u;
+        mcfg.max_ui_cmds         = 2048u;
+        mcfg.strict_submission   = !opts.assets_manifest_path.empty();
+        mcfg.enable_validation   = opts.validate_vulkan;
+        std::string m_err;
+        if (!renderer.init(mcfg, m_err)) {
+            out.exit_code     = 2;
+            out.error_code    = "RENDERER_INIT_FAILED";
+            out.error_message = m_err.empty() ? "T1MetalRenderer init failed" : m_err;
+            return out;
+        }
+        struct MetalGuard {
+            ae::gfx::T1MetalRenderer& ren;
+            ~MetalGuard() {
+                ren.wait_idle();
+                ren.shutdown();
+            }
+        } metal_guard{renderer};
+        renderer.set_compute_sha256_on_readback(false);
+        render_source = "GPU_REAL";
+
+        SceneManifest manifest{};
+        SceneManifestBindResult bind_res{};
+        bool has_manifest = false;
+        if (!opts.assets_manifest_path.empty()) {
+            SceneManifestLoadResult mp = loadSceneManifestFile(opts.assets_manifest_path);
+            if (!mp.ok) {
+                out.exit_code     = 1;
+                out.error_code    = mp.error_code.empty() ? "MANIFEST_INVALID" : mp.error_code;
+                out.error_message = mp.error_message;
+                return out;
+            }
+            manifest = std::move(mp.manifest);
+            const bool has_explicit_font = !eff_font.empty() ||
+                (manifest.has_font && !manifest.font.resolved_path.empty());
+#if defined(AE_CLI_HAS_RUNTIME)
+            const std::vector<std::string> manifest_texts =
+                has_explicit_font ? collected_texts : std::vector<std::string>{};
+            bind_res = bindSceneManifestToT1MetalRenderer(manifest, renderer, eff_font, manifest_texts, &ui_atlas);
+            has_ui_atlas = bind_res.font_loaded;
+            if (bind_res.ok && !has_ui_atlas && !has_explicit_font && !collected_texts.empty()) {
+                std::vector<uint32_t> cps;
+                cps.push_back(0x20u);
+                for (const auto& s : collected_texts) {
+                    for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
+                        if (cp >= 0x20u) cps.push_back(cp);
+                    }
+                }
+                std::sort(cps.begin(), cps.end());
+                cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+                ae::ui::FontAtlasConfig fcfg{};
+                fcfg.atlas_width      = 256u;
+                fcfg.atlas_height     = 256u;
+                fcfg.em_size_px       = 24.0f;
+                fcfg.auto_expand      = true;
+                fcfg.max_atlas_width  = 4096u;
+                fcfg.max_atlas_height = 4096u;
+                fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
+                ui_atlas.build_fallback_only(cps, fcfg);
+                if (!ui_atlas.pixels().empty()) {
+                    has_ui_atlas = renderer.upload_ui_font_atlas_rgb8(
+                        0u, ui_atlas.pixels().data(),
+                        ui_atlas.width(), ui_atlas.height(), "fork_patch_font_fallback");
+                }
+            }
+#else
+            bind_res = bindSceneManifestToT1MetalRenderer(manifest, renderer, eff_font, collected_texts, nullptr);
+#endif
+            if (!bind_res.ok) {
+                out.exit_code     = 1;
+                out.error_code    = bind_res.error_code.empty() ? "MANIFEST_BIND_FAILED" : bind_res.error_code;
+                out.error_message = bind_res.error_message;
+                return out;
+            }
+            has_manifest  = true;
+            asset_binding = "MANIFEST_VERIFIED";
+        } else {
+            registerFallbackMeshesAndPaletteMetal(renderer, diff_res.before_render_frame, diff_res.after_render_frame);
+            asset_binding = "FALLBACK_UNIT_CUBE";
+#if defined(AE_CLI_HAS_RUNTIME)
+            if (fallback_atlas_built) {
+                has_ui_atlas = renderer.upload_ui_font_atlas_rgb8(
+                    0u, ui_atlas.pixels().data(),
+                    ui_atlas.width(), ui_atlas.height(), "fork_patch_font_msdf");
+            }
+#endif
+        }
+
+        const GamePlugin& effective_after_plug = after_plug;
+        const ProbedRigPoseV1 rig_before = probeRigPoseV1FromSymbol(before_plug.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+        const ProbedRigPoseV1 rig_after  = probeRigPoseV1FromSymbol(after_plug.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+        SkinnedMeshSlotPool slot_pool;
+
+        AlignedStateBuffer before_st(std::max<size_t>(16u, before_plug.stateBytes()), std::max<size_t>(16u, before_plug.stateAlign()));
+        AlignedStateBuffer before_pv(std::max<size_t>(16u, before_plug.stateBytes()), std::max<size_t>(16u, before_plug.stateAlign()));
+        AlignedStateBuffer after_st(std::max<size_t>(16u, effective_after_plug.stateBytes()), std::max<size_t>(16u, effective_after_plug.stateAlign()));
+        AlignedStateBuffer after_pv(std::max<size_t>(16u, effective_after_plug.stateBytes()), std::max<size_t>(16u, effective_after_plug.stateAlign()));
+        const void* before_st_ptr = nullptr;
+        const void* before_pv_ptr = nullptr;
+        const void* after_st_ptr  = nullptr;
+        const void* after_pv_ptr  = nullptr;
+        if (!diff_res.before_render_state.empty() && diff_res.before_render_state.size() == before_plug.stateBytes()) {
+            std::memcpy(before_st.data(), diff_res.before_render_state.data(), before_plug.stateBytes());
+            before_st_ptr = before_st.data();
+        }
+        if (!diff_res.before_render_prev_state.empty() && diff_res.before_render_prev_state.size() == before_plug.stateBytes()) {
+            std::memcpy(before_pv.data(), diff_res.before_render_prev_state.data(), before_plug.stateBytes());
+            before_pv_ptr = before_pv.data();
+        }
+        if (!diff_res.after_render_state.empty() && diff_res.after_render_state.size() == effective_after_plug.stateBytes()) {
+            std::memcpy(after_st.data(), diff_res.after_render_state.data(), effective_after_plug.stateBytes());
+            after_st_ptr = after_st.data();
+        }
+        if (!diff_res.after_render_prev_state.empty() && diff_res.after_render_prev_state.size() == effective_after_plug.stateBytes()) {
+            std::memcpy(after_pv.data(), diff_res.after_render_prev_state.data(), effective_after_plug.stateBytes());
+            after_pv_ptr = after_pv.data();
+        }
+
+        ae::gfx::T1MetalFrameRecorder rec_before, rec_after;
+        std::string rec_err;
+        if (!populateMetalRecorderFromCaptured(diff_res.before_render_frame, pw, ph, render_tick,
+                                               before_plug.tickHz(),
+                                               has_manifest ? &manifest : nullptr,
+                                               has_manifest ? &bind_res : nullptr,
+                                               renderer, slot_pool,
+                                               (rig_before.present && before_st_ptr) ? &rig_before : nullptr,
+                                               before_st_ptr, before_pv_ptr ? before_pv_ptr : before_st_ptr,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                               has_ui_atlas ? &ui_atlas : nullptr,
+#endif
+                                               opts.studio_light_override, studio_light_applied,
+                                               rec_before, rec_err)) {
+            out.exit_code     = 2;
+            out.error_code    = "RECORD_BEFORE_FAILED";
+            out.error_message = "BEFORE frame reconstruction failed: " + rec_err;
+            return out;
+        }
+        if (!populateMetalRecorderFromCaptured(diff_res.after_render_frame, pw, ph, render_tick,
+                                               effective_after_plug.tickHz(),
+                                               has_manifest ? &manifest : nullptr,
+                                               has_manifest ? &bind_res : nullptr,
+                                               renderer, slot_pool,
+                                               (rig_after.present && after_st_ptr) ? &rig_after : nullptr,
+                                               after_st_ptr, after_pv_ptr ? after_pv_ptr : after_st_ptr,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                               has_ui_atlas ? &ui_atlas : nullptr,
+#endif
+                                               opts.studio_light_override, studio_light_applied,
+                                               rec_after, rec_err)) {
+            out.exit_code     = 2;
+            out.error_code    = "RECORD_AFTER_FAILED";
+            out.error_message = "AFTER frame reconstruction failed: " + rec_err;
+            return out;
+        }
+
+        ae::gfx::T1FrameStats st_before{}, st_after{};
+        ae::gfx::T1ReadbackData rb_before{}, rb_after{};
+        if (!renderer.render_frame(rec_before, true, st_before, &rb_before, nullptr)) {
+            out.exit_code     = 2;
+            out.error_code    = "RENDER_BEFORE_FAILED";
+            out.error_message = "T1MetalRenderer::render_frame failed for BEFORE";
+            return out;
+        }
+        if (!renderer.render_frame(rec_after, true, st_after, &rb_after, nullptr)) {
+            out.exit_code     = 2;
+            out.error_code    = "RENDER_AFTER_FAILED";
+            out.error_message = "T1MetalRenderer::render_frame failed for AFTER";
+            return out;
+        }
+        render_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ren0).count();
+
+        const auto t_sh0 = Clock::now();
+        const float zn = rec_before.camera().z_near > 0.0f ? rec_before.camera().z_near : 0.1f;
+        const float zf = rec_before.camera().z_far  > zn   ? rec_before.camera().z_far  : 200.0f;
+        std::vector<uint8_t> sheet_rgb;
+        vstats = buildSurgicalDiffSheet2x2(
+            pw, ph, render_tick, zn, zf,
+            rb_before.rgba8, rb_after.rgba8,
+            rb_before.object_id, rb_after.object_id,
+            rb_before.depth, rb_after.depth,
+            sheet_rgb);
+        has_visual_diff = true;
+
+        std::string sheet_path = opts.sheet_out_path;
+        if (sheet_path.empty()) {
+            fs::path base_dir = !opts.out_dir.empty() ? fs::path(opts.out_dir) : fs::temp_directory_path();
+            sheet_path = (base_dir / "fork_diff_sheet.png").string();
+        }
+        std::string png_sha;
+        const bool wrote_png = writeDeterministicRgbPng(sheet_path, pw * 2u, ph * 2u, sheet_rgb, png_sha);
+        if (!wrote_png) {
+            out.exit_code     = 2;
+            out.error_code    = "SHEET_WRITE_FAILED";
+            out.error_message = "Failed writing fork_diff_sheet.png to " + sheet_path;
+            return out;
+        }
+        out.sheet_path   = sheet_path;
+        out.sheet_sha256 = png_sha;
+        sheet_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_sh0).count();
+    }
+#endif // AE_CLI_HAS_GFX_INSPECT / AE_CLI_HAS_METAL_GFX
 
     const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_total0).count();
     const bool visual_diff_detected = has_visual_diff &&

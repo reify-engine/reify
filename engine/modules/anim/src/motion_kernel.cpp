@@ -305,10 +305,18 @@ void RigTopology64::driveHelpers(Pose64& localPose) const noexcept {
         if (rule.kind == ae::anim::HelperDriverKind::PauldronFollow) {
             if (isNearIdentityQuat(localPose.local[srcA].r)) continue;
             localPose.local[dst].r = nlerp(Quat::identity(), localPose.local[srcA].r, rule.ratio);
+            if (dst == cachedSkirtA || dst == cachedSkirtB) {
+                cachedSkirtA = ~0u;
+                cachedSkirtB = ~0u;
+            }
         } else if (rule.kind == ae::anim::HelperDriverKind::ForearmTwistShare) {
             if (isNearIdentityQuat(localPose.local[srcA].r)) continue;
             Quat twist = ae::anim::extractTwistAroundAxis(localPose.local[srcA].r, rule.axis);
             localPose.local[dst].r = nlerp(Quat::identity(), twist, rule.ratio);
+            if (dst == cachedSkirtA || dst == cachedSkirtB) {
+                cachedSkirtA = ~0u;
+                cachedSkirtB = ~0u;
+            }
         } else if ((rule.kind == ae::anim::HelperDriverKind::SkirtFlareFront ||
                     rule.kind == ae::anim::HelperDriverKind::SkirtFlareBack) &&
                    rule.srcBoneB >= 0 && static_cast<uint32_t>(rule.srcBoneB) < count) {
@@ -342,6 +350,10 @@ void RigTopology64::driveHelpers(Pose64& localPose) const noexcept {
                 } else {
                     localPose.local[dst].r = Quat::fromAxisAngle(rule.axis, +ang * rule.ratio);
                 }
+            }
+            if (dst == cachedSkirtA || dst == cachedSkirtB) {
+                cachedSkirtA = ~0u;
+                cachedSkirtB = ~0u;
             }
         }
     }

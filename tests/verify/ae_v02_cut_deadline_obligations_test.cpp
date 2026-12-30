@@ -949,14 +949,25 @@ void testObligationsVerifier(const std::string& game_so) {
                         "Non-zero tape config_hash against empty runtime config must reject with CONFIG_HASH_MISMATCH");
             }
 
-            // Foreign data_pack_hash on policy_tape must reject with DATA_PACK_HASH_MISMATCH
+            // Foreign data_pack_hash on policy_tape must reject with DATAPACK_HASH_MISMATCH
             {
                 FollowUpPolicySpec bad_dp = pinned_idle;
                 bad_dp.tape = makeV3Tape(cfg_a_hash, dp_a_hash ^ 0x5678ULL, hz, gid, {});
                 const ObligationsVerifyResult r_dp = ObligationsVerifier::verifyPlugins(
                     plugin, nullptr, {pinned_pair}, {bad_dp}, ropts);
-                require(!r_dp.ok && r_dp.error_code == "DATA_PACK_HASH_MISMATCH",
-                        "Foreign data_pack_hash on policy_tape must reject with DATA_PACK_HASH_MISMATCH, got: " + r_dp.error_code);
+                require(!r_dp.ok && r_dp.error_code == "DATAPACK_HASH_MISMATCH",
+                        "Foreign data_pack_hash on policy_tape must reject with DATAPACK_HASH_MISMATCH, got: " + r_dp.error_code);
+            }
+
+            // Resumed tail tape with non-zero base tick (header._pad0 != 0) must fail closed
+            {
+                ObligationPairSpec bad_base = pinned_pair;
+                bad_base.history_a.header._pad0 = 4u;
+                const ObligationsVerifyResult r_base = ObligationsVerifier::verifyPlugins(
+                    plugin, nullptr, {bad_base}, {pinned_idle}, ropts);
+                require(!r_base.ok && r_base.error_code == "NONZERO_BASE_TICK_UNSUPPORTED",
+                        "Resumed tail tape with non-zero base tick must reject with NONZERO_BASE_TICK_UNSUPPORTED, got: " +
+                            r_base.error_code);
             }
 
             // Foreign game_id must reject with GAME_ID_MISMATCH
@@ -1490,7 +1501,9 @@ void testCliEndToEnd(const std::string& reify_bin, const std::string& game_so, c
                 "--history-a", ha_bad.string(), "--history-b", hb_ok.string(),
                 "--policy-tape", pol_ok.string(), "--horizon", "2"
             });
-            require(ob_cfg_bad.rc != 0, "CLI obligations must reject foreign config_hash tape");
+            require(ob_cfg_bad.rc == 2,
+                    "CLI obligations must reject foreign config_hash tape with exit code 2, got " +
+                        std::to_string(ob_cfg_bad.rc));
             const Json ob_cfg_doc = Json::parse(ob_cfg_bad.out);
             require(!ob_cfg_doc.at("ok").asBool() &&
                     ob_cfg_doc.at("error_code").asString() == "CONFIG_HASH_MISMATCH",
@@ -1501,11 +1514,63 @@ void testCliEndToEnd(const std::string& reify_bin, const std::string& game_so, c
                 "--history-a", ha_ok.string(), "--history-b", hb_ok.string(),
                 "--policy-tape", pol_bdp.string(), "--horizon", "2"
             });
-            require(ob_dp_bad.rc != 0, "CLI obligations must reject foreign data_pack_hash tape");
+            require(ob_dp_bad.rc == 2,
+                    "CLI obligations must reject foreign data_pack_hash tape with exit code 2, got " +
+                        std::to_string(ob_dp_bad.rc));
             const Json ob_dp_doc = Json::parse(ob_dp_bad.out);
             require(!ob_dp_doc.at("ok").asBool() &&
-                    ob_dp_doc.at("error_code").asString() == "DATA_PACK_HASH_MISMATCH",
-                    "CLI obligations foreign data_pack_hash must emit DATA_PACK_HASH_MISMATCH");
+                    ob_dp_doc.at("error_code").asString() == "DATAPACK_HASH_MISMATCH",
+                    "CLI obligations foreign data_pack_hash must emit DATAPACK_HASH_MISMATCH");
+
+            // Non-zero base tick (_pad0 != 0) resumed tail tape must reject with exit code 2
+            const fs::path ha_resumed = tmp_dir / "ob_ha_resumed.aei3";
+            {
+                std::ifstream ifs(ha_ok, std::ios::binary);
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                require(raw.size() >= sizeof(AeInputTapeHeaderV3), "ha_ok tape too short");
+                AeInputTapeHeaderV3 hdr{};
+                std::memcpy(&hdr, raw.data(), sizeof(hdr));
+                hdr._pad0 = 4u;
+                std::memcpy(raw.data(), &hdr, sizeof(hdr));
+                std::ofstream ofs(ha_resumed, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            }
+            const CmdResult ob_base_bad = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_resumed.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_base_bad.rc == 2,
+                    "CLI obligations must reject non-zero base tick tape with exit code 2, got " +
+                        std::to_string(ob_base_bad.rc));
+            const Json ob_base_doc = Json::parse(ob_base_bad.out);
+            require(!ob_base_doc.at("ok").asBool() &&
+                    ob_base_doc.at("error_code").asString() == "NONZERO_BASE_TICK_UNSUPPORTED",
+                    "CLI obligations non-zero base tick must emit NONZERO_BASE_TICK_UNSUPPORTED");
+
+            // Obligation verdict failure (LEAK_DETECTED) must still exit with code 1
+            const fs::path leak_spec = tmp_dir / "ob_leak_spec.json";
+            {
+                std::ofstream ofs(leak_spec, std::ios::binary | std::ios::trunc);
+                ofs << R"({
+  "policies": [{"policy_id": "p0", "cost": 1}],
+  "pairs": [{
+    "pair_id": "leak_pair",
+    "keep_a": {"public_view": ["door_closed", "hud_badge_0"]},
+    "keep_b": {"public_view": ["door_closed", "hud_badge_1"]},
+    "new_policy_traces": {
+      "p0": {"applicable": true, "trace_a": {"public_view": ["a"]}, "trace_b": {"public_view": ["b"]}}
+    }
+  }]
+})";
+            }
+            const CmdResult ob_leak = runCmd({reify_bin, "obligations", "--spec", leak_spec.string()});
+            require(ob_leak.rc == 1,
+                    "CLI obligations LEAK_DETECTED verdict failure must exit 1, got " + std::to_string(ob_leak.rc));
+            const Json ob_leak_doc = Json::parse(ob_leak.out);
+            require(!ob_leak_doc.at("ok").asBool() &&
+                    ob_leak_doc.at("error_code").asString() == "LEAK_DETECTED",
+                    "CLI obligations leak spec must emit LEAK_DETECTED");
         }
     }
 }
