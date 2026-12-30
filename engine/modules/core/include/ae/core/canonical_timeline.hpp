@@ -206,6 +206,7 @@ public:
     [[nodiscard]] AeHostSpeedV3            currentSpeed() const noexcept;
     [[nodiscard]] bool                     haltedWhilePaused() const noexcept;
     [[nodiscard]] bool                     haltedFinished() const noexcept;
+    [[nodiscard]] size_t                   pendingPausedCount() const noexcept;
     [[nodiscard]] const AeStepSummaryV3&   lastSummary() const noexcept;
     [[nodiscard]] const RationalClockInfo& clockInfo() const noexcept;
     [[nodiscard]] const void*              state() const noexcept;

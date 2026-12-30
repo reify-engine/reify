@@ -107,6 +107,10 @@ FORBIDDEN_LIBM_CALL_RE = re.compile(
     r'(?<![.\w>])(?:(?:::)?std\s*::\s*|::\s*)?(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b\s*\(',
     re.MULTILINE,
 )
+FORBIDDEN_LIBM_REF_RE = re.compile(
+    r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b',
+    re.MULTILINE,
+)
 
 ZONE_A_MODULES = [
     "core", "sim", "physics", "anim", "audio", "scene", "ui", "geo",
@@ -128,16 +132,22 @@ for root in zone_a_src_roots:
             raw = p.read_text(encoding='utf-8', errors='replace')
             raw_lines = raw.splitlines()
             cleaned = strip_comments_and_strings(raw)
-            for m in FORBIDDEN_LIBM_CALL_RE.finditer(cleaned):
-                prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
-                if prefix.endswith('.') or prefix.endswith('->'):
-                    continue
-                lineno = cleaned.count('\n', 0, m.start()) + 1
-                line_txt = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else ''
-                tok = ' '.join(m.group(0).split())
-                violations["1_zone_a_libm_static"].append(
-                    f"{rel(p)}:{lineno}: forbidden Zone-A libm call `{tok}` -> {line_txt}"
-                )
+            seen_libm_pos = set()
+            for rx in (FORBIDDEN_LIBM_CALL_RE, FORBIDDEN_LIBM_REF_RE):
+                for m in rx.finditer(cleaned):
+                    prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
+                    if prefix.endswith('.') or prefix.endswith('->'):
+                        continue
+                    lineno = cleaned.count('\n', 0, m.start()) + 1
+                    pos_key = (lineno, m.start())
+                    if pos_key in seen_libm_pos:
+                        continue
+                    seen_libm_pos.add(pos_key)
+                    line_txt = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else ''
+                    tok = ' '.join(m.group(0).split())
+                    violations["1_zone_a_libm_static"].append(
+                        f"{rel(p)}:{lineno}: forbidden Zone-A libm call `{tok}` -> {line_txt}"
+                    )
 
 # Optional `--build-dir` `nm -u` symbol inspection on Zone-A static archives
 ZONE_A_ARCHIVES = {
@@ -186,8 +196,11 @@ if build_dir_arg:
             rel_dp = str(Path(dirpath).relative_to(bdir))
             if "third_party" in rel_dp or "_deps" in rel_dp:
                 continue
+            base_dir = Path(dirpath).name
             for fn in sorted(filenames):
                 if fn in ZONE_A_ARCHIVES:
+                    found_archives.append(Path(dirpath) / fn)
+                elif base_dir == "reify_cli_obj.dir" and fn.endswith((".o", ".obj")):
                     found_archives.append(Path(dirpath) / fn)
         if not found_archives:
             violations["1_zone_a_libm_nm"].append(

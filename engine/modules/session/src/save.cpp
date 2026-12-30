@@ -13,10 +13,15 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -125,26 +130,28 @@ ae::core::SaveContainerData toContainerData(const SaveV3& s) {
     d.data_pack_xxh3_64 = s.data_pack_xxh3_64;
     d.tick              = s.tick;
     d.elapsed_ms        = s.elapsed_ms;
-    d.state_hash_64     = s.state_hash_64;
-    d.payload_xxh3_64   = s.payload_xxh3_64;
-    d.payload           = s.payload;
+    d.state_hash_64                = s.state_hash_64;
+    d.payload_xxh3_64              = s.payload_xxh3_64;
+    d.host_checkpoint_binding_hash = s.host_checkpoint_binding_hash;
+    d.payload                      = s.payload;
     return d;
 }
 
 SaveV3 fromContainerData(ae::core::SaveContainerData&& d) {
     SaveV3 s;
-    s.container_format  = d.container_format;
-    s.game_identity     = std::move(d.game_identity);
-    s.schema_version    = d.schema_version;
-    s.game_id_hash      = d.game_id_hash;
-    s.seed              = d.seed;
-    s.config_xxh3_64    = d.config_xxh3_64;
-    s.data_pack_xxh3_64 = d.data_pack_xxh3_64;
-    s.tick              = d.tick;
-    s.elapsed_ms        = d.elapsed_ms;
-    s.state_hash_64     = d.state_hash_64;
-    s.payload_xxh3_64   = d.payload_xxh3_64;
-    s.payload           = std::move(d.payload);
+    s.container_format             = d.container_format;
+    s.game_identity                = std::move(d.game_identity);
+    s.schema_version               = d.schema_version;
+    s.game_id_hash                 = d.game_id_hash;
+    s.seed                         = d.seed;
+    s.config_xxh3_64               = d.config_xxh3_64;
+    s.data_pack_xxh3_64            = d.data_pack_xxh3_64;
+    s.tick                         = d.tick;
+    s.elapsed_ms                   = d.elapsed_ms;
+    s.state_hash_64                = d.state_hash_64;
+    s.payload_xxh3_64              = d.payload_xxh3_64;
+    s.host_checkpoint_binding_hash = d.host_checkpoint_binding_hash;
+    s.payload                      = std::move(d.payload);
     return s;
 }
 
@@ -184,10 +191,71 @@ void SaveV3::write(const std::string& file) const {
 // =============================================================================
 namespace {
 
-inline constexpr uint32_t kHostCheckpointMagic    = 0x43484541u; // "AEHC"
-inline constexpr uint32_t kHostCheckpointVersion  = 1u;
-inline constexpr size_t   kHostCheckpointHeader   = 40u;
-inline constexpr uint64_t kHostCheckpointHashSeed = 0x414548435631ULL;
+inline constexpr uint32_t kHostCheckpointMagic       = 0x43484541u; // "AEHC"
+inline constexpr uint32_t kHostCheckpointVersion     = 1u;
+inline constexpr size_t   kHostCheckpointHeader      = 40u;
+inline constexpr uint64_t kHostCheckpointHashSeed    = 0x414548435631ULL;
+inline constexpr uint64_t kHostCheckpointBindingSeed = 0x41454843424E44ULL;
+
+uint64_t computeCompanionBindingHash(const std::vector<uint8_t>& raw) noexcept {
+    const uint64_t h = raw.empty()
+        ? ae::core::xxh3_64("", 0u, kHostCheckpointBindingSeed)
+        : ae::core::xxh3_64(raw.data(), raw.size(), kHostCheckpointBindingSeed);
+    return (h != 0ULL) ? h : 1ULL;
+}
+
+std::string canonicalizeLockKey(const std::string& lss2Path, const std::string& cpPath) {
+    std::error_code ec1, ec2;
+    const auto p1 = std::filesystem::weakly_canonical(std::filesystem::absolute(lss2Path, ec1), ec1);
+    const auto p2 = std::filesystem::weakly_canonical(std::filesystem::absolute(cpPath, ec2), ec2);
+    return p1.string() + "\n" + p2.string();
+}
+
+struct HostCheckpointLockGuard {
+    std::shared_ptr<std::mutex> mu;
+    std::unique_lock<std::mutex> lock;
+#ifndef _WIN32
+    int fd = -1;
+#endif
+
+    HostCheckpointLockGuard(const std::string& lss2Path, const std::string& cpPath, bool exclusive) {
+        const std::string key = canonicalizeLockKey(lss2Path, cpPath);
+        static std::mutex sMapMu;
+        static std::unordered_map<std::string, std::shared_ptr<std::mutex>> sPathLocks;
+        {
+            std::lock_guard<std::mutex> g(sMapMu);
+            auto& entry = sPathLocks[key];
+            if (!entry) entry = std::make_shared<std::mutex>();
+            mu = entry;
+        }
+        lock = std::unique_lock<std::mutex>(*mu);
+#ifndef _WIN32
+        const uint64_t keyHash = ae::core::xxh3_64(key.data(), key.size(), kHostCheckpointBindingSeed);
+        char hexBuf[17]{};
+        std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(keyHash));
+        std::error_code tec;
+        const std::filesystem::path lockDir = std::filesystem::temp_directory_path(tec);
+        if (!tec) {
+            const std::filesystem::path lockFile = lockDir / (std::string("reify_hostcp_") + hexBuf + ".lock");
+            fd = ::open(lockFile.c_str(), O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) {
+                (void)::flock(fd, exclusive ? LOCK_EX : LOCK_SH);
+            }
+        }
+#else
+        (void)exclusive;
+#endif
+    }
+
+    ~HostCheckpointLockGuard() {
+#ifndef _WIN32
+        if (fd >= 0) {
+            (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+#endif
+    }
+};
 
 void putLeU32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>(v & 0xFFu));
@@ -250,7 +318,7 @@ std::vector<uint8_t> HostCheckpointV3::encodePendingQueue() const {
     putLeU64(hdrPrefix, save.tick);
     putLeU64(hdrPrefix, save.state_hash_64);
     putLeU32(hdrPrefix, static_cast<uint32_t>(pending_paused.size()));
-    putLeU32(hdrPrefix, 0u);
+    putLeU32(hdrPrefix, exec_state);
 
     std::vector<uint8_t> hashInput;
     hashInput.reserve(hdrPrefix.size() + body.size());
@@ -270,7 +338,8 @@ std::vector<PendingPausedCommandV3> HostCheckpointV3::parsePendingQueue(const ui
                                                                         size_t len,
                                                                         uint64_t expectedTick,
                                                                         uint64_t expectedStateHash,
-                                                                        const std::string& label) {
+                                                                        const std::string& label,
+                                                                        uint32_t* outExecState) {
     if (!data || len < kHostCheckpointHeader) {
         throw SessionError("CHECKPOINT_CUT", "Truncated host checkpoint companion: " + label, label);
     }
@@ -282,13 +351,16 @@ std::vector<PendingPausedCommandV3> HostCheckpointV3::parsePendingQueue(const ui
     if (version != kHostCheckpointVersion) {
         throw SessionError("CHECKPOINT_VERSION", "Unsupported host checkpoint companion version: " + label, label);
     }
-    const uint64_t tick      = getLeU64(data + 8u);
-    const uint64_t stateHash = getLeU64(data + 16u);
-    const uint32_t cmdCount  = getLeU32(data + 24u);
-    const uint32_t reserved  = getLeU32(data + 28u);
-    const uint64_t wantHash  = getLeU64(data + 32u);
-    if (reserved != 0u) {
-        throw SessionError("CHECKPOINT_DAMAGED", "Non-zero reserved field in host checkpoint: " + label, label);
+    const uint64_t tick       = getLeU64(data + 8u);
+    const uint64_t stateHash  = getLeU64(data + 16u);
+    const uint32_t cmdCount   = getLeU32(data + 24u);
+    const uint32_t execState  = getLeU32(data + 28u);
+    const uint64_t wantHash   = getLeU64(data + 32u);
+    if (execState > AE_EXEC_FINISHED) {
+        throw SessionError("CHECKPOINT_DAMAGED", "Invalid exec_state field in host checkpoint: " + label, label);
+    }
+    if (outExecState) {
+        *outExecState = execState;
     }
 
     std::vector<uint8_t> hashInput;
@@ -333,25 +405,38 @@ std::vector<PendingPausedCommandV3> HostCheckpointV3::parsePendingQueue(const ui
 
 void HostCheckpointV3::write(const std::string& lss2Path, const std::string& companionPath) const {
     const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
-    // Always write the tick/hash-bound companion atomically BEFORE writing LSS2 — even when
-    // pending_paused is empty — so empty-queue custom companion round-trips succeed and a crash
-    // between writes never leaves a fresh LSS2 with a missing companion.
+    HostCheckpointLockGuard guard(lss2Path, cpPath, true);
+    // Always write the digest-bound companion atomically BEFORE writing LSS2 — even when
+    // pending_paused is empty — and bind the exact 64-bit companion digest into LSS2 so stale
+    // companions at identical (tick, state_hash) or interleaved crashes always fail closed.
     const auto raw = encodePendingQueue();
+    SaveV3 boundSave = save;
+    boundSave.host_checkpoint_binding_hash = computeCompanionBindingHash(raw);
     writeFileAtomic(cpPath, raw.data(), raw.size());
-    save.write(lss2Path);
+    boundSave.write(lss2Path);
 }
 
 HostCheckpointV3 HostCheckpointV3::read(const std::string& lss2Path, const std::string& companionPath) {
+    const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
+    HostCheckpointLockGuard guard(lss2Path, cpPath, false);
     HostCheckpointV3 cp;
     cp.save = SaveV3::read(lss2Path);
-    const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
     std::error_code exEc;
     if (!std::filesystem::exists(cpPath, exEc)) {
         throw SessionError("CHECKPOINT_MISSING", "Missing host checkpoint companion: " + cpPath, cpPath);
     }
     const auto raw = readFileBytes(cpPath);
+    uint32_t parsedExecState = AE_EXEC_RUNNING;
     cp.pending_paused = parsePendingQueue(
-        raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath);
+        raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath, &parsedExecState);
+    cp.exec_state = parsedExecState;
+    const uint64_t gotBinding = computeCompanionBindingHash(raw);
+    if (cp.save.host_checkpoint_binding_hash == 0ULL ||
+        cp.save.host_checkpoint_binding_hash != gotBinding) {
+        throw SessionError("CHECKPOINT_MISMATCH",
+                           "Host checkpoint companion digest does not match LSS2 binding hash: " + cpPath,
+                           cpPath);
+    }
     return cp;
 }
 
@@ -938,6 +1023,15 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     // 3. Validate WAL replay plan BEFORE allocating plugin state or invoking create_v3.
     ae::core::ReplayPlanRequest planReq{};
     planReq.header           = walTape.header;
+    if (opts.has_speed_override) {
+        AeHostSpeedV3 validatedOverride{};
+        const auto spErr = ae::core::validateHostSpeedV3(opts.speed_override, &validatedOverride);
+        if (!spErr.ok) {
+            return fail(spErr.code, spErr.message);
+        }
+        planReq.header.speed_num = validatedOverride.speed_num;
+        planReq.header.speed_den = validatedOverride.speed_den;
+    }
     planReq.events           = walTape.events.empty() ? nullptr : walTape.events.data();
     planReq.event_count      = walTape.events.size();
     planReq.has_resume_save  = true;

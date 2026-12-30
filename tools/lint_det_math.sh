@@ -122,18 +122,29 @@ for fn in expand_suffixes(NM_BASE_FUNCS):
     NM_FORBIDDEN_SYMS.add('__ieee754_' + fn)
     NM_FORBIDDEN_SYMS.add('__' + fn + '_finite')
 
-# Full-file token-stream regex (catches multiline calls like `std::sqrt\n(x)`, `sqrt /* comment */ (x)`,
-# and parenthesized callees like `(std::expm1)(x)` or `(::sqrt)(x)`).
-# Excludes identifiers ending in `_sqrt` (e.g. `det_sqrt(`, `inv_sqrt(`), member access (`.` / `->`),
-# and scoped non-std calls (e.g. `Fixed32_32::sqrt(`).
+# Full-file token-stream regexes:
+#  1) Call regex catches multiline calls like `std::sqrt\n(x)`, `sqrt /* comment */ (x)`,
+#     and parenthesized callees like `(std::expm1)(x)` or `(::sqrt)(x)`.
+#  2) Qualified reference regex catches non-call function-pointer / address references like
+#     `float (*p)(float) = std::sqrt;` or `auto f = ::expm1;`.
+# Both exclude identifiers ending in `_sqrt` (e.g. `det_sqrt`), member access (`.` / `->`),
+# and scoped non-std calls (e.g. `Fixed32_32::sqrt`).
 def make_call_regex(funcs):
     return re.compile(
         r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)?(?:' + '|'.join(funcs) + r')\b(?:\s*\))*\s*\(',
         re.MULTILINE,
     )
 
+def make_qualified_ref_regex(funcs):
+    return re.compile(
+        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)(?:' + '|'.join(funcs) + r')\b',
+        re.MULTILINE,
+    )
+
 FORBIDDEN_TRANS = make_call_regex(TRANS_FUNCS)
+FORBIDDEN_TRANS_REF = make_qualified_ref_regex(TRANS_FUNCS)
 FORBIDDEN_SQRT = make_call_regex(SQRT_FUNCS)
+FORBIDDEN_SQRT_REF = make_qualified_ref_regex(SQRT_FUNCS)
 
 # C/C++ keywords that may legally precede an unqualified function call expression.
 CALL_PRECEDING_KEYWORDS = {
@@ -179,27 +190,33 @@ def collect_files(targets):
         files.extend(target_files)
     return files, missing_or_empty
 
-def scan_files(files, regex, label):
+def scan_files(files, call_regex, ref_regex, label):
     violations = []
     for path in files:
         with open(path, 'r', encoding='utf-8') as f:
             raw = f.read()
         raw_lines = raw.splitlines()
         cleaned = strip_comments_and_strings(raw)
-        for m in regex.finditer(cleaned):
-            # Reject member calls like `obj->sqrt(` or `obj.sqrt(` across whitespace.
-            prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
-            if prefix.endswith('.') or prefix.endswith('->'):
-                continue
-            tok = ' '.join(m.group(0).split())
-            # Reject unqualified method/function declarations like `Fixed32_32 sqrt(Fixed32_32 v)`.
-            if not (tok.startswith('std::') or tok.startswith('::')):
-                prev_m = PREV_IDENT_RE.search(cleaned[max(0, m.start() - 64):m.start()])
-                if prev_m and prev_m.group(1) not in CALL_PRECEDING_KEYWORDS:
+        seen_positions = set()
+        for regex, is_ref in ((call_regex, False), (ref_regex, True)):
+            for m in regex.finditer(cleaned):
+                # Reject member calls like `obj->sqrt(` or `obj.sqrt(` across whitespace.
+                prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
+                if prefix.endswith('.') or prefix.endswith('->'):
                     continue
-            lineno = cleaned.count('\n', 0, m.start()) + 1
-            src_line = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else ''
-            violations.append((label, path, lineno, tok, src_line))
+                tok = ' '.join(m.group(0).split())
+                # Reject unqualified method/function declarations like `Fixed32_32 sqrt(Fixed32_32 v)`.
+                if not is_ref and not (tok.startswith('std::') or tok.startswith('::')):
+                    prev_m = PREV_IDENT_RE.search(cleaned[max(0, m.start() - 64):m.start()])
+                    if prev_m and prev_m.group(1) not in CALL_PRECEDING_KEYWORDS:
+                        continue
+                lineno = cleaned.count('\n', 0, m.start()) + 1
+                pos_key = (lineno, m.start())
+                if pos_key in seen_positions:
+                    continue
+                seen_positions.add(pos_key)
+                src_line = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else ''
+                violations.append((label, path, lineno, tok, src_line))
     return violations
 
 trans_targets = [p for p in os.environ.get('_AE_LINT_TRANS_TARGETS', '').splitlines() if p]
@@ -217,8 +234,8 @@ if missing_all or not trans_files or not sqrt_files:
     sys.exit(2)
 
 violations = []
-violations.extend(scan_files(trans_files, FORBIDDEN_TRANS, "libm-transcendental"))
-violations.extend(scan_files(sqrt_files, FORBIDDEN_SQRT, "libm-sqrt"))
+violations.extend(scan_files(trans_files, FORBIDDEN_TRANS, FORBIDDEN_TRANS_REF, "libm-transcendental"))
+violations.extend(scan_files(sqrt_files, FORBIDDEN_SQRT, FORBIDDEN_SQRT_REF, "libm-sqrt"))
 
 if violations:
     print(
@@ -265,9 +282,19 @@ if build_dir:
         )
         sys.exit(2)
 
+    nm_targets = [(name, found_archives[name]) for name in expected_archives]
+    # Also inspect verify archive and CLI object files (`reify_cli_obj.dir/*.o`) when built under build_dir.
+    for dirpath, dirnames, filenames in os.walk(build_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in ('_deps', '.git'))
+        base_dir = os.path.basename(dirpath)
+        for fn in sorted(filenames):
+            if fn == 'libae_verify.a' and 'CMakeFiles' not in dirpath.split(os.sep):
+                nm_targets.append((fn, os.path.join(dirpath, fn)))
+            elif base_dir == 'reify_cli_obj.dir' and fn.endswith(('.o', '.obj')):
+                nm_targets.append((f'reify_cli_obj/{fn}', os.path.join(dirpath, fn)))
+
     nm_violations = []
-    for name in expected_archives:
-        archive_path = found_archives[name]
+    for name, archive_path in nm_targets:
         nm_checked_archives += 1
         proc = subprocess.run(
             [nm_bin, '-u', archive_path],

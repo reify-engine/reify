@@ -926,6 +926,68 @@ int main(int argc, char** argv) {
                   << " ms, fork=" << best_fork_ms << " ms, render=" << best_render_ms
                   << " ms, sheet=" << best_sheet_ms << " ms; 0-bit == precompiled .so)\n";
     }
+
+    // 4) Fallback material capacity guard: material_id >= 256 must fail closed (never infinite-loop!)
+    {
+        std::string cap_src = readTextFile(repo_root / "tests" / "verify" / "plugins" / "game_c17_surgical.cpp");
+        const std::string needle = "inst.material_id      = mat_id;";
+        const size_t pos = cap_src.find(needle);
+        require(pos != std::string::npos, "[Gate 1c-cap] expected material_id assignment in game_c17_surgical.cpp");
+        cap_src.replace(pos, needle.size(), "inst.material_id      = (inst_id == 101u) ? 600u : mat_id;");
+        const fs::path cap_cpp = work_root / "game_c17_cap_overflow.cpp";
+        writeBytesFile(cap_cpp, cap_src.data(), cap_src.size());
+        const fs::path cap_dir = work_root / "fork_cpp_cap_overflow";
+        const auto rc_cap = runCmd({
+            reify_bin, "fork-patch",
+            "--snapshot", save_10k_lss2.string(),
+            "--before", before_so,
+            "--patch-cpp", cap_cpp.string(),
+            "--include-dir", (repo_root / "engine" / "modules" / "core" / "include").string(),
+            "--compiler", cxx_compiler,
+            "--no-cache",
+            "--config", cfg_path.string(),
+            "--data-pack", dp_path.string(),
+            "--window", "4",
+            "--shader-dir", shader_spv_dir.string(),
+            "--out", cap_dir.string()
+        });
+        require(rc_cap.rc != 0 &&
+                rc_cap.out.find("FALLBACK_ASSET_CAPACITY_EXCEEDED") != std::string::npos,
+                "[Gate 1c-cap] material_id >= 256 must fail closed with FALLBACK_ASSET_CAPACITY_EXCEEDED: " + rc_cap.out);
+        std::cout << "[PASS] [Gate 1c-cap] fork-patch material_id=300 rejected cleanly with FALLBACK_ASSET_CAPACITY_EXCEEDED\n";
+    }
+#elif defined(__APPLE__)
+    {
+        std::string cap_src = readTextFile(repo_root / "tests" / "verify" / "plugins" / "game_c17_surgical.cpp");
+        const std::string needle = "inst.material_id      = mat_id;";
+        const size_t pos = cap_src.find(needle);
+        require(pos != std::string::npos, "[Gate 1c-cap-metal] expected material_id assignment in game_c17_surgical.cpp");
+        cap_src.replace(pos, needle.size(), "inst.material_id      = (inst_id == 101u) ? 600u : mat_id;");
+        const fs::path cap_cpp = work_root / "game_c17_cap_overflow.cpp";
+        writeBytesFile(cap_cpp, cap_src.data(), cap_src.size());
+        const fs::path cap_dir = work_root / "fork_cpp_cap_overflow_metal";
+        const auto rc_cap = runCmd({
+            reify_bin, "fork-patch",
+            "--snapshot", save_10k_lss2.string(),
+            "--before", before_so,
+            "--patch-cpp", cap_cpp.string(),
+            "--include-dir", (repo_root / "engine" / "modules" / "core" / "include").string(),
+            "--compiler", cxx_compiler,
+            "--no-cache",
+            "--config", cfg_path.string(),
+            "--data-pack", dp_path.string(),
+            "--window", "4",
+            "--out", cap_dir.string()
+        });
+        require(rc_cap.rc != 0 &&
+                rc_cap.out.find("FALLBACK_ASSET_CAPACITY_EXCEEDED") != std::string::npos,
+                "[Gate 1c-cap-metal] Metal material_id >= 256 must fail closed with FALLBACK_ASSET_CAPACITY_EXCEEDED: " + rc_cap.out);
+        std::cout << "[PASS] [Gate 1c-cap-metal] Metal fork-patch material_id=300 rejected cleanly with FALLBACK_ASSET_CAPACITY_EXCEEDED\n";
+    }
+    (void)after_so;
+    (void)budget_mult;
+    (void)save_10k_v3snap;
+    (void)patch_cpp_path;
 #else
     (void)reify_bin;
     (void)after_so;

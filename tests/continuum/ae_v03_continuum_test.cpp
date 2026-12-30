@@ -1097,6 +1097,29 @@ void testContinuumHardeningRegressions() {
                   "ElementalField step_checked must remain 0-bit identical across save/load when initialized with cell_size_m=0");
         }
     }
+
+    // 6j. BrickGrid::topology_hash() and ElementalField::state_hash() distinguish brick idle_ticks
+    {
+        ElementalFieldConfig cfg{};
+        cfg.pool.max_active_bricks  = 16u;
+        cfg.pool.dormant_idle_ticks = 8u;
+        cfg.enable_hibernation      = true;
+
+        ElementalField fA, fB;
+        fA.init(cfg);
+        fB.init(cfg);
+        (void)fA.allocate_brick(0, 0, 0);
+        (void)fB.allocate_brick(0, 0, 0);
+        fA.sync_buffers();
+        fB.sync_buffers();
+
+        CHECK(fA.state_hash() == fB.state_hash(), "Identical initial fields must share state_hash");
+        fB.grid().meta(0u).idle_ticks = 3u;
+        CHECK(fA.grid().topology_hash() != fB.grid().topology_hash(),
+              "BrickGrid::topology_hash() must distinguish differing brick idle_ticks");
+        CHECK(fA.state_hash() != fB.state_hash(),
+              "ElementalField::state_hash() must distinguish differing brick idle_ticks");
+    }
 }
 
 } // namespace

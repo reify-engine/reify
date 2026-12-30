@@ -490,10 +490,26 @@ TapeHeaderCheckResult validateTapeHeaderForPlugin(const GamePlugin& plugin,
         }
     }
 
-    // Enforce pinned config_hash and data_pack_hash parity for V3 traces.
-    // Unpinned tapes (hash == 0) remain compatible with callers supplying a
-    // runtime config override while cross-trace mismatches are rejected below.
-    if (!tape.is_legacy_v1) {
+    // Enforce strict config_hash and data_pack_hash parity for V3 traces (matching CanonicalTapeStepperV3).
+    // For real AEI3 containers, reject whenever either the tape header or caller supplies a non-zero hash
+    // that does not match. For default-constructed unsupplied idle tapes (!is_v3_container), only reject if
+    // the synthetic header explicitly carries a mismatched non-zero hash.
+    if (is_v3_container) {
+        if ((hdr.config_xxh3_64 != 0ULL || actual_cfg_hash != 0ULL) &&
+            hdr.config_xxh3_64 != actual_cfg_hash) {
+            return TapeHeaderCheckResult::fail(
+                "CONFIG_HASH_MISMATCH",
+                std::string(label) + ": tape config_xxh3_64 (" + ae::hexU64(hdr.config_xxh3_64) +
+                    ") does not match provided config hash (" + ae::hexU64(actual_cfg_hash) + ")");
+        }
+        if ((hdr.data_pack_xxh3_64 != 0ULL || actual_dp_hash != 0ULL) &&
+            hdr.data_pack_xxh3_64 != actual_dp_hash) {
+            return TapeHeaderCheckResult::fail(
+                "DATAPACK_HASH_MISMATCH",
+                std::string(label) + ": tape data_pack_xxh3_64 (" + ae::hexU64(hdr.data_pack_xxh3_64) +
+                    ") does not match provided data_pack hash (" + ae::hexU64(actual_dp_hash) + ")");
+        }
+    } else if (!tape.is_legacy_v1) {
         if (hdr.config_xxh3_64 != 0ULL && hdr.config_xxh3_64 != actual_cfg_hash) {
             return TapeHeaderCheckResult::fail(
                 "CONFIG_HASH_MISMATCH",
@@ -519,10 +535,41 @@ TapeHeaderCheckResult validateTapeHeaderForPlugin(const GamePlugin& plugin,
             std::string(label) + ": tape header payload_bytes mismatch");
     }
 
+    // Validate event payload bounds and tick bounds against declared tick_count (matching planReplay).
+    for (const auto& ev : tape.events) {
+        if (ev.payload_len > 0u) {
+            const uint64_t end =
+                static_cast<uint64_t>(ev.payload_offset) + static_cast<uint64_t>(ev.payload_len);
+            if (end > static_cast<uint64_t>(tape.payload_bytes.size())) {
+                return TapeHeaderCheckResult::fail(
+                    "TAPE_DAMAGED",
+                    std::string(label) + ": event payload slice out of bounds");
+            }
+        }
+        if (is_v3_container || hdr.tick_count > 0u) {
+            const bool is_host_speed =
+                (ev.source == ae::core::kTapeSourceHostControl &&
+                 ev.action == ae::core::kTapeHostActionSpeed);
+            const bool is_paused_cmd = ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u);
+            if (ev.tick > hdr.tick_count) {
+                return TapeHeaderCheckResult::fail(
+                    "TAPE_DAMAGED",
+                    std::string(label) + ": event tick (" + std::to_string(ev.tick) +
+                        ") exceeds tape tick_count (" + std::to_string(hdr.tick_count) + ")");
+            }
+            if (ev.tick == hdr.tick_count && !is_host_speed && !is_paused_cmd) {
+                return TapeHeaderCheckResult::fail(
+                    "TAPE_DAMAGED",
+                    std::string(label) + ": ordinary input event at terminal tick boundary " +
+                        std::to_string(ev.tick) + " cannot execute");
+            }
+        }
+    }
+
     AeHostSpeedV3 spd{};
     std::string spd_err;
     if (!initCanonicalTapeSpeed(hdr, spd, spd_err)) {
-        return TapeHeaderCheckResult::fail("INVALID_TAPE_HEADER", std::move(spd_err));
+        return TapeHeaderCheckResult::fail("CLOCK_INVALID", std::move(spd_err));
     }
     return TapeHeaderCheckResult::pass();
 }
@@ -653,12 +700,28 @@ std::vector<ObligationByteRange> extractCutPublicRanges(const ProbedCutDescripto
     return out;
 }
 
+bool isOperationalObligationError(const std::string& code) noexcept {
+    return code == "CLOCK_INVALID" ||
+           code == "INPUT_AFTER_FINISH" ||
+           code == "TAPE_DAMAGED" ||
+           code == "INVALID_TAPE_HEADER" ||
+           code == "ABI_VERSION_MISMATCH" ||
+           code == "CONFIG_HASH_MISMATCH" ||
+           code == "DATAPACK_HASH_MISMATCH" ||
+           code == "GAME_ID_MISMATCH" ||
+           code == "TICK_HZ_MISMATCH" ||
+           code == "NONZERO_BASE_TICK_UNSUPPORTED";
+}
+
 bool extractTickEventsAndSpeed(const std::map<uint64_t, std::vector<AeInputEventV3>>& by_tick,
                                uint32_t tick,
                                AeHostSpeedV3& io_speed,
-                               std::vector<AeInputEventV3>& out_events,
-                               std::string& out_error) {
-    out_events.clear();
+                               std::vector<AeInputEventV3>& out_paused_events,
+                               std::vector<AeInputEventV3>& out_live_events,
+                               std::string& out_error,
+                               std::string& out_error_code) {
+    out_paused_events.clear();
+    out_live_events.clear();
     const auto it = by_tick.find(static_cast<uint64_t>(tick));
     if (it == by_tick.end()) return true;
     for (const auto& ev : it->second) {
@@ -667,6 +730,7 @@ bool extractTickEventsAndSpeed(const std::map<uint64_t, std::vector<AeInputEvent
                 AeHostSpeedV3 decoded{};
                 const auto derr = ae::core::decodeTapeSpeedEventV3(ev, decoded);
                 if (!derr.ok) {
+                    out_error_code = derr.code.empty() ? "CLOCK_INVALID" : derr.code;
                     out_error = "invalid speed event at tick " + std::to_string(tick) + ": " + derr.formatted();
                     return false;
                 }
@@ -674,7 +738,60 @@ bool extractTickEventsAndSpeed(const std::map<uint64_t, std::vector<AeInputEvent
             }
             continue;
         }
-        out_events.push_back(ev);
+        if ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u) {
+            out_paused_events.push_back(ev);
+        } else {
+            out_live_events.push_back(ev);
+        }
+    }
+    return true;
+}
+
+bool hasExecutableInputAfterTick(const std::map<uint64_t, std::vector<AeInputEventV3>>& by_tick,
+                                 uint64_t finished_tick,
+                                 uint64_t& out_bad_tick) {
+    for (auto it = by_tick.upper_bound(finished_tick); it != by_tick.end(); ++it) {
+        for (const auto& ev : it->second) {
+            const bool is_host_speed =
+                (ev.source == ae::core::kTapeSourceHostControl &&
+                 ev.action == ae::core::kTapeHostActionSpeed);
+            if (!is_host_speed) {
+                out_bad_tick = it->first;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool applyPausedEventsForTick(const GamePlugin& plugin,
+                              void* state_buf,
+                              const std::vector<AeInputEventV3>& paused_evs,
+                              const std::vector<uint8_t>& payload_bytes,
+                              PausedCommandQueue& pq,
+                              std::string& out_error,
+                              std::string& out_error_code) {
+    for (const auto& pev : paused_evs) {
+        const uint8_t* pl = nullptr;
+        if (pev.payload_len > 0u) {
+            const uint64_t end =
+                static_cast<uint64_t>(pev.payload_offset) + static_cast<uint64_t>(pev.payload_len);
+            if (end > static_cast<uint64_t>(payload_bytes.size())) {
+                out_error_code = "TAPE_DAMAGED";
+                out_error = "paused event payload slice out of bounds";
+                return false;
+            }
+            pl = payload_bytes.data() + pev.payload_offset;
+        }
+        AeInputEventV3 clean = pev;
+        clean.flags &= ~ae::core::kTapeFlagWhilePaused;
+        AeCommandResultV3 cres{};
+        const int prc = plugin.submitPausedCommand(state_buf, clean, pl, pev.payload_len, pq, &cres);
+        if (prc != AE_V3_OK && cres.status != AE_CMD_REJECTED) {
+            out_error_code = "RULES_FAILED";
+            out_error = "submitPausedCommand failed rc=" + std::to_string(prc);
+            return false;
+        }
     }
     return true;
 }
@@ -686,7 +803,9 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
                                 const ObligationsRunOptions& opts,
                                 AlignedStateBuffer& out_state,
                                 AeStepSummaryV3& out_last_summary,
-                                std::string& out_error) {
+                                std::string& out_error,
+                                std::string& out_error_code) {
+    out_error_code.clear();
     out_state.resize(plugin.stateBytes(), plugin.stateAlign());
     const int crc = plugin.createV3(
         seed,
@@ -696,6 +815,7 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
         static_cast<uint32_t>(opts.data_pack_bytes.size()),
         out_state.data());
     if (crc != AE_V3_OK) {
+        out_error_code = "RULES_FAILED";
         out_error = "createV3 failed rc=" + std::to_string(crc);
         return false;
     }
@@ -707,20 +827,31 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
 
     AeHostSpeedV3 speed{};
     if (!initCanonicalTapeSpeed(history.header, speed, out_error)) {
+        out_error_code = "CLOCK_INVALID";
         plugin.destroyV3(out_state.data());
         return false;
     }
     PausedCommandQueue pq;
     std::vector<AeCommandResultV3> cmd_res;
+    bool halted_paused   = false;
+    bool halted_finished = false;
 
     for (uint32_t t = 0u; t < ticks; ++t) {
-        std::vector<AeInputEventV3> evs;
-        if (!extractTickEventsAndSpeed(by_tick, t, speed, evs, out_error)) {
+        std::vector<AeInputEventV3> paused_evs;
+        std::vector<AeInputEventV3> live_evs;
+        if (!extractTickEventsAndSpeed(by_tick, t, speed, paused_evs, live_evs, out_error, out_error_code)) {
             plugin.destroyV3(out_state.data());
             return false;
         }
-        // Canonical 0/1 PAUSED semantics (canonical_timeline.cpp:702-714).
+        // Apply kTapeFlagWhilePaused commands BEFORE halting on 0/1 PAUSED (matches CanonicalTapeStepperV3).
+        if (!paused_evs.empty() &&
+            !applyPausedEventsForTick(plugin, out_state.data(), paused_evs, history.payload_bytes,
+                                      pq, out_error, out_error_code)) {
+            plugin.destroyV3(out_state.data());
+            return false;
+        }
         if (speed.speed_num == 0u) {
+            halted_paused               = true;
             out_last_summary.exec_state = AE_EXEC_PAUSED;
             out_last_summary.speed_num  = speed.speed_num;
             out_last_summary.speed_den  = speed.speed_den;
@@ -729,8 +860,8 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
         cmd_res.clear();
         const int src = plugin.stepWithPausedQueue(
             out_state.data(),
-            evs.empty() ? nullptr : evs.data(),
-            static_cast<uint32_t>(evs.size()),
+            live_evs.empty() ? nullptr : live_evs.data(),
+            static_cast<uint32_t>(live_evs.size()),
             history.payload_bytes.empty() ? nullptr : history.payload_bytes.data(),
             static_cast<uint32_t>(history.payload_bytes.size()),
             speed,
@@ -739,7 +870,44 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
             cmd_res);
         if (src != AE_V3_OK) {
             plugin.destroyV3(out_state.data());
+            out_error_code = "RULES_FAILED";
             out_error = "history stepV3 failed at tick " + std::to_string(t) + " rc=" + std::to_string(src);
+            return false;
+        }
+        if (out_last_summary.exec_state == AE_EXEC_FINISHED) {
+            halted_finished = true;
+            uint64_t bad_tick = 0ULL;
+            if (hasExecutableInputAfterTick(by_tick, t, bad_tick)) {
+                plugin.destroyV3(out_state.data());
+                out_error_code = "INPUT_AFTER_FINISH";
+                out_error = "Executable input at tick " + std::to_string(bad_tick) +
+                            " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                            std::to_string(out_last_summary.tick);
+                return false;
+            }
+            break;
+        }
+    }
+
+    // Apply trailing boundary events at tick == ticks (matches CanonicalTapeStepperV3::applyTrailingBoundary).
+    if (!halted_paused && !halted_finished &&
+        (history.header.tick_count == 0u || ticks == history.header.tick_count)) {
+        std::vector<AeInputEventV3> trail_paused;
+        std::vector<AeInputEventV3> trail_live;
+        if (!extractTickEventsAndSpeed(by_tick, ticks, speed, trail_paused, trail_live, out_error, out_error_code)) {
+            plugin.destroyV3(out_state.data());
+            return false;
+        }
+        if (!trail_live.empty()) {
+            plugin.destroyV3(out_state.data());
+            out_error_code = "TAPE_DAMAGED";
+            out_error = "Ordinary input event at terminal tick boundary " + std::to_string(ticks) + " cannot execute";
+            return false;
+        }
+        if (!trail_paused.empty() &&
+            !applyPausedEventsForTick(plugin, out_state.data(), trail_paused, history.payload_bytes,
+                                      pq, out_error, out_error_code)) {
+            plugin.destroyV3(out_state.data());
             return false;
         }
     }
@@ -757,8 +925,10 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
                                const std::vector<ObligationByteRange>& state_mask,
                                std::map<ProjectionChannelKind, std::vector<std::vector<uint8_t>>>& out_traces,
                                bool& out_applicable,
-                               std::string* out_error = nullptr) {
+                               std::string* out_error = nullptr,
+                               std::string* out_error_code = nullptr) {
     out_applicable = true;
+    if (out_error_code) out_error_code->clear();
     AlignedStateBuffer state(checkpoint_state.size(), checkpoint_state.alignment());
     AlignedStateBuffer prev(checkpoint_state.size(), checkpoint_state.alignment());
     std::memcpy(state.data(), checkpoint_state.data(), checkpoint_state.size());
@@ -775,10 +945,31 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
         by_tick[ev.tick].push_back(ev);
     }
 
+    if (checkpoint_summary.exec_state == AE_EXEC_FINISHED) {
+        for (const auto& kv : by_tick) {
+            for (const auto& ev : kv.second) {
+                const bool is_host_speed =
+                    (ev.source == ae::core::kTapeSourceHostControl &&
+                     ev.action == ae::core::kTapeHostActionSpeed);
+                if (!is_host_speed) {
+                    out_applicable = false;
+                    if (out_error_code) *out_error_code = "INPUT_AFTER_FINISH";
+                    if (out_error) {
+                        *out_error = "Follow-up executable input at tick " + std::to_string(kv.first) +
+                                     " after checkpoint reached AE_EXEC_FINISHED";
+                    }
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     AeHostSpeedV3 speed{};
     std::string spd_err;
     if (!initCanonicalTapeSpeed(follow_tape.header, speed, spd_err)) {
         out_applicable = false;
+        if (out_error_code) *out_error_code = "CLOCK_INVALID";
         if (out_error) *out_error = spd_err;
         return false;
     }
@@ -788,13 +979,23 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
     const uint64_t spt          = plugin.samplesPerTick();
 
     for (uint32_t t = 0u; t < horizon_ticks; ++t) {
-        std::vector<AeInputEventV3> evs;
-        if (!extractTickEventsAndSpeed(by_tick, t, speed, evs, spd_err)) {
+        std::vector<AeInputEventV3> paused_evs;
+        std::vector<AeInputEventV3> live_evs;
+        std::string err_code;
+        if (!extractTickEventsAndSpeed(by_tick, t, speed, paused_evs, live_evs, spd_err, err_code)) {
             out_applicable = false;
+            if (out_error_code) *out_error_code = err_code;
             if (out_error) *out_error = spd_err;
             return false;
         }
-        // Canonical 0/1 PAUSED semantics (canonical_timeline.cpp:702-714).
+        if (!paused_evs.empty() &&
+            !applyPausedEventsForTick(plugin, state.data(), paused_evs, follow_tape.payload_bytes,
+                                      pq, spd_err, err_code)) {
+            out_applicable = false;
+            if (out_error_code) *out_error_code = err_code;
+            if (out_error) *out_error = spd_err;
+            return false;
+        }
         if (speed.speed_num == 0u) {
             break;
         }
@@ -803,8 +1004,8 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
         cmd_res.clear();
         const int rc = plugin.stepWithPausedQueue(
             state.data(),
-            evs.empty() ? nullptr : evs.data(),
-            static_cast<uint32_t>(evs.size()),
+            live_evs.empty() ? nullptr : live_evs.data(),
+            static_cast<uint32_t>(live_evs.size()),
             follow_tape.payload_bytes.empty() ? nullptr : follow_tape.payload_bytes.data(),
             static_cast<uint32_t>(follow_tape.payload_bytes.size()),
             speed,
@@ -813,6 +1014,7 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
             cmd_res);
         if (rc != AE_V3_OK || summary.exec_state == AE_EXEC_ERROR) {
             out_applicable = false;
+            if (out_error_code) *out_error_code = "RULES_FAILED";
             if (out_error) {
                 *out_error = "follow-up stepV3 failed at tick " + std::to_string(t) +
                              " rc=" + std::to_string(rc) +
@@ -828,6 +1030,20 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
         captureTickChannels(plugin, state, prev, &summary,
                             base_samples + static_cast<uint64_t>(t) * spt,
                             channels, state_mask, out_traces);
+        if (summary.exec_state == AE_EXEC_FINISHED) {
+            uint64_t bad_tick = 0ULL;
+            if (hasExecutableInputAfterTick(by_tick, t, bad_tick)) {
+                out_applicable = false;
+                if (out_error_code) *out_error_code = "INPUT_AFTER_FINISH";
+                if (out_error) {
+                    *out_error = "Executable follow-up input at tick " + std::to_string(bad_tick) +
+                                 " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                                 std::to_string(summary.tick);
+                }
+                return false;
+            }
+            break;
+        }
     }
     return true;
 }
@@ -1458,6 +1674,24 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
     std::vector<CanonicalPairObservation> observations;
     observations.reserve(pairs.size());
 
+    auto makeOperationalErr = [&](const std::string& pid, const std::string& code, const std::string& msg) {
+        ObligationsVerifyResult err{};
+        err.ok                = false;
+        err.four_run_mode     = four_run;
+        err.error_code        = code;
+        err.error_message     = msg;
+        err.total_pairs       = 1ULL;
+        err.unreachable_count = 1ULL;
+        PairVerificationResult rep{};
+        rep.pair_id            = pid;
+        rep.verdict            = ObligationVerdict::Unreachable;
+        rep.four_run_mode      = four_run;
+        rep.reachable          = false;
+        rep.unreachable_reason = msg;
+        err.pairs.push_back(std::move(rep));
+        return err;
+    };
+
     for (const auto& pair : pairs) {
         CanonicalPairObservation obs{};
         obs.pair_id       = pair.pair_id;
@@ -1473,13 +1707,15 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         uint32_t hist_ticks = pair.history_ticks;
         if (hist_ticks == 0u) {
             hist_ticks = std::max(pair.history_a.header.tick_count, pair.history_b.header.tick_count);
-            for (const auto& ev : pair.history_a.events) {
-                if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
+            if (hist_ticks == 0u) {
+                for (const auto& ev : pair.history_a.events) {
+                    if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
+                }
+                for (const auto& ev : pair.history_b.events) {
+                    if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
+                }
+                if (hist_ticks == 0u) hist_ticks = 1u;
             }
-            for (const auto& ev : pair.history_b.events) {
-                if (ev.tick + 1ULL > hist_ticks) hist_ticks = static_cast<uint32_t>(ev.tick + 1ULL);
-            }
-            if (hist_ticks == 0u) hist_ticks = 1u;
         }
 
         const uint64_t seed_a = pair.override_seed ? pair.seed : pair.history_a.header.seed;
@@ -1491,11 +1727,23 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         AeStepSummaryV3    new_sum_a{}, new_sum_b{};
 
         std::string err_msg;
+        std::string err_code;
         if (four_run) {
-            if (!executeHistoryToCheckpoint(*old_plugin, pair.history_a, seed_a, hist_ticks, opts,
-                                            old_state_a, old_sum_a, err_msg) ||
-                !executeHistoryToCheckpoint(*old_plugin, pair.history_b, seed_b, hist_ticks, opts,
-                                            old_state_b, old_sum_b, err_msg)) {
+            const bool ha_ok = executeHistoryToCheckpoint(*old_plugin, pair.history_a, seed_a, hist_ticks, opts,
+                                                          old_state_a, old_sum_a, err_msg, err_code);
+            bool hb_ok = false;
+            if (ha_ok) {
+                hb_ok = executeHistoryToCheckpoint(*old_plugin, pair.history_b, seed_b, hist_ticks, opts,
+                                                   old_state_b, old_sum_b, err_msg, err_code);
+                if (!hb_ok) {
+                    old_plugin->destroyV3(old_state_a.data());
+                }
+            }
+            if (!ha_ok || !hb_ok) {
+                if (isOperationalObligationError(err_code)) {
+                    return makeOperationalErr(pair.pair_id, err_code,
+                                              "pair '" + pair.pair_id + "': old_plugin " + err_msg);
+                }
                 obs.reachable          = false;
                 obs.unreachable_reason = "old_plugin " + err_msg;
                 observations.push_back(std::move(obs));
@@ -1560,10 +1808,21 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
             new_sum_a = old_sum_a;
             new_sum_b = old_sum_b;
         } else {
-            if (!executeHistoryToCheckpoint(new_plugin, pair.history_a, seed_a, hist_ticks, opts,
-                                            new_state_a, new_sum_a, err_msg) ||
-                !executeHistoryToCheckpoint(new_plugin, pair.history_b, seed_b, hist_ticks, opts,
-                                            new_state_b, new_sum_b, err_msg)) {
+            const bool ha_ok = executeHistoryToCheckpoint(new_plugin, pair.history_a, seed_a, hist_ticks, opts,
+                                                          new_state_a, new_sum_a, err_msg, err_code);
+            bool hb_ok = false;
+            if (ha_ok) {
+                hb_ok = executeHistoryToCheckpoint(new_plugin, pair.history_b, seed_b, hist_ticks, opts,
+                                                   new_state_b, new_sum_b, err_msg, err_code);
+                if (!hb_ok) {
+                    new_plugin.destroyV3(new_state_a.data());
+                }
+            }
+            if (!ha_ok || !hb_ok) {
+                if (isOperationalObligationError(err_code)) {
+                    return makeOperationalErr(pair.pair_id, err_code,
+                                              "pair '" + pair.pair_id + "': new_plugin " + err_msg);
+                }
                 obs.reachable          = false;
                 obs.unreachable_reason = "new_plugin " + err_msg;
                 observations.push_back(std::move(obs));
@@ -1595,12 +1854,13 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
             }
             bool app_a = true, app_b = true;
             std::string keep_err_a, keep_err_b;
+            std::string keep_code_a, keep_code_b;
             const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
-                                                        kch, kmask, obs.keep_a, app_a, &keep_err_a);
+                                                        kch, kmask, obs.keep_a, app_a, &keep_err_a, &keep_code_a);
             const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
-                                                        kch, kmask, obs.keep_b, app_b, &keep_err_b);
+                                                        kch, kmask, obs.keep_b, app_b, &keep_err_b, &keep_code_b);
             if (!ok_a || !ok_b) {
                 if (four_run) {
                     old_plugin->destroyV3(old_state_a.data());
@@ -1608,6 +1868,15 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
                 }
                 new_plugin.destroyV3(new_state_a.data());
                 new_plugin.destroyV3(new_state_b.data());
+                const std::string op_code = !ok_a && isOperationalObligationError(keep_code_a)
+                    ? keep_code_a
+                    : (!ok_b && isOperationalObligationError(keep_code_b) ? keep_code_b : std::string());
+                if (!op_code.empty()) {
+                    return makeOperationalErr(
+                        pair.pair_id, op_code,
+                        "pair '" + pair.pair_id + "': keep " +
+                            (!ok_a && isOperationalObligationError(keep_code_a) ? keep_err_a : keep_err_b));
+                }
                 obs.reachable          = false;
                 obs.unreachable_reason = "keep execution failed (" +
                     (!ok_a ? ("branch_a: " + keep_err_a) : std::string()) +
@@ -1649,24 +1918,56 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
 
                 CanonicalPairObservation::PolicyTrace new_pt{};
                 bool app_a = true, app_b = true;
+                std::string perr_a, perr_b, pcode_a, pcode_b;
                 const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
                                                             pol.tape, horizon, false,
-                                                            sch, smask, new_pt.trace_a, app_a);
+                                                            sch, smask, new_pt.trace_a, app_a, &perr_a, &pcode_a);
                 const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
                                                             pol.tape, horizon, false,
-                                                            sch, smask, new_pt.trace_b, app_b);
+                                                            sch, smask, new_pt.trace_b, app_b, &perr_b, &pcode_b);
+                const std::string op_code_new = !ok_a && isOperationalObligationError(pcode_a)
+                    ? pcode_a
+                    : (!ok_b && isOperationalObligationError(pcode_b) ? pcode_b : std::string());
+                if (!op_code_new.empty()) {
+                    if (four_run) {
+                        old_plugin->destroyV3(old_state_a.data());
+                        old_plugin->destroyV3(old_state_b.data());
+                    }
+                    new_plugin.destroyV3(new_state_a.data());
+                    new_plugin.destroyV3(new_state_b.data());
+                    return makeOperationalErr(
+                        pair.pair_id, op_code_new,
+                        "pair '" + pair.pair_id + "' policy '" + pid + "': " +
+                            (!ok_a && isOperationalObligationError(pcode_a) ? perr_a : perr_b));
+                }
                 new_pt.applicable = ok_a && ok_b && app_a && app_b;
                 obs.new_policy_traces[pid] = std::move(new_pt);
 
                 if (four_run) {
                     CanonicalPairObservation::PolicyTrace old_pt{};
                     bool oapp_a = true, oapp_b = true;
+                    std::string oerr_a, oerr_b, ocode_a, ocode_b;
                     const bool ook_a = runFollowUpFromCheckpoint(*old_plugin, old_state_a, old_sum_a,
                                                                  pol.tape, horizon, false,
-                                                                 sch, smask, old_pt.trace_a, oapp_a);
+                                                                 sch, smask, old_pt.trace_a, oapp_a, &oerr_a, &ocode_a);
                     const bool ook_b = runFollowUpFromCheckpoint(*old_plugin, old_state_b, old_sum_b,
                                                                  pol.tape, horizon, false,
-                                                                 sch, smask, old_pt.trace_b, oapp_b);
+                                                                 sch, smask, old_pt.trace_b, oapp_b, &oerr_b, &ocode_b);
+                    const std::string op_code_old = !ook_a && isOperationalObligationError(ocode_a)
+                        ? ocode_a
+                        : (!ook_b && isOperationalObligationError(ocode_b) ? ocode_b : std::string());
+                    if (!op_code_old.empty()) {
+                        old_plugin->destroyV3(old_state_a.data());
+                        old_plugin->destroyV3(old_state_b.data());
+                        new_plugin.destroyV3(new_state_a.data());
+                        new_plugin.destroyV3(new_state_b.data());
+                        ObligationsVerifyResult err{};
+                        err.ok            = false;
+                        err.error_code    = op_code_old;
+                        err.error_message = "pair '" + pair.pair_id + "' policy '" + pid + "': " +
+                                            (!ook_a && isOperationalObligationError(ocode_a) ? oerr_a : oerr_b);
+                        return err;
+                    }
                     old_pt.applicable = ook_a && ook_b && oapp_a && oapp_b;
                     obs.old_policy_traces[pid] = std::move(old_pt);
                 }

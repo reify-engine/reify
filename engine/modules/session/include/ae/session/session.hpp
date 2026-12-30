@@ -152,7 +152,8 @@ struct SaveV3 {
     uint64_t                      tick              = 0;
     int32_t                       elapsed_ms        = 0;
     uint64_t                      state_hash_64     = 0;
-    uint64_t                      payload_xxh3_64   = 0;
+    uint64_t                      payload_xxh3_64              = 0;
+    uint64_t                      host_checkpoint_binding_hash = 0;
     std::vector<uint8_t>          payload;
 
     std::vector<uint8_t> encode() const;     // Canonical "LSS2"
@@ -169,17 +170,20 @@ struct PendingPausedCommandV3 {
 
 // Companion host-state checkpoint combining a canonical LSS2 SaveV3 with any unconsumed
 // paused commands queued outside plugin state bytes. Always persists both the LSS2 file and
-// its tick/hash-bound `.aehc` companion atomically (companion written before LSS2) so empty
-// queues round-trip cleanly and missing, truncated, or stale companions fail closed.
+// its digest-bound `.hostcp` companion serialized under a per-path lock (companion written
+// before LSS2, with the 64-bit companion digest bound into LSS2) so empty queues round-trip
+// cleanly and missing, truncated, stale, or mismatched companions fail closed.
 struct HostCheckpointV3 {
     SaveV3                              save;
     std::vector<PendingPausedCommandV3> pending_paused;
+    uint32_t                            exec_state = AE_EXEC_RUNNING;
 
     std::vector<uint8_t>                       encodePendingQueue() const;
     static std::vector<PendingPausedCommandV3> parsePendingQueue(const uint8_t* data, size_t len,
                                                                  uint64_t expectedTick,
                                                                  uint64_t expectedStateHash,
-                                                                 const std::string& label = "<memory>");
+                                                                 const std::string& label = "<memory>",
+                                                                 uint32_t* outExecState = nullptr);
     static std::string                         defaultCompanionPath(const std::string& lss2Path);
     void                                       write(const std::string& lss2Path,
                                                      const std::string& companionPath = {}) const;
@@ -360,10 +364,14 @@ struct CommittedStepV3 {
 };
 
 struct CommittedFrameSnapshotV3 {
-    uint64_t                    generation      = 0;
-    uint64_t                    committed_tick  = 0;
-    int32_t                     elapsed_ms      = 0;
-    uint64_t                    state_hash_64   = 0;
+    uint64_t                    generation           = 0;
+    uint64_t                    committed_tick       = 0;
+    int32_t                     elapsed_ms           = 0;
+    uint64_t                    state_hash_64        = 0;
+    uint64_t                    seed                 = 0;
+    uint64_t                    config_xxh3_64       = 0;
+    uint64_t                    data_pack_xxh3_64    = 0;
+    size_t                      pending_paused_count = 0;
     int64_t                     commit_wall_ns  = 0;    // Monotonic steady_clock commit timestamp (presentation only)
     int64_t                     tick_period_ns  = 0;    // Base simulation tick period in nanoseconds
     bool                        prev_is_rebased = true; // True when prev_state == curr_state (init, restore, hotReload, or headless in-place)
@@ -516,7 +524,14 @@ private:
     void   captureSaveBytes(const void* statePtr, std::vector<uint8_t>& outBytes) const;
     SaveV3 captureSaveUnchecked() const;
     void   ensureNotPoisoned(const char* op) const;
+    void   ensureNotFinished(const char* op) const;
     void   publishCommittedSnapshot();
+    SaveLoadResult loadSaveAtomicImpl(const uint8_t* rawBytes,
+                                      size_t rawLen,
+                                      const std::string& label,
+                                      const SaveLoadOptions& opts,
+                                      const std::vector<PendingPausedCommandV3>* pendingPaused,
+                                      uint32_t restoredExecState);
 
     std::shared_ptr<PluginV3>      plugin_;
     uint64_t                       seed_ = 0;
@@ -784,6 +799,7 @@ private:
     Phase                                   phase_ = Phase::Ready;
     std::string                             failure_;
     bool                                    stopping_ = false;
+    bool                                    finishedCommitted_ = false;
     bool                                    stepInProgress_ = false;
     bool                                    pauseTransitioning_ = false;
     bool                                    hotReloading_ = false;
@@ -834,6 +850,7 @@ struct StreamingReplayResultV3 {
     uint64_t                       ticksExecuted = 0;
     uint64_t                       finalStateHash = 0;
     bool                           paused = false;
+    bool                           finished = false;
     AeStepSummaryV3                lastSummary{};
     AeHostSpeedV3                  finalSpeed{};
     std::string                    stateChainSha256;
@@ -945,6 +962,8 @@ struct SaveWalReplayOptions {
     bool            allow_unconsumed_paused_queue = false;
     bool            has_tick_limit                = false;
     uint64_t        tick_limit                    = 0u;
+    bool            has_speed_override            = false;
+    AeHostSpeedV3   speed_override                = ae_host_speed_v3_make(1u, 1u);
 };
 
 struct SaveWalReplayResult {

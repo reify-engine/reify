@@ -546,11 +546,14 @@ struct CanonicalTapeStepperV3::Impl {
         if (ownsPrev && prevState) {
             ae_v2_free_state(prevState);
         }
-        state     = nullptr;
-        prevState = nullptr;
-        ownsState = false;
-        ownsPrev  = false;
-        created   = false;
+        state          = nullptr;
+        prevState      = nullptr;
+        ownsState      = false;
+        ownsPrev       = false;
+        created        = false;
+        trailingDone   = false;
+        haltedPaused   = false;
+        haltedFinished = false;
     }
 
     CanonicalError applyPausedEvent(const AeInputEventV3& ev,
@@ -695,10 +698,11 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     impl_->dataPackHash = dpHash;
     impl_->tapeTicks    = static_cast<uint32_t>(plan.delta_ticks);
     impl_->plannedTicks = static_cast<uint32_t>(plan.planned_ticks);
-    impl_->nextTick     = 0u;
-    impl_->trailingDone = false;
-    impl_->haltedPaused = false;
-    impl_->payloadBytes = tape.payload_bytes;
+    impl_->nextTick       = 0u;
+    impl_->trailingDone   = false;
+    impl_->haltedPaused   = false;
+    impl_->haltedFinished = false;
+    impl_->payloadBytes   = tape.payload_bytes;
     impl_->payloadSize  = tape.payload_size;
     impl_->curSpeed     = plan.initial_speed;
     impl_->pausedQueue.clear();
@@ -1117,6 +1121,7 @@ uint64_t CanonicalTapeStepperV3::finalStateHash() const noexcept { return impl_-
 AeHostSpeedV3 CanonicalTapeStepperV3::currentSpeed() const noexcept { return impl_->curSpeed; }
 bool CanonicalTapeStepperV3::haltedWhilePaused() const noexcept { return impl_->haltedPaused; }
 bool CanonicalTapeStepperV3::haltedFinished() const noexcept { return impl_->haltedFinished; }
+size_t CanonicalTapeStepperV3::pendingPausedCount() const noexcept { return impl_->pausedQueue.size(); }
 const AeStepSummaryV3& CanonicalTapeStepperV3::lastSummary() const noexcept { return impl_->lastSummary; }
 const RationalClockInfo& CanonicalTapeStepperV3::clockInfo() const noexcept { return impl_->clock; }
 const void* CanonicalTapeStepperV3::state() const noexcept { return impl_->state; }

@@ -121,14 +121,16 @@ void writeFile(const fs::path& p, const std::string& s) {
     f.write(s.data(), static_cast<std::streamsize>(s.size()));
 }
 
-void writeSimpleTape(const fs::path& p, uint64_t seed, uint32_t ticks, const std::vector<AeInputEventV3>& evs) {
+void writeSimpleTape(const fs::path& p, uint64_t seed, uint32_t ticks,
+                     const std::vector<AeInputEventV3>& evs, uint64_t configHash = 0ULL) {
     ae::session::TapeV3 tape{};
     std::memcpy(tape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
-    tape.header.version     = AE_INPUT_TAPE_V3_VERSION;
-    tape.header.tick_hz     = 60u;
-    tape.header.seed        = seed;
-    tape.header.layout_hash = ae_abi_v3_compute_layout_hash();
-    tape.header.tick_count  = ticks;
+    tape.header.version        = AE_INPUT_TAPE_V3_VERSION;
+    tape.header.tick_hz        = 60u;
+    tape.header.seed           = seed;
+    tape.header.layout_hash    = ae_abi_v3_compute_layout_hash();
+    tape.header.config_xxh3_64 = configHash;
+    tape.header.tick_count     = ticks;
     tape.header.event_count = static_cast<uint32_t>(evs.size());
     tape.header.speed_num   = 1u;
     tape.header.speed_den   = 1u;
@@ -482,8 +484,9 @@ int main(int argc, char** argv) {
         writeFile(truncCfg, "trunc");
         const fs::path tA = tmpDir / "tA.aei3";
         const fs::path tB = tmpDir / "tB.aei3";
-        writeSimpleTape(tA, 7ULL, 4u, {});
-        writeSimpleTape(tB, 8ULL, 4u, {});
+        const uint64_t truncCfgHash = ae::core::xxh3_64("trunc", 5u, 0ULL);
+        writeSimpleTape(tA, 7ULL, 4u, {}, truncCfgHash);
+        writeSimpleTape(tB, 8ULL, 4u, {}, truncCfgHash);
         const auto r23 = runCmd({
             reifyExe, "obligations", "--game", probeSo,
             "--config", truncCfg.string(),

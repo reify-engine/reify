@@ -209,10 +209,23 @@ RollbackError RollbackTimeline::reset(const void* initial_state,
     if (!initialized_ || !step_fn_) {
         return RollbackError::NotInitialized;
     }
+    const bool preserve_seeds =
+        (base_tick > 0u) && (base_tick == confirmed_tick_ || base_tick == current_tick_);
+    std::array<PeerInput, kMaxRollbackPeers> carried_seeds{};
+    if (preserve_seeds) {
+        for (u32 p = 0u; p < config_.peer_count; ++p) {
+            bool was_actual = false;
+            carried_seeds[p] = resolveInputForTick(p, base_tick - 1u, was_actual);
+        }
+    }
     RollbackConfig cfg = config_;
     cfg.base_tick      = base_tick;
     RollbackCheckedStepFn saved_fn = step_fn_;
-    return initChecked(initial_state, state_bytes, cfg, std::move(saved_fn), base_tick);
+    const RollbackError err = initChecked(initial_state, state_bytes, cfg, std::move(saved_fn), base_tick);
+    if (err == RollbackError::Ok && preserve_seeds) {
+        last_confirmed_inputs_ = carried_seeds;
+    }
+    return err;
 }
 
 PeerInput RollbackTimeline::resolveInputForTick(u32 peer_id, u64 tick, bool& out_was_actual) const {

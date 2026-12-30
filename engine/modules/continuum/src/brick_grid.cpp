@@ -335,6 +335,9 @@ u64 BrickGrid::topology_hash() const noexcept {
         const BrickMeta& bm = meta_[slot];
         h.mix_u64(bm.morton);
         h.mix_u32(bm.state);
+        h.mix_u32(bm.idle_ticks);
+        h.mix_u32(bm.wake_pending);
+        h.mix_u32(bm.forced_active);
         // Include canonical 6-face neighbor connectivity (Morton coords, slot-index independent)
         // so periodic/seam boundary conditions are strictly distinguished in state_hash.
         for (u32 f = 0u; f < 6u; ++f) {

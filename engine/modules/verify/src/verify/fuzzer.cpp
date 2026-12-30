@@ -439,7 +439,8 @@ FuzzSummary runFuzzer(const GamePlugin& plugin, const FuzzOptions& opts) {
 
         const ae::core::CanonicalTapeResultV3 gres = gstepper.finishResult();
         const uint32_t actualTicks = static_cast<uint32_t>(gres.ticks_executed);
-        res.golden_expected_ticks     = gstepper.haltedWhilePaused() ? actualTicks : plannedTicks;
+        res.golden_expected_ticks =
+            (gstepper.haltedWhilePaused() || gstepper.haltedFinished()) ? actualTicks : plannedTicks;
         res.golden_final_state_hash   = gres.final_state_hash;
         res.golden_state_chain_sha256 = gres.state_chain_sha256;
 

@@ -1054,17 +1054,18 @@ bool populateRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
     return true;
 }
 
-void registerFallbackMeshesAndPalette(ae::gfx::T1Renderer& renderer,
+bool registerFallbackMeshesAndPalette(ae::gfx::T1Renderer& renderer,
                                       const CapturedFrameCommandsV3& frame_a,
-                                      const CapturedFrameCommandsV3& frame_b) {
+                                      const CapturedFrameCommandsV3& frame_b,
+                                      std::string& out_err) {
     uint32_t max_mesh = 0u;
     uint32_t max_mat  = 0u;
     auto scan = [&](const CapturedFrameCommandsV3& f) {
         for (const auto& inst : f.instances) {
-            if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id < 512u && inst.mesh_id > max_mesh) {
+            if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id > max_mesh) {
                 max_mesh = inst.mesh_id;
             }
-            if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id < 512u && inst.material_id > max_mat) {
+            if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id > max_mat) {
                 max_mat = inst.material_id;
             }
         }
@@ -1076,8 +1077,14 @@ void registerFallbackMeshesAndPalette(ae::gfx::T1Renderer& renderer,
     std::vector<uint32_t> indices;
     (void)buildProceduralReifyMesh("unit_cube", {1.0f, 1.0f, 1.0f}, 1.0f, 0u, verts, indices);
     while (renderer.mesh_count() <= max_mesh) {
-        (void)renderer.register_static_mesh(verts.data(), static_cast<uint32_t>(verts.size()),
-                                            indices.data(), static_cast<uint32_t>(indices.size()));
+        const uint32_t reg = renderer.register_static_mesh(
+            verts.data(), static_cast<uint32_t>(verts.size()),
+            indices.data(), static_cast<uint32_t>(indices.size()));
+        if (reg == ae::gfx::T1_INVALID_INDEX) {
+            out_err = "Fallback mesh_id " + std::to_string(max_mesh) +
+                      " exceeds T1Renderer mesh capacity (" + std::to_string(renderer.mesh_count()) + ")";
+            return false;
+        }
     }
 
     // Deterministic distinct PBR material palette for fallback unit-cube inspection
@@ -1102,8 +1109,13 @@ void registerFallbackMeshesAndPalette(ae::gfx::T1Renderer& renderer,
         m.pbr_factors[1]       = 0.42f;                            // roughness
         m.pbr_factors[2]       = 1.0f;
         m.pbr_factors[3]       = 1.0f;
-        (void)renderer.register_material(m);
+        if (renderer.register_material(m) == ae::gfx::T1_INVALID_INDEX) {
+            out_err = "Fallback material_id " + std::to_string(max_mat) +
+                      " exceeds T1Renderer material capacity (" + std::to_string(renderer.material_count()) + ")";
+            return false;
+        }
     }
+    return true;
 }
 #endif // AE_CLI_HAS_GFX_INSPECT
 
@@ -1252,17 +1264,18 @@ bool populateMetalRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
     return true;
 }
 
-void registerFallbackMeshesAndPaletteMetal(ae::gfx::T1MetalRenderer& renderer,
+bool registerFallbackMeshesAndPaletteMetal(ae::gfx::T1MetalRenderer& renderer,
                                            const CapturedFrameCommandsV3& frame_a,
-                                           const CapturedFrameCommandsV3& frame_b) {
+                                           const CapturedFrameCommandsV3& frame_b,
+                                           std::string& out_err) {
     uint32_t max_mesh = 0u;
     uint32_t max_mat  = 0u;
     auto scan = [&](const CapturedFrameCommandsV3& f) {
         for (const auto& inst : f.instances) {
-            if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id < 512u && inst.mesh_id > max_mesh) {
+            if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id > max_mesh) {
                 max_mesh = inst.mesh_id;
             }
-            if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id < 512u && inst.material_id > max_mat) {
+            if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id > max_mat) {
                 max_mat = inst.material_id;
             }
         }
@@ -1274,8 +1287,14 @@ void registerFallbackMeshesAndPaletteMetal(ae::gfx::T1MetalRenderer& renderer,
     std::vector<uint32_t> indices;
     (void)buildProceduralReifyMesh("unit_cube", {1.0f, 1.0f, 1.0f}, 1.0f, 0u, verts, indices);
     for (uint32_t mid = 0u; mid <= max_mesh; ++mid) {
-        (void)renderer.register_static_mesh(verts.data(), static_cast<uint32_t>(verts.size()),
-                                            indices.data(), static_cast<uint32_t>(indices.size()));
+        const uint32_t reg = renderer.register_static_mesh(
+            verts.data(), static_cast<uint32_t>(verts.size()),
+            indices.data(), static_cast<uint32_t>(indices.size()));
+        if (reg == ae::gfx::T1_INVALID_INDEX) {
+            out_err = "Fallback mesh_id " + std::to_string(max_mesh) +
+                      " exceeds T1MetalRenderer mesh capacity (" + std::to_string(mid) + ")";
+            return false;
+        }
     }
 
     static constexpr float kPalette[8][3] = {
@@ -1299,8 +1318,13 @@ void registerFallbackMeshesAndPaletteMetal(ae::gfx::T1MetalRenderer& renderer,
         m.pbr_factors[1]       = 0.42f;
         m.pbr_factors[2]       = 1.0f;
         m.pbr_factors[3]       = 1.0f;
-        (void)renderer.register_material(m);
+        if (renderer.register_material(m) == ae::gfx::T1_INVALID_INDEX) {
+            out_err = "Fallback material_id " + std::to_string(max_mat) +
+                      " exceeds T1MetalRenderer material capacity (" + std::to_string(renderer.material_count()) + ")";
+            return false;
+        }
     }
+    return true;
 }
 #endif // AE_CLI_HAS_METAL_GFX
 
@@ -1654,7 +1678,13 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
             has_manifest  = true;
             asset_binding = "MANIFEST_VERIFIED";
         } else {
-            registerFallbackMeshesAndPalette(renderer, diff_res.before_render_frame, diff_res.after_render_frame);
+            std::string fb_err;
+            if (!registerFallbackMeshesAndPalette(renderer, diff_res.before_render_frame, diff_res.after_render_frame, fb_err)) {
+                out.exit_code     = 2;
+                out.error_code    = "FALLBACK_ASSET_CAPACITY_EXCEEDED";
+                out.error_message = fb_err;
+                return out;
+            }
             asset_binding = "FALLBACK_UNIT_CUBE";
 #if defined(AE_CLI_HAS_RUNTIME)
             if (fallback_atlas_built) {
@@ -1950,7 +1980,13 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
             has_manifest  = true;
             asset_binding = "MANIFEST_VERIFIED";
         } else {
-            registerFallbackMeshesAndPaletteMetal(renderer, diff_res.before_render_frame, diff_res.after_render_frame);
+            std::string fb_err;
+            if (!registerFallbackMeshesAndPaletteMetal(renderer, diff_res.before_render_frame, diff_res.after_render_frame, fb_err)) {
+                out.exit_code     = 2;
+                out.error_code    = "FALLBACK_ASSET_CAPACITY_EXCEEDED";
+                out.error_message = fb_err;
+                return out;
+            }
             asset_binding = "FALLBACK_UNIT_CUBE";
 #if defined(AE_CLI_HAS_RUNTIME)
             if (fallback_atlas_built) {

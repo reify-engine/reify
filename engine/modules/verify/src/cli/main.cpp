@@ -636,6 +636,10 @@ bool resolveSaveWalTickMode(const ae::session::SaveV3& sv,
         outMode = ae::session::WalTickMode::Absolute;
         return true;
     }
+    if (!anyAtOrAfterBase && static_cast<uint64_t>(tp.header.tick_count) < baseTick) {
+        outMode = ae::session::WalTickMode::Relative;
+        return true;
+    }
     outErrCode = "TAPE_BASE_TICK_MISMATCH";
     outErrMsg  = "Tape has base_tick=0 (tick_count=" + std::to_string(tp.header.tick_count) +
                  ") which does not match resume save tick=" + std::to_string(baseTick);
@@ -1083,6 +1087,16 @@ int cmdRun(const ArgMap& args) {
     std::string prewrite_path = args.get("--write-prewrite");
 
     if (args.has("--sandbox")) {
+        if (!resume_save_path.empty()) {
+            Json err = Json::object();
+            err["status"]           = "error";
+            err["subcommand"]       = "run";
+            err["sandbox_isolated"] = true;
+            err["error_code"]       = "UNSUPPORTED_FLAG_COMBINATION";
+            err["reason"]           = "UNSUPPORTED_FLAG_COMBINATION: --resume-save is not supported with --sandbox";
+            std::cout << err.dump() << "\n";
+            return 2;
+        }
         if (mode == "pipe") {
             throw std::runtime_error("--sandbox is supported for --mode bot|replay");
         }
@@ -1180,7 +1194,12 @@ int cmdRun(const ArgMap& args) {
             }
         }
         ae::session::SaveWalReplayOptions walOpts{};
-        walOpts.tick_mode = resolvedMode;
+        walOpts.tick_mode                     = resolvedMode;
+        walOpts.has_tick_limit                = has_explicit_ticks;
+        walOpts.tick_limit                    = ticks;
+        walOpts.has_speed_override            = has_explicit_speed;
+        walOpts.speed_override                = host_speed;
+        walOpts.allow_unconsumed_paused_queue = true;
         const auto wres = ae::session::replaySaveWithWalFilesV3(
             sPlugin, resume_save_path, input_path, cfg_bytes, dp_bytes, walOpts, nullptr);
         if (!wres.ok) {
@@ -1323,6 +1342,7 @@ int cmdRun(const ArgMap& args) {
         AeContactEventV2 contacts[AE_ABI_MAX_CONTACTS]{};
         AeAudioEventV3 audio[AE_ABI_MAX_AUDIO_EVENTS]{};
         uint32_t executed = 0;
+        uint32_t last_pipe_exec_state = AE_EXEC_RUNNING;
 
         const bool is_paused_speed = (host_speed.paused_flag != 0u);
         const uint32_t effective_ticks = is_paused_speed ? 0u : ticks;
@@ -1428,6 +1448,10 @@ int cmdRun(const ArgMap& args) {
                 plugin.destroyV3(state_buf.data());
                 throw std::runtime_error("PIPE_WRITE_ERROR: failed writing observation at tick " + std::to_string(t));
             }
+            last_pipe_exec_state = sum.exec_state;
+            if (sum.exec_state == AE_EXEC_FINISHED) {
+                break;
+            }
         }
 
         if (!record_path.empty()) {
@@ -1447,6 +1471,11 @@ int cmdRun(const ArgMap& args) {
             rep["pipe_format"] = pipe_fmt;
             rep["obs_bytes"] = static_cast<int64_t>(sizeof(AePipeObservation));
             rep["ticks_executed"] = static_cast<int64_t>(executed);
+            const bool pipe_finished = (last_pipe_exec_state == AE_EXEC_FINISHED);
+            rep["finished"] = pipe_finished;
+            if (pipe_finished) {
+                rep["stopped_reason"] = "finished";
+            }
             auto sb = state_chain.finalBytes();
             auto hb = hud_chain.finalBytes();
             auto cb = contact_chain.finalBytes();
@@ -1468,7 +1497,10 @@ int cmdRun(const ArgMap& args) {
 
     Sha256 state_chain, hud_chain, contact_chain, audio_chain;
     std::vector<AeInputEventV3> recorded_v3;
+    std::vector<uint8_t> recorded_payload;
     std::vector<AeInputFrame> recorded_v1;
+    uint32_t recorded_init_speed_num = host_speed.speed_num;
+    uint32_t recorded_init_speed_den = host_speed.speed_den ? host_speed.speed_den : 1u;
     recorded_v3.reserve(ticks);
 
     const uint32_t samples_per_tick = static_cast<uint32_t>(plugin.samplesPerTick());
@@ -1639,16 +1671,49 @@ int cmdRun(const ArgMap& args) {
             last_sum.speed_num  = host_speed.speed_num;
             last_sum.speed_den  = host_speed.speed_den;
         }
-        recorded_v3 = replay_tape.events;
-        for (const auto& ev : recorded_v3) {
+        recorded_init_speed_num = tapeView.header.speed_num;
+        recorded_init_speed_den = tapeView.header.speed_den ? tapeView.header.speed_den : 1u;
+        const bool includeTerminalBoundary =
+            (!canonicalRes.finished && !canonicalRes.paused &&
+             ticks_advanced == replay_tape.header.tick_count);
+        recorded_v3.clear();
+        recorded_v1.clear();
+        recorded_payload.clear();
+        for (const auto& ev : replay_tape.events) {
+            if (ev.tick > ticks_advanced) continue;
+            if (ev.tick == ticks_advanced) {
+                const bool isHostSpeed =
+                    (ev.source == ae::core::kTapeSourceHostControl &&
+                     ev.action == ae::core::kTapeHostActionSpeed);
+                const bool isPausedCmd = ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u);
+                if (!includeTerminalBoundary) {
+                    if (!(canonicalRes.paused && (isHostSpeed || isPausedCmd))) {
+                        continue;
+                    }
+                } else if (!isHostSpeed && !isPausedCmd) {
+                    continue;
+                }
+            }
+            AeInputEventV3 outEv = ev;
+            if (ev.payload_len > 0u &&
+                static_cast<uint64_t>(ev.payload_offset) + ev.payload_len <= replay_tape.payload_bytes.size()) {
+                outEv.payload_offset = static_cast<uint32_t>(recorded_payload.size());
+                recorded_payload.insert(recorded_payload.end(),
+                                        replay_tape.payload_bytes.begin() + ev.payload_offset,
+                                        replay_tape.payload_bytes.begin() + ev.payload_offset + ev.payload_len);
+            } else {
+                outEv.payload_offset = 0u;
+                outEv.payload_len    = 0u;
+            }
+            recorded_v3.push_back(outEv);
             AeInputFrame f1{};
-            f1.tick       = static_cast<uint32_t>(ev.tick);
-            f1.move_x     = static_cast<int8_t>(std::clamp<int64_t>(ev.v[0], -127, 127));
-            f1.move_z     = static_cast<int8_t>(std::clamp<int64_t>(ev.v[1], -127, 127));
-            f1.buttons    = static_cast<uint16_t>(ev.flags & 0xFFFFu);
-            f1.cursor_x   = static_cast<int16_t>(std::clamp<int64_t>(ev.v[2], -32768, 32767));
-            f1.cursor_y   = static_cast<int16_t>(std::clamp<int64_t>(ev.v[3], -32768, 32767));
-            f1.action_arg = static_cast<uint16_t>(ev.action & 0xFFFFu);
+            f1.tick       = static_cast<uint32_t>(outEv.tick);
+            f1.move_x     = static_cast<int8_t>(std::clamp<int64_t>(outEv.v[0], -127, 127));
+            f1.move_z     = static_cast<int8_t>(std::clamp<int64_t>(outEv.v[1], -127, 127));
+            f1.buttons    = static_cast<uint16_t>(outEv.flags & 0xFFFFu);
+            f1.cursor_x   = static_cast<int16_t>(std::clamp<int64_t>(outEv.v[2], -32768, 32767));
+            f1.cursor_y   = static_cast<int16_t>(std::clamp<int64_t>(outEv.v[3], -32768, 32767));
+            f1.action_arg = static_cast<uint16_t>(outEv.action & 0xFFFFu);
             recorded_v1.push_back(f1);
         }
     } else {
@@ -1784,9 +1849,9 @@ int cmdRun(const ArgMap& args) {
         } else {
             writeInputTapeV3(record_path, seed, tick_hz, spec.game_id,
                              cfg_xxh3, dp_xxh3,
-                             (mode == "replay") ? replay_tape.header.speed_num : host_speed.speed_num,
-                             (mode == "replay") ? replay_tape.header.speed_den : host_speed.speed_den,
-                             ticks_advanced, recorded_v3, replay_tape.payload_bytes);
+                             recorded_init_speed_num,
+                             recorded_init_speed_den,
+                             ticks_advanced, recorded_v3, recorded_payload);
         }
     }
     if (!prewrite_path.empty()) writePrewriteF32(prewrite_path, sample_hz, master_f32);
@@ -5384,18 +5449,20 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         if (parsedBoth) {
             std::string mErrCode, mErrMsg;
             if (!resolveSaveWalTickMode(sv, tp, resolvedMode, mErrCode, mErrMsg)) {
-                return emitPlayError(mErrCode, mErrMsg, 1);
+                return emitPlayError(mErrCode, mErrMsg, 2);
             }
         }
         ae::session::SaveWalReplayOptions walOpts{};
-        walOpts.tick_mode      = resolvedMode;
-        walOpts.has_tick_limit = args.has("--ticks");
-        walOpts.tick_limit     = maxTicks;
+        walOpts.tick_mode          = resolvedMode;
+        walOpts.has_tick_limit     = args.has("--ticks");
+        walOpts.tick_limit         = maxTicks;
+        walOpts.has_speed_override = args.has("--speed");
+        walOpts.speed_override     = speed;
         const auto wres = ae::session::replaySaveWithWalFilesV3(
             plugin, resumeSavePath, replayPath, cfgBytes, dpBytes, walOpts, nullptr);
         if (!wres.ok) {
             return emitPlayError(wres.error_code.empty() ? "WAL_REPLAY_FAILED" : wres.error_code,
-                                 wres.message, 1);
+                                 wres.message, 2);
         }
         if (!saveOutPath.empty()) {
             writeSaveV3Atomic(wres.final_save, saveOutPath);
@@ -5553,6 +5620,15 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
         const ae::core::CanonicalTapeResultV3 cr = cstep.finishResult();
         if (!saveOutPath.empty()) {
+            if (cstep.pendingPausedCount() > 0u) {
+                renderSink.shutdown();
+                return emitPlayError(
+                    "SAVE_PENDING_QUEUE_NONEMPTY",
+                    "Cannot write standalone LSS2 save while " +
+                        std::to_string(cstep.pendingPausedCount()) +
+                        " unconsumed paused command(s) remain in host queue",
+                    2);
+            }
             uint32_t saveSz = 0u;
             const int qrc = plugin->api()->save_state(cstep.state(), nullptr, 0u, &saveSz);
             if ((qrc != AE_V3_OK && qrc != AE_V3_ERR_BUFFER_TOO_SMALL) || saveSz == 0u) {
@@ -5570,6 +5646,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             outSave.schema_version    = plugin->spec().state_schema_version;
             outSave.seed              = tape.header.seed;
             outSave.tick              = cr.ticks_executed;
+            outSave.elapsed_ms        = cr.last_summary.elapsed_ms;
             outSave.state_hash_64     = cr.final_state_hash;
             outSave.config_xxh3_64    = cr.config_hash;
             outSave.data_pack_xxh3_64 = cr.data_pack_hash;
@@ -5868,7 +5945,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             collectTickInjections(baseTick, tickEvs, tickPl);
             for (const auto& ev : tickEvs) {
                 AeInputEventV3 pev = ev;
-                pev.tick  = 0u;
+                pev.tick  = baseTick;
                 pev.flags |= ae::session::kFlagWhilePaused;
                 const uint8_t* plPtr = (ev.payload_len > 0u && ev.payload_offset + ev.payload_len <= tickPl.size())
                     ? (tickPl.data() + ev.payload_offset) : nullptr;
@@ -5878,15 +5955,17 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     if (cr.status == AE_CMD_ACCEPTED) ++acceptedCommands;
                     else ++rejectedCommands;
                 }
+                AeInputEventV3 te = pev;
+                te.tick = 0u;
                 if (plPtr && ev.payload_len > 0u) {
-                    pev.payload_offset = static_cast<uint32_t>(tapePayload.size());
-                    pev.payload_len    = ev.payload_len;
+                    te.payload_offset = static_cast<uint32_t>(tapePayload.size());
+                    te.payload_len    = ev.payload_len;
                     tapePayload.insert(tapePayload.end(), plPtr, plPtr + ev.payload_len);
                 } else {
-                    pev.payload_offset = 0u;
-                    pev.payload_len    = 0u;
+                    te.payload_offset = 0u;
+                    te.payload_len    = 0u;
                 }
-                tapeEvents.push_back(pev);
+                tapeEvents.push_back(te);
             }
             finalStateHash = stepper.lastCommitted().state_hash_64;
             {
@@ -5967,6 +6046,43 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 }
                 if (stepFinished) {
                     reachedFinished = true;
+                    uint64_t postFinishTick = 0ULL;
+                    bool hasPostFinishInput = false;
+                    for (const auto& ic : injectedCmds) {
+                        if (ic.tick > absTick) {
+                            postFinishTick = ic.tick;
+                            hasPostFinishInput = true;
+                            break;
+                        }
+                    }
+                    if (!hasPostFinishInput) {
+                        for (const auto& ik : injectedKeys) {
+                            if (ik.tick > absTick) {
+                                postFinishTick = ik.tick;
+                                hasPostFinishInput = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasPostFinishInput) {
+                        for (const auto& im : injectedMice) {
+                            if (im.tick > absTick) {
+                                postFinishTick = im.tick;
+                                hasPostFinishInput = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasPostFinishInput) {
+                        fakeDev.close();
+                        renderSink.shutdown();
+                        return emitPlayError(
+                            "INPUT_AFTER_FINISH",
+                            "Scheduled injected input at tick " + std::to_string(postFinishTick) +
+                                " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                                std::to_string(cs.summary.tick),
+                            2);
+                    }
                     break;
                 }
             }

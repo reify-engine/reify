@@ -323,6 +323,15 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
             }
             for (size_t i = 0u; i < take; ++i) {
                 const AeInputEventV3& ev = eventBuf[i];
+                if (ev.payload_len > 0u) {
+                    const uint64_t end =
+                        static_cast<uint64_t>(ev.payload_offset) + static_cast<uint64_t>(ev.payload_len);
+                    if (end > plTotalBytes) {
+                        throw SessionError("TAPE_DAMAGED",
+                                           "Event payload slice out of bounds: " + tapePath,
+                                           tapePath);
+                    }
+                }
                 if (ev.tick > maxAllowedTick) {
                     throw SessionError("TAPE_DAMAGED",
                                        "AEI3 event tick (" + std::to_string(ev.tick) +
@@ -638,6 +647,7 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
 
     uint32_t ticksExecuted = 0u;
     bool haltedPaused = false;
+    bool haltedFinished = false;
     bool trailingDone = false;
 
     accountPeak();
@@ -833,6 +843,61 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
 
         accountPeak();
         ++ticksExecuted;
+
+        // Enforce unified AE_EXEC_FINISHED terminal boundary identically to CanonicalTapeStepperV3
+        // and save+WAL replay: stop advancing at the finishing tick and fail closed if any
+        // non-host executable input remains at a strictly later tick.
+        if (sum.exec_state == AE_EXEC_FINISHED) {
+            haltedFinished = true;
+            trailingDone   = true;
+            if (sstats.eventsAreMonotonicByTick) {
+                while (ensureMonotonicChunk()) {
+                    const AeInputEventV3& rem = eventBuf[evChunkPos];
+                    ++evChunkPos;
+                    if (rem.tick <= t) continue;
+                    const bool isHostSpeed =
+                        (rem.source == kSourceHostControl && rem.action == kHostActionSpeed);
+                    if (!isHostSpeed) {
+                        throw SessionError(
+                            "INPUT_AFTER_FINISH",
+                            "Executable input at tick " + std::to_string(rem.tick) +
+                                " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                                std::to_string(sum.tick),
+                            tapePath);
+                    }
+                }
+            } else {
+                uint64_t remCnt = hdr.event_count;
+                uint64_t idx = 0u;
+                while (remCnt > 0u) {
+                    const size_t want = static_cast<size_t>(std::min<uint64_t>(evBufCap, remCnt));
+                    if (seekFile64(sf.f, evFileOffset + idx * sizeof(AeInputEventV3)) != 0 ||
+                        std::fread(eventBuf.data(), sizeof(AeInputEventV3), want, sf.f) != want) {
+                        throw SessionError("READ_FAILED",
+                                           "Failed scanning AEI3 events after finish: " + tapePath,
+                                           tapePath);
+                    }
+                    ++sstats.chunksRead;
+                    for (size_t i = 0u; i < want; ++i) {
+                        const AeInputEventV3& rem = eventBuf[i];
+                        if (rem.tick <= t) continue;
+                        const bool isHostSpeed =
+                            (rem.source == kSourceHostControl && rem.action == kHostActionSpeed);
+                        if (!isHostSpeed) {
+                            throw SessionError(
+                                "INPUT_AFTER_FINISH",
+                                "Executable input at tick " + std::to_string(rem.tick) +
+                                    " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                                    std::to_string(sum.tick),
+                                tapePath);
+                        }
+                    }
+                    idx += want;
+                    remCnt -= want;
+                }
+            }
+            break;
+        }
     }
 
     // Trailing boundary at tick == hdr.tick_count (exact parity with CanonicalTapeStepperV3::applyTrailingBoundary)
@@ -886,6 +951,7 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
     out.ticksExecuted        = ticksExecuted;
     out.finalStateHash       = finalStateHash;
     out.paused               = haltedPaused || (curSpeed.speed_num == 0u);
+    out.finished             = haltedFinished || (lastSummary.exec_state == AE_EXEC_FINISHED);
     out.lastSummary          = lastSummary;
     out.finalSpeed           = curSpeed;
     out.stateChainSha256     = stateChain.hexDigest();
