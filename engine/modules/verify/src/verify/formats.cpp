@@ -37,6 +37,49 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Pure IEEE-754 exact-rounded deterministic double sqrt seeded by ae::core::det_sqrt (zero libm calls).
+inline double detSqrtF64(double x) noexcept {
+    uint64_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint64_t abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_bits > 0x7FF0000000000000ULL) {
+        const uint64_t qnan = 0x7FF8000000000000ULL;
+        double out = 0.0;
+        std::memcpy(&out, &qnan, sizeof(out));
+        return out;
+    }
+    if ((bits & 0x8000000000000000ULL) != 0u || abs_bits == 0u) return 0.0;
+    if (abs_bits == 0x7FF0000000000000ULL) return x;
+    int64_t exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023;
+    if (exp == -1023) {
+        x *= 18014398509481984.0;
+        std::memcpy(&bits, &x, sizeof(bits));
+        exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023 - 54;
+    }
+    uint64_t mant = (bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
+    if ((exp & 1LL) != 0LL) {
+        mant <<= 1u;
+        exp -= 1LL;
+    }
+    const int64_t half_exp = exp >> 1u;
+    const double m_norm = static_cast<double>(mant) * (1.0 / 4503599627370496.0);
+    double y = static_cast<double>(ae::core::det_sqrt(static_cast<float>(m_norm)));
+    y = 0.5 * (y + (m_norm / y));
+    y = 0.5 * (y + (m_norm / y));
+    const double scaled = y * 9007199254740992.0;
+    uint64_t s = (scaled < 9007199254740992.0)
+        ? 9007199254740992ULL
+        : ((scaled >= 18014398509481984.0) ? 18014398509481983ULL : static_cast<uint64_t>(scaled));
+    const unsigned __int128 n128 = static_cast<unsigned __int128>(mant) << 54u;
+    while (static_cast<unsigned __int128>(s) * static_cast<unsigned __int128>(s) > n128) --s;
+    while (static_cast<unsigned __int128>(s + 1ULL) * static_cast<unsigned __int128>(s + 1ULL) <= n128) ++s;
+    const uint64_t q = (s >> 1u) + (s & 1ULL);
+    const uint64_t out_bits = (static_cast<uint64_t>(half_exp + 1023) << 52u) | (q & 0x000FFFFFFFFFFFFFULL);
+    double out = 0.0;
+    std::memcpy(&out, &out_bits, sizeof(out));
+    return out;
+}
+
 void writeBytesChecked(const std::string& path, const void* data, size_t len, const char* what) {
     fs::path dst(path);
     fs::path tmp = dst;
@@ -981,7 +1024,7 @@ FrameInspectResult inspectFrame(const FrameImage& img, const FrameImage* ref) {
                 }
             }
         }
-        r.plane_residual_rms = std::sqrt(sq_err / static_cast<double>(npix * 3u));
+        r.plane_residual_rms = detSqrtF64(sq_err / static_cast<double>(npix * 3u));
     } else {
         r.plane_residual_rms = 0.0;
     }
@@ -1363,7 +1406,7 @@ AudioInspectResult inspectAudioFromBytes(const std::vector<uint8_t>* wav_bytes, 
                 }
             }
             r.max_signal_diff = max_diff;
-            r.rms_signal_diff = (n_samples > 0) ? std::sqrt(sum_sq / static_cast<double>(n_samples)) : 0.0;
+            r.rms_signal_diff = (n_samples > 0) ? detSqrtF64(sum_sq / static_cast<double>(n_samples)) : 0.0;
             r.signal_correlation_ok = (max_diff <= eps);
         }
     }
@@ -1655,7 +1698,7 @@ void analyzePrimitiveTopology(const std::vector<float>& verts,
         double cx = e01[1]*e02[2] - e01[2]*e02[1];
         double cy = e01[2]*e02[0] - e01[0]*e02[2];
         double cz = e01[0]*e02[1] - e01[1]*e02[0];
-        double area = 0.5 * std::sqrt(cx*cx + cy*cy + cz*cz);
+        double area = 0.5 * detSqrtF64(cx*cx + cy*cy + cz*cz);
         if (!std::isfinite(area) || area < 1e-11) ++r.degenerate_triangles;
 
         double c12x = v(ri1,1)*v(ri2,2) - v(ri1,2)*v(ri2,1);
@@ -1670,9 +1713,9 @@ void analyzePrimitiveTopology(const std::vector<float>& verts,
         }
         if (!ref_edges.empty() && (t * 3 + 2) < ref_edges.size()) {
             double elen[3] = {
-                std::sqrt(e01[0]*e01[0] + e01[1]*e01[1] + e01[2]*e01[2]),
-                std::sqrt(e12[0]*e12[0] + e12[1]*e12[1] + e12[2]*e12[2]),
-                std::sqrt(e02[0]*e02[0] + e02[1]*e02[1] + e02[2]*e02[2])
+                detSqrtF64(e01[0]*e01[0] + e01[1]*e01[1] + e01[2]*e01[2]),
+                detSqrtF64(e12[0]*e12[0] + e12[1]*e12[1] + e12[2]*e12[2]),
+                detSqrtF64(e02[0]*e02[0] + e02[1]*e02[1] + e02[2]*e02[2])
             };
             for (int e = 0; e < 3; ++e) {
                 if (ref_edges[t * 3 + e] > 1e-12f) {

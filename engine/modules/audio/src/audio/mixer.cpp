@@ -1993,7 +1993,7 @@ void RealtimeMixer::renderBlock(float* outL, float* outR,
             if (al > prePeak) prePeak = al;
             if (ar > prePeak) prePeak = ar;
         }
-        const double preRms = std::sqrt(preSumSq / static_cast<double>(kBlock * 2));
+        const double preRms = detSqrtD(preSumSq / static_cast<double>(kBlock * 2));
         preMixRmsDbfs  = static_cast<float>(linToDb(preRms));
         preMixPeakDbfs = static_cast<float>(linToDb(static_cast<double>(prePeak)));
     }
@@ -2008,7 +2008,7 @@ void RealtimeMixer::renderBlock(float* outL, float* outR,
             const float r = outR[i];
             sumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
         }
-        const double postRms = std::sqrt(sumSq / static_cast<double>(kBlock * 2));
+        const double postRms = detSqrtD(sumSq / static_cast<double>(kBlock * 2));
         lastBlockMixRmsDbfs_ = static_cast<float>(linToDb(postRms));
         for (size_t ti = 0u; ti < blockTraceCount; ++ti) {
             blockTraces[ti].mix_rms_dbfs        = preMixRmsDbfs;

@@ -21,6 +21,49 @@ namespace {
 
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
 
+// Pure IEEE-754 exact-rounded deterministic double sqrt seeded by ae::core::det_sqrt (zero libm calls).
+inline double detSqrtF64(double x) noexcept {
+    uint64_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint64_t abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_bits > 0x7FF0000000000000ULL) {
+        const uint64_t qnan = 0x7FF8000000000000ULL;
+        double out = 0.0;
+        std::memcpy(&out, &qnan, sizeof(out));
+        return out;
+    }
+    if ((bits & 0x8000000000000000ULL) != 0u || abs_bits == 0u) return 0.0;
+    if (abs_bits == 0x7FF0000000000000ULL) return x;
+    int64_t exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023;
+    if (exp == -1023) {
+        x *= 18014398509481984.0;
+        std::memcpy(&bits, &x, sizeof(bits));
+        exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023 - 54;
+    }
+    uint64_t mant = (bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
+    if ((exp & 1LL) != 0LL) {
+        mant <<= 1u;
+        exp -= 1LL;
+    }
+    const int64_t half_exp = exp >> 1u;
+    const double m_norm = static_cast<double>(mant) * (1.0 / 4503599627370496.0);
+    double y = static_cast<double>(ae::core::det_sqrt(static_cast<float>(m_norm)));
+    y = 0.5 * (y + (m_norm / y));
+    y = 0.5 * (y + (m_norm / y));
+    const double scaled = y * 9007199254740992.0;
+    uint64_t s = (scaled < 9007199254740992.0)
+        ? 9007199254740992ULL
+        : ((scaled >= 18014398509481984.0) ? 18014398509481983ULL : static_cast<uint64_t>(scaled));
+    const unsigned __int128 n128 = static_cast<unsigned __int128>(mant) << 54u;
+    while (static_cast<unsigned __int128>(s) * static_cast<unsigned __int128>(s) > n128) --s;
+    while (static_cast<unsigned __int128>(s + 1ULL) * static_cast<unsigned __int128>(s + 1ULL) <= n128) ++s;
+    const uint64_t q = (s >> 1u) + (s & 1ULL);
+    const uint64_t out_bits = (static_cast<uint64_t>(half_exp + 1023) << 52u) | (q & 0x000FFFFFFFFFFFFFULL);
+    double out = 0.0;
+    std::memcpy(&out, &out_bits, sizeof(out));
+    return out;
+}
+
 double round4(double v) noexcept {
     if (!std::isfinite(v)) return 0.0;
     return std::floor(v * 10000.0 + (v >= 0.0 ? 0.5 : -0.5)) / 10000.0;
@@ -185,7 +228,7 @@ void computeCamForward(const AeFrameCameraV3& c, double out[3]) noexcept {
     out[0] = static_cast<double>(c.target[0]) - static_cast<double>(c.position[0]);
     out[1] = static_cast<double>(c.target[1]) - static_cast<double>(c.position[1]);
     out[2] = static_cast<double>(c.target[2]) - static_cast<double>(c.position[2]);
-    const double len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    const double len = detSqrtF64(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
     if (len > 1e-9) {
         out[0] /= len; out[1] /= len; out[2] /= len;
     } else {
@@ -424,7 +467,7 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                             const double ax = px - 2.0 * tr.p1[0] + tr.p2[0];
                             const double ay = py - 2.0 * tr.p1[1] + tr.p2[1];
                             const double az = pz - 2.0 * tr.p1[2] + tr.p2[2];
-                            const double a_mag = std::sqrt(ax * ax + ay * ay + az * az);
+                            const double a_mag = detSqrtF64(ax * ax + ay * ay + az * az);
 
                             if (a_mag > th.kin_min_pos_accel_m && tr.accel_mad.count >= 4u) {
                                 double med = 0.0, mad = 0.0;
@@ -510,7 +553,7 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                         const double dx = static_cast<double>(c.position[0]) - prev_cam.position[0];
                         const double dy = static_cast<double>(c.position[1]) - prev_cam.position[1];
                         const double dz = static_cast<double>(c.position[2]) - prev_cam.position[2];
-                        const double d_eye = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const double d_eye = detSqrtF64(dx * dx + dy * dy + dz * dz);
                         const double dot = std::clamp(
                             prev_fwd[0] * fwd[0] + prev_fwd[1] * fwd[1] + prev_fwd[2] * fwd[2], -1.0, 1.0);
                         const float dotf = static_cast<float>(dot);
@@ -623,7 +666,7 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                 if (ut.seen >= 2u && ut.last_tick + 1u == tick) {
                     const double jx = static_cast<double>(ba.x) - 2.0 * ut.x1 + ut.x2;
                     const double jy = static_cast<double>(ba.y) - 2.0 * ut.y1 + ut.y2;
-                    const double jmag = std::sqrt(jx * jx + jy * jy);
+                    const double jmag = detSqrtF64(jx * jx + jy * jy);
                     bool jflag = false;
                     if (jmag > th.ui_min_jitter_px && ut.jit_mad.count >= 4u) {
                         double med = 0.0, mad = 0.0;
@@ -827,7 +870,7 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                             if (zero_run[ch] == 0u && total_audio_frames >= 32u) {
                                 double sq = 0.0;
                                 for (int k = 0; k < 32; ++k) sq += pre_sq_ring[ch][k];
-                                const double pre_rms = std::sqrt(sq / 32.0);
+                                const double pre_rms = detSqrtF64(sq / 32.0);
                                 if (pre_rms > th.audio_silence_pre_rms && std::fabs(prev1[ch]) > 0.02f) {
                                     pre_rms_at_drop[ch] = pre_rms;
                                     silence_armed[ch]   = true;
@@ -872,10 +915,10 @@ ScanSummary runTemporalScanCpu(const GamePlugin& plugin,
                             srr += vr * vr;
                             slr += vl * vr;
                         }
-                        const double rms_l = std::sqrt(sll / 512.0);
-                        const double rms_r = std::sqrt(srr / 512.0);
+                        const double rms_l = detSqrtF64(sll / 512.0);
+                        const double rms_r = detSqrtF64(srr / 512.0);
                         if (rms_l > th.audio_lr_min_rms && rms_r > th.audio_lr_min_rms) {
-                            const double corr = slr / std::sqrt(sll * srr);
+                            const double corr = slr / detSqrtF64(sll * srr);
                             if (corr < th.audio_lr_inv_corr) {
                                 ScanAnomalyEvent ev{};
                                 ev.channel        = "audio_pcm_anomaly";

@@ -44,6 +44,57 @@ inline float detTanhF(float x) {
 inline float detSinF(float x) noexcept { return ae::core::det_sin(x); }
 inline float detCosF(float x) noexcept { return ae::core::det_cos(x); }
 inline float detSqrtF(float x) noexcept { return ae::core::det_sqrt(x); }
+
+// Pure IEEE-754 exact-rounded deterministic double square root (ZERO libm calls, 0-bit identical across ISAs).
+inline double detSqrtD(double x) noexcept {
+    uint64_t bits = 0u;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint64_t absBits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    if (absBits > 0x7FF0000000000000ULL) {
+        const uint64_t qnan = 0x7FF8000000000000ULL;
+        double out = 0.0;
+        std::memcpy(&out, &qnan, sizeof(out));
+        return out;
+    }
+    if ((bits & 0x8000000000000000ULL) != 0u || absBits == 0u) {
+        return 0.0;
+    }
+    if (absBits == 0x7FF0000000000000ULL) {
+        return x;
+    }
+    int64_t exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023;
+    if (exp == -1023) {
+        x *= 18014398509481984.0; // 2^54 (even shift normalizes all subnormals)
+        std::memcpy(&bits, &x, sizeof(bits));
+        exp = static_cast<int64_t>((bits >> 52u) & 0x7FFULL) - 1023 - 54;
+    }
+    uint64_t mant = (bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
+    if ((exp & 1LL) != 0LL) {
+        mant <<= 1u;
+        exp -= 1LL;
+    }
+    const int64_t halfExp = exp >> 1u;
+    const double mNorm = static_cast<double>(mant) * (1.0 / 4503599627370496.0);
+    double y = static_cast<double>(ae::core::det_sqrt(static_cast<float>(mNorm)));
+    y = 0.5 * (y + (mNorm / y));
+    y = 0.5 * (y + (mNorm / y));
+    const double scaled = y * 9007199254740992.0; // y * 2^53
+    uint64_t s = (scaled < 9007199254740992.0)
+        ? 9007199254740992ULL
+        : ((scaled >= 18014398509481984.0) ? 18014398509481983ULL : static_cast<uint64_t>(scaled));
+    const unsigned __int128 n128 = static_cast<unsigned __int128>(mant) << 54u;
+    while (static_cast<unsigned __int128>(s) * static_cast<unsigned __int128>(s) > n128) {
+        --s;
+    }
+    while (static_cast<unsigned __int128>(s + 1ULL) * static_cast<unsigned __int128>(s + 1ULL) <= n128) {
+        ++s;
+    }
+    const uint64_t q = (s >> 1u) + (s & 1ULL);
+    const uint64_t outBits = (static_cast<uint64_t>(halfExp + 1023) << 52u) | (q & 0x000FFFFFFFFFFFFFULL);
+    double out = 0.0;
+    std::memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
 inline float detFloorF(float x) noexcept { return ae::core::det_floor(x); }
 inline double detFloorD(double x) noexcept { return ae::core::det_floor_f64(x); }
 
@@ -490,7 +541,7 @@ struct Biquad {
         double sw = 0.0, cw = 1.0;
         detSinCosD(w0, sw, cw);
         double alpha = sw / (2.0 * std::max(0.2, q));
-        double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
+        double twoSqrtAAlpha = 2.0 * detSqrtD(A) * alpha;
         double a0 = (A + 1.0) - (A - 1.0) * cw + twoSqrtAAlpha;
         b.b0 = (A * ((A + 1.0) + (A - 1.0) * cw + twoSqrtAAlpha)) / a0;
         b.b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cw)) / a0;
@@ -508,7 +559,7 @@ struct Biquad {
         double sw = 0.0, cw = 1.0;
         detSinCosD(w0, sw, cw);
         double alpha = sw / (2.0 * std::max(0.2, q));
-        double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
+        double twoSqrtAAlpha = 2.0 * detSqrtD(A) * alpha;
         double a0 = (A + 1.0) + (A - 1.0) * cw + twoSqrtAAlpha;
         b.b0 = (A * ((A + 1.0) - (A - 1.0) * cw + twoSqrtAAlpha)) / a0;
         b.b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cw)) / a0;

@@ -518,8 +518,9 @@ std::vector<float> synthMonsterRoar(const SfxParams& p, SplitMix64& rng) {
         fryPhase += kTwoPi * (23.0 + 9.0 * u) / kSampleRate;
 
         if ((i & 63) == 0) {
-            double fc1 = (430.0 + 180.0 * detSinD(kPi * u)) / std::sqrt(size);
-            double fc2 = (1220.0 - 320.0 * u) / std::sqrt(size);
+            const double invSqrtSize = 1.0 / detSqrtD(size);
+            double fc1 = (430.0 + 180.0 * detSinD(kPi * u)) * invSqrtSize;
+            double fc2 = (1220.0 - 320.0 * u) * invSqrtSize;
             double fc3 = (2750.0 - 280.0 * u);
             auto copyCoeff = [](Biquad& dst, const Biquad& src) {
                 dst.b0 = src.b0; dst.b1 = src.b1; dst.b2 = src.b2; dst.a1 = src.a1; dst.a2 = src.a2;

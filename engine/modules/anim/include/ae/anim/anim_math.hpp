@@ -41,15 +41,7 @@ inline float detAbs(float x) noexcept {
 }
 
 inline float detFloor(float x) noexcept { return ae::core::det_floor(x); }
-inline float detSqrt(float x) noexcept {
-    // IEEE-754 exact-rounded hardware sqrt (vsqrtss on x86_64, fsqrt on ARM64): 0-bit identical across ISAs.
-    if (x > 0.0f) {
-        return std::sqrt(x);
-    }
-    const uint32_t raw = std::bit_cast<uint32_t>(x);
-    if ((raw & 0x7FFFFFFFu) > 0x7F800000u) return std::bit_cast<float>(0x7FC00000u);
-    return 0.0f;
-}
+inline float detSqrt(float x) noexcept { return ae::core::det_sqrt(x); }
 inline float detSin(float x) noexcept { return ae::core::det_sin(x); }
 inline float detCos(float x) noexcept { return ae::core::det_cos(x); }
 inline void  detSinCos(float x, float& s, float& c) noexcept { ae::core::det_sincos(x, s, c); }

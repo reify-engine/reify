@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -946,6 +947,38 @@ void testKinematicsHardeningRegressions() {
         const Vec3 diff = world.pos[3] - refWorld.pos[3];
         const float err = detSqrt(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
         check(err < 1e-5f, "solveTwoBoneIk6Dof must immediately update descendant bone world transforms");
+    }
+
+    // 5c. ae::anim::detSqrt must delegate bit-for-bit to ae::core::det_sqrt (zero libm sqrt)
+    {
+        const uint32_t probeBits[] = {
+            0x00000000u, // +0.0f
+            0x80000000u, // -0.0f
+            0xBF800000u, // -1.0f
+            0xFF800000u, // -Inf
+            0x7F800000u, // +Inf
+            0x7FC00001u, // NaN payload
+            0x00000001u, // min positive subnormal
+            0x00400000u, // mid subnormal
+            0x3F000000u, // 0.5f
+            0x3F800000u, // 1.0f
+            0x40000000u, // 2.0f
+            0x40400000u, // 3.0f
+            0x41100000u, // 9.0f
+            0x7F7FFFFFu, // FLT_MAX
+        };
+        bool parityOk = true;
+        for (uint32_t bits : probeBits) {
+            float x = 0.0f;
+            std::memcpy(&x, &bits, sizeof(x));
+            const float a = ae::anim::detSqrt(x);
+            const float c = ae::core::det_sqrt(x);
+            uint32_t ab = 0u, cb = 0u;
+            std::memcpy(&ab, &a, sizeof(ab));
+            std::memcpy(&cb, &c, sizeof(cb));
+            if (ab != cb) parityOk = false;
+        }
+        check(parityOk, "ae::anim::detSqrt must be 0-bit identical to ae::core::det_sqrt across all edge cases");
     }
 }
 

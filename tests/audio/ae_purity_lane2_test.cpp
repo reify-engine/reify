@@ -563,6 +563,48 @@ void testAudioAndAcoustics(ae::audio::Sha256& sha) {
     const AudioQaReport edgeQa = evaluateAudioQa(edgeBuf, "edge", false, {256u, 900u});
     check(edgeQa.transitionsSkipped == 2u && edgeQa.transitionsEvaluated == 0u && !edgeQa.zeroLoopClicks,
           "A059: edge transitionFrames=256/900 skipped safely without OOB and flagged instead of silent pass");
+
+    // Zero-libm detSqrtD bit-exact IEEE-754 rounding & Biquad/RoomAcoustics regression
+    auto f64Bits = [](double v) -> uint64_t {
+        uint64_t b = 0u;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
+    auto bitsF64 = [](uint64_t b) -> double {
+        double v = 0.0;
+        std::memcpy(&v, &b, sizeof(v));
+        return v;
+    };
+    check(f64Bits(detSqrtD(0.0)) == 0x0000000000000000ULL, "detSqrtD(+0.0) == +0.0");
+    check(f64Bits(detSqrtD(-0.0)) == 0x0000000000000000ULL, "detSqrtD(-0.0) == +0.0");
+    check(f64Bits(detSqrtD(-9.0)) == 0x0000000000000000ULL, "detSqrtD(-9.0) == +0.0");
+    check(f64Bits(detSqrtD(bitsF64(0xFFF0000000000000ULL))) == 0x0000000000000000ULL, "detSqrtD(-Inf) == +0.0");
+    check(f64Bits(detSqrtD(bitsF64(0x7FF0000000000000ULL))) == 0x7FF0000000000000ULL, "detSqrtD(+Inf) == +Inf");
+    check(f64Bits(detSqrtD(bitsF64(0x7FF8000000000001ULL))) == 0x7FF8000000000000ULL, "detSqrtD(NaN) == canonical qNaN");
+    check(f64Bits(detSqrtD(1.0)) == 0x3FF0000000000000ULL, "detSqrtD(1.0) bit-exact");
+    check(f64Bits(detSqrtD(2.0)) == 0x3FF6A09E667F3BCDULL, "detSqrtD(2.0) bit-exact IEEE-754");
+    check(f64Bits(detSqrtD(3.0)) == 0x3FFBB67AE8584CAAULL, "detSqrtD(3.0) bit-exact IEEE-754");
+    check(f64Bits(detSqrtD(bitsF64(0x0000000000000001ULL))) == 0x1E60000000000000ULL,
+          "detSqrtD(min subnormal) bit-exact");
+    check(f64Bits(detSqrtD(bitsF64(0x400FFFFFFFFFFFFFULL))) == 0x3FFFFFFFFFFFFFFFULL,
+          "detSqrtD(4.0 - 2^-51) bit-exact");
+    check(f64Bits(detSqrtD(bitsF64(0x7FEFFFFFFFFFFFFFULL))) == 0x5FEFFFFFFFFFFFFFULL,
+          "detSqrtD(DBL_MAX) bit-exact");
+    bool exactSquaresOk = true;
+    for (int k = 1; k <= 64; ++k) {
+        const double kd = static_cast<double>(k);
+        if (f64Bits(detSqrtD(kd * kd)) != f64Bits(kd)) exactSquaresOk = false;
+    }
+    check(exactSquaresOk, "detSqrtD(k*k) == k bit-exact for k in 1..64");
+
+    const Biquad hs = Biquad::highShelf(48000.0, 3200.0, 0.707, -4.5);
+    const Biquad ls = Biquad::lowShelf(48000.0, 180.0, 0.707, 3.0);
+    check(std::isfinite(hs.b0) && std::isfinite(hs.a2) && std::isfinite(ls.b0) && std::isfinite(ls.a2),
+          "Biquad highShelf/lowShelf produce finite coefficients with zero-libm detSqrtD");
+    hashU64(sha, f64Bits(hs.b0));
+    hashU64(sha, f64Bits(hs.a2));
+    hashU64(sha, f64Bits(ls.b0));
+    hashU64(sha, f64Bits(ls.a2));
 }
 
 // =============================================================================

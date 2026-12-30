@@ -1,10 +1,48 @@
 #!/usr/bin/env bash
-# CI Lint: Enforce 0 libm transcendental calls in engine/modules/{core,sim,physics,anim,audio,scene,ui,geo,vfx,platform,session,jit,continuum,consensus}.
+# CI Lint: Enforce 0 libm transcendental calls across engine/modules/{core,sim,physics,anim,audio,scene,ui,geo,vfx,platform,session,jit,continuum,consensus,verify/src},
+# 0 bare/std sqrt/cbrt/hypot calls across Zone-A modules (core,sim,anim,audio,continuum,consensus,jit,verify/src/verify),
+# and (with --build-dir <dir>) 0 undefined libm symbols in Zone-A static archives via `nm -u`.
 # Strips C/C++ comments and string literals before scanning the full token stream (catching multiline calls).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGETS=(
+BUILD_DIR=""
+
+usage() {
+  cat <<'USAGE'
+Usage: lint_det_math.sh [--build-dir <dir>]
+  --build-dir <dir>   Optional CMake build or SDK lib directory; runs `nm -u` across
+                      Zone-A static archives (libae_{core,sim,anim,audio,continuum,consensus,jit}.a)
+                      and fails closed if any forbidden libm symbol appears.
+  -h, --help          Show this help message.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --build-dir)
+      [[ $# -ge 2 ]] || { echo "[lint_det_math] FAIL: --build-dir requires a directory argument." >&2; exit 2; }
+      BUILD_DIR="$2"
+      shift 2
+      ;;
+    --build-dir=*)
+      BUILD_DIR="${1#--build-dir=}"
+      [[ -n "$BUILD_DIR" ]] || { echo "[lint_det_math] FAIL: --build-dir requires a non-empty directory." >&2; exit 2; }
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "[lint_det_math] FAIL: Unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+TRANS_TARGETS=(
   "${ROOT_DIR}/engine/modules/core"
   "${ROOT_DIR}/engine/modules/sim"
   "${ROOT_DIR}/engine/modules/physics"
@@ -22,12 +60,31 @@ TARGETS=(
   "${ROOT_DIR}/engine/modules/verify/src"
 )
 
-python3 - "${TARGETS[@]}" <<'PY'
+ZONE_A_SQRT_TARGETS=(
+  "${ROOT_DIR}/engine/modules/core"
+  "${ROOT_DIR}/engine/modules/sim"
+  "${ROOT_DIR}/engine/modules/anim"
+  "${ROOT_DIR}/engine/modules/audio"
+  "${ROOT_DIR}/engine/modules/continuum"
+  "${ROOT_DIR}/engine/modules/consensus"
+  "${ROOT_DIR}/engine/modules/jit"
+  "${ROOT_DIR}/engine/modules/verify/src/verify"
+)
+
+export _AE_LINT_BUILD_DIR="$BUILD_DIR"
+export _AE_LINT_TRANS_TARGETS
+_AE_LINT_TRANS_TARGETS="$(printf '%s\n' "${TRANS_TARGETS[@]}")"
+export _AE_LINT_SQRT_TARGETS
+_AE_LINT_SQRT_TARGETS="$(printf '%s\n' "${ZONE_A_SQRT_TARGETS[@]}")"
+
+python3 - <<'PY'
 import os
 import re
+import shutil
+import subprocess
 import sys
 
-BASE_FUNCS = (
+TRANS_BASE_FUNCS = (
     'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
     'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
     'pow', 'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'log1p',
@@ -35,18 +92,51 @@ BASE_FUNCS = (
     'erf', 'erfc', 'tgamma', 'lgamma',
     'j0', 'j1', 'jn', 'y0', 'y1', 'yn',
 )
-ALL_FUNCS = []
-for fn in BASE_FUNCS:
-    ALL_FUNCS.append(fn)
-    ALL_FUNCS.append(fn + 'f')
-    ALL_FUNCS.append(fn + 'l')
+SQRT_BASE_FUNCS = ('sqrt', 'cbrt', 'hypot')
 
-# Full-file token-stream regex (catches multiline calls like `std::sin\n(x)` or `sin /* comment */ (x)`).
-# Excludes member access (`.` / `->`) and scoped custom calls other than `std::` / global `::`.
-FORBIDDEN = re.compile(
-    r'(?<![.\w>])(?:(?:::)?std\s*::\s*|::\s*)?(?:' + '|'.join(ALL_FUNCS) + r')\b\s*\(',
-    re.MULTILINE,
+NM_BASE_FUNCS = (
+    'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
+    'exp', 'exp2', 'log', 'log2', 'log10', 'pow',
+    'sqrt', 'cbrt', 'hypot',
+    'sinh', 'cosh', 'tanh',
 )
+
+def expand_suffixes(base_funcs):
+    out = []
+    for fn in base_funcs:
+        out.append(fn)
+        out.append(fn + 'f')
+        out.append(fn + 'l')
+    return out
+
+TRANS_FUNCS = expand_suffixes(TRANS_BASE_FUNCS)
+SQRT_FUNCS = expand_suffixes(SQRT_BASE_FUNCS)
+
+NM_FORBIDDEN_SYMS = set()
+for fn in expand_suffixes(NM_BASE_FUNCS):
+    NM_FORBIDDEN_SYMS.add(fn)
+    NM_FORBIDDEN_SYMS.add('__ieee754_' + fn)
+    NM_FORBIDDEN_SYMS.add('__' + fn + '_finite')
+
+# Full-file token-stream regex (catches multiline calls like `std::sqrt\n(x)` or `sqrt /* comment */ (x)`).
+# Excludes identifiers ending in `_sqrt` (e.g. `det_sqrt(`, `inv_sqrt(`), member access (`.` / `->`),
+# and scoped non-std calls (e.g. `Fixed32_32::sqrt(`).
+def make_call_regex(funcs):
+    return re.compile(
+        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)?(?:' + '|'.join(funcs) + r')\b\s*\(',
+        re.MULTILINE,
+    )
+
+FORBIDDEN_TRANS = make_call_regex(TRANS_FUNCS)
+FORBIDDEN_SQRT = make_call_regex(SQRT_FUNCS)
+
+# C/C++ keywords that may legally precede an unqualified function call expression.
+CALL_PRECEDING_KEYWORDS = {
+    'return', 'co_return', 'else', 'throw', 'case', 'delete', 'new',
+    'co_await', 'co_yield', 'and', 'or', 'not', 'xor', 'bitor', 'bitand',
+    'compl', 'not_eq', 'and_eq', 'or_eq', 'xor_eq',
+}
+PREV_IDENT_RE = re.compile(r'([A-Za-z_]\w*)\s*$')
 
 # Strips C/C++ comments, raw string literals, normal string literals, and char literals while preserving newlines.
 TOKEN_RE = re.compile(
@@ -58,65 +148,176 @@ TOKEN_RE = re.compile(
     re.MULTILINE,
 )
 
-
 def strip_comments_and_strings(src: str) -> str:
     def repl(m: re.Match) -> str:
         s = m.group(0)
         return '\n' * s.count('\n') if '\n' in s else ' '
     return TOKEN_RE.sub(repl, src)
 
+def collect_files(targets):
+    missing_or_empty = []
+    files = []
+    for target in targets:
+        if os.path.isfile(target):
+            target_files = [target]
+        elif os.path.isdir(target):
+            target_files = []
+            for dirpath, _, filenames in os.walk(target):
+                for fn in sorted(filenames):
+                    if fn.endswith(('.h', '.hpp', '.c', '.cc', '.cpp')):
+                        target_files.append(os.path.join(dirpath, fn))
+        else:
+            missing_or_empty.append(f"{target} (missing path)")
+            continue
+        if not target_files:
+            missing_or_empty.append(f"{target} (0 C/C++ files)")
+        files.extend(target_files)
+    return files, missing_or_empty
 
-if len(sys.argv) <= 1:
-    print("[lint_det_math] FAIL: no target directories supplied.", file=sys.stderr)
-    sys.exit(2)
-
-violations = []
-scanned_files = 0
-missing_or_empty_targets = []
-
-for target in sys.argv[1:]:
-    if os.path.isfile(target):
-        file_list = [target]
-    elif os.path.isdir(target):
-        file_list = []
-        for dirpath, _, filenames in os.walk(target):
-            for fn in sorted(filenames):
-                if fn.endswith(('.h', '.hpp', '.c', '.cc', '.cpp')):
-                    file_list.append(os.path.join(dirpath, fn))
-    else:
-        missing_or_empty_targets.append(f"{target} (missing path)")
-        continue
-    target_files = 0
-    for path in file_list:
-        target_files += 1
-        scanned_files += 1
+def scan_files(files, regex, label):
+    violations = []
+    for path in files:
         with open(path, 'r', encoding='utf-8') as f:
             raw = f.read()
         raw_lines = raw.splitlines()
         cleaned = strip_comments_and_strings(raw)
-        for m in FORBIDDEN.finditer(cleaned):
-            # Reject member calls like `obj->sin(` or `obj.sin(` if preceded by `.` or `->` across whitespace.
+        for m in regex.finditer(cleaned):
+            # Reject member calls like `obj->sqrt(` or `obj.sqrt(` across whitespace.
             prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
             if prefix.endswith('.') or prefix.endswith('->'):
                 continue
+            tok = ' '.join(m.group(0).split())
+            # Reject unqualified method/function declarations like `Fixed32_32 sqrt(Fixed32_32 v)`.
+            if not (tok.startswith('std::') or tok.startswith('::')):
+                prev_m = PREV_IDENT_RE.search(cleaned[max(0, m.start() - 64):m.start()])
+                if prev_m and prev_m.group(1) not in CALL_PRECEDING_KEYWORDS:
+                    continue
             lineno = cleaned.count('\n', 0, m.start()) + 1
             src_line = raw_lines[lineno - 1].strip() if 1 <= lineno <= len(raw_lines) else ''
-            tok = ' '.join(m.group(0).split())
-            violations.append((path, lineno, tok, src_line))
-    if target_files == 0:
-        missing_or_empty_targets.append(f"{target} (0 C/C++ files)")
+            violations.append((label, path, lineno, tok, src_line))
+    return violations
 
-if missing_or_empty_targets or scanned_files == 0:
+trans_targets = [p for p in os.environ.get('_AE_LINT_TRANS_TARGETS', '').splitlines() if p]
+sqrt_targets = [p for p in os.environ.get('_AE_LINT_SQRT_TARGETS', '').splitlines() if p]
+build_dir = os.environ.get('_AE_LINT_BUILD_DIR', '')
+
+trans_files, trans_missing = collect_files(trans_targets)
+sqrt_files, sqrt_missing = collect_files(sqrt_targets)
+
+missing_all = trans_missing + sqrt_missing
+if missing_all or not trans_files or not sqrt_files:
     print("[lint_det_math] FAIL: target directory guard tripped:", file=sys.stderr)
-    for item in missing_or_empty_targets:
+    for item in missing_all:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(2)
 
+violations = []
+violations.extend(scan_files(trans_files, FORBIDDEN_TRANS, "libm-transcendental"))
+violations.extend(scan_files(sqrt_files, FORBIDDEN_SQRT, "libm-sqrt"))
+
 if violations:
-    print(f"[lint_det_math] FAIL: {len(violations)} forbidden libm transcendental call(s) found across {scanned_files} files:", file=sys.stderr)
-    for path, lineno, tok, src_line in violations:
-        print(f"  {path}:{lineno}: {tok}  -->  {src_line}", file=sys.stderr)
+    print(
+        f"[lint_det_math] FAIL: {len(violations)} forbidden libm call(s) found "
+        f"(transcendental scan: {len(trans_files)} files, Zone-A sqrt scan: {len(sqrt_files)} files):",
+        file=sys.stderr,
+    )
+    for label, path, lineno, tok, src_line in violations:
+        print(f"  [{label}] {path}:{lineno}: {tok}  -->  {src_line}", file=sys.stderr)
     sys.exit(1)
 
-print(f"[lint_det_math] PASS: 0 libm transcendental calls across {scanned_files} files in engine/modules/{{core,sim,physics,anim,audio,scene,ui,geo,vfx,platform,session,jit,continuum,consensus,verify/src}}.")
+nm_checked_archives = 0
+if build_dir:
+    if not os.path.isdir(build_dir):
+        print(f"[lint_det_math] FAIL: --build-dir does not exist: {build_dir}", file=sys.stderr)
+        sys.exit(2)
+    nm_bin = shutil.which('nm') or shutil.which('llvm-nm')
+    if not nm_bin:
+        print("[lint_det_math] FAIL: nm / llvm-nm not found in PATH.", file=sys.stderr)
+        sys.exit(2)
+
+    expected_archives = (
+        'libae_core.a',
+        'libae_sim.a',
+        'libae_anim.a',
+        'libae_audio.a',
+        'libae_continuum.a',
+        'libae_consensus.a',
+        'libae_jit.a',
+    )
+    found_archives = {}
+    for dirpath, dirnames, filenames in os.walk(build_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in ('CMakeFiles', '_deps', '.git'))
+        for fn in sorted(filenames):
+            if fn in expected_archives and fn not in found_archives:
+                found_archives[fn] = os.path.join(dirpath, fn)
+
+    missing_archives = [name for name in expected_archives if name not in found_archives]
+    if missing_archives:
+        print(
+            f"[lint_det_math] FAIL: missing Zone-A static archive(s) in {build_dir}: "
+            + ', '.join(missing_archives),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    nm_violations = []
+    for name in expected_archives:
+        archive_path = found_archives[name]
+        nm_checked_archives += 1
+        proc = subprocess.run(
+            [nm_bin, '-u', archive_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(
+                f"[lint_det_math] FAIL: `{nm_bin} -u {archive_path}` failed (rc={proc.returncode}): {proc.stderr.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        cur_obj = name
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.endswith(':'):
+                cur_obj = line[:-1]
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[-2] in ('U', 'u', 'w', 'W'):
+                sym = parts[-1]
+            elif len(parts) == 1:
+                sym = parts[0]
+            else:
+                continue
+            # Strip glibc symbol version (e.g. sqrt@GLIBC_2.2.5) and optional macOS leading underscore.
+            base = sym.split('@', 1)[0]
+            if base.startswith('_') and not base.startswith('__'):
+                base = base[1:]
+            if base in NM_FORBIDDEN_SYMS:
+                nm_violations.append((name, cur_obj, sym))
+
+    if nm_violations:
+        print(
+            f"[lint_det_math] FAIL: {len(nm_violations)} forbidden undefined libm symbol(s) "
+            f"in Zone-A static archives under {build_dir}:",
+            file=sys.stderr,
+        )
+        for name, cur_obj, sym in nm_violations:
+            print(f"  [nm -u] {name} ({cur_obj}): {sym}", file=sys.stderr)
+        sys.exit(1)
+
+if build_dir:
+    print(
+        f"[lint_det_math] PASS: 0 libm transcendental calls ({len(trans_files)} files), "
+        f"0 Zone-A sqrt/cbrt/hypot calls ({len(sqrt_files)} files), "
+        f"0 undefined libm symbols across {nm_checked_archives} Zone-A static archives in {build_dir}."
+    )
+else:
+    print(
+        f"[lint_det_math] PASS: 0 libm transcendental calls ({len(trans_files)} files) and "
+        f"0 Zone-A sqrt/cbrt/hypot calls ({len(sqrt_files)} files)."
+    )
 PY
