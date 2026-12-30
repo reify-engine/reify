@@ -618,11 +618,13 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
             if (opts.retainRecentCmdResultsCap > 0u) recentCmdResults.push(res);
             if (res.status == AE_CMD_ACCEPTED) {
                 ++acceptedCommands;
-                finalStateHash            = hashPluginState(api, ps.state, api->state_bytes, saveScratch);
-                lastSummary.state_hash_64 = finalStateHash;
             } else {
                 ++rejectedCommands;
             }
+            // Refresh canonical state hash on every committed apply_paused_command call
+            // (matches StepperV3 and CanonicalTapeStepperV3 even when status == AE_CMD_REJECTED).
+            finalStateHash            = hashPluginState(api, ps.state, api->state_bytes, saveScratch);
+            lastSummary.state_hash_64 = finalStateHash;
             return;
         }
 

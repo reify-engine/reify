@@ -90,6 +90,7 @@ SessionV3::SessionV3(SessionRequestV3 req)
     initialTick_            = initTick;
     ticksCommitted_         = initTick;
     resumedFromSave_        = (req_.resumeSave != nullptr);
+    finishedCommitted_      = (stepper_->lastCommitted().exec_state == AE_EXEC_FINISHED);
     req_.seed               = stepper_->seed();
 
     if (!req_.recordDir.empty()) {
@@ -155,6 +156,11 @@ void SessionV3::start() {
     if (th_.joinable()) return;
     {
         std::lock_guard<std::mutex> g(m_);
+        if (finishedCommitted_) {
+            phase_ = Phase::Ended;
+            cv_.notify_all();
+            return;
+        }
         phase_ = (speed_.speed_num == 0u) ? Phase::Paused : Phase::Running;
     }
     th_ = std::thread([this] { loop(); });

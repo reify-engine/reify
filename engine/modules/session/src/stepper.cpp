@@ -529,6 +529,10 @@ StepperV3::StepperV3(std::shared_ptr<PluginV3> plugin,
 
     bool resumeNeedsMigrate = false;
     if (resumeSave) {
+        if (resumeSave->host_checkpoint_binding_hash != 0ULL) {
+            throw SessionError("CHECKPOINT_REQUIRED",
+                               "Save requires its bound .hostcp companion checkpoint (load via HostCheckpointV3)");
+        }
         SaveLoadResult vres{};
         const SaveMetaView mv{
             resumeSave->game_identity,
@@ -595,6 +599,9 @@ StepperV3::StepperV3(std::shared_ptr<PluginV3> plugin,
         committedSummary_ = makeRestoredSummary(
             resumeSave->tick, resumeSave->elapsed_ms, restoredHash,
             configHash_, dataPackHash_, api->state_schema_version, 1u, 1u);
+        if (resumeSave->exec_state <= AE_EXEC_FINISHED) {
+            committedSummary_.exec_state = resumeSave->exec_state;
+        }
     } else {
         std::vector<uint8_t> initBytes;
         captureSaveBytes(baseSlot_->data, initBytes);
@@ -709,10 +716,14 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
                 outResult.status = AE_CMD_REJECTED;
                 if (outResult.reject_code == 0u) outResult.reject_code = static_cast<uint32_t>(-rc);
             }
-            if (outResult.status == AE_CMD_ACCEPTED) {
-                std::vector<uint8_t> bytes;
-                captureSaveBytes(targetState, bytes);
-                committedSummary_.state_hash_64 = computeCanonicalStateHash(api, targetState, bytes);
+            // Refresh canonical state hash whenever post-call state is committed (even on AE_CMD_REJECTED)
+            // so save() never pairs a stale pre-call hash with mutated state bytes.
+            std::vector<uint8_t> bytes;
+            captureSaveBytes(targetState, bytes);
+            const uint64_t updatedHash = computeCanonicalStateHash(api, targetState, bytes);
+            committedSummary_.state_hash_64 = updatedHash;
+            if (!isOpen_) {
+                openSummary_.state_hash_64 = updatedHash;
             }
         };
 
@@ -1037,7 +1048,18 @@ void StepperV3::commitInto(CommittedStepV3& out) {
 
     if (openRevision_ > 0) ++amendedFrames_;
 
+    const AeStepSummaryV3 finalSummary = openSummary_;
+    isOpen_       = false;
+    openRevision_ = 0;
+    openEvents_.clear();
+    openPayload_.clear();
+    openCmdResults_.clear();
+    openDrainedPaused_.clear();
+    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
+
     // Zero-copy pointer rotation: prevSlot_ <- baseSlot_ <- liveSlot_ (0 bytes memcpy!).
+    // Publish snapshot AFTER clearing openDrainedPaused_ and updating pendingPausedAtomic_ so
+    // snapshot->pending_paused_count always matches live queue state.
     bool rotatedHeadless = false;
     if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> ig(inPlaceMu_);
@@ -1045,7 +1067,7 @@ void StepperV3::commitInto(CommittedStepV3& out) {
             prevSlot_         = std::move(baseSlot_);
             baseSlot_         = std::move(liveSlot_);
             prevIsRebased_    = false;
-            committedSummary_ = openSummary_;
+            committedSummary_ = finalSummary;
             ++committedTicks_;
             commitWallNs_     = nowNs();
             snapshotGeneration_.fetch_add(1u, std::memory_order_release);
@@ -1056,19 +1078,11 @@ void StepperV3::commitInto(CommittedStepV3& out) {
         prevSlot_         = std::move(baseSlot_);
         baseSlot_         = std::move(liveSlot_);
         prevIsRebased_    = false;
-        committedSummary_ = openSummary_;
+        committedSummary_ = finalSummary;
         ++committedTicks_;
         commitWallNs_     = nowNs();
         publishCommittedSnapshot();
     }
-
-    isOpen_       = false;
-    openRevision_ = 0;
-    openEvents_.clear();
-    openPayload_.clear();
-    openCmdResults_.clear();
-    openDrainedPaused_.clear();
-    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
 }
 
 CommittedStepV3 StepperV3::commit() {
@@ -1157,12 +1171,12 @@ void StepperV3::stepCommittedInto(const std::vector<AeInputEventV3>& events,
             openSpeed_        = hostSpeed;
             ++committedTicks_;
             commitWallNs_     = nowNs();
-            snapshotGeneration_.fetch_add(1u, std::memory_order_release);
             openCmdResults_.clear();
             if (hostSpeed.speed_num > 0u) {
                 pausedQueue_.clear();
                 pendingPausedAtomic_.store(0u, std::memory_order_release);
             }
+            snapshotGeneration_.fetch_add(1u, std::memory_order_release);
             ranInPlace = true;
         }
     }
@@ -1210,12 +1224,12 @@ void StepperV3::stepCommittedInto(const std::vector<AeInputEventV3>& events,
     openSpeed_        = hostSpeed;
     ++committedTicks_;
     commitWallNs_     = nowNs();
-    publishCommittedSnapshot();
     openCmdResults_.clear();
     if (hostSpeed.speed_num > 0u) {
         pausedQueue_.clear();
         pendingPausedAtomic_.store(0u, std::memory_order_release);
     }
+    publishCommittedSnapshot();
 }
 
 CommittedStepV3 StepperV3::stepCommitted(const std::vector<AeInputEventV3>& events,
@@ -1238,6 +1252,7 @@ SaveV3 StepperV3::captureSaveUnchecked() const {
     s.tick              = committedTicks_;
     s.elapsed_ms        = committedSummary_.elapsed_ms;
     s.state_hash_64     = committedSummary_.state_hash_64;
+    s.exec_state        = committedSummary_.exec_state;
     {
         std::lock_guard<std::mutex> ig(inPlaceMu_);
         captureSaveBytes(baseSlot_->data, s.payload);
@@ -1288,6 +1303,7 @@ SaveV3 StepperV3::saveFromSnapshot() const {
     s.tick              = snap->committed_tick;
     s.elapsed_ms        = snap->elapsed_ms;
     s.state_hash_64     = snap->state_hash_64;
+    s.exec_state        = snap->exec_state;
     const uint32_t cap  = std::max<uint32_t>(static_cast<uint32_t>(snap->state_bytes) * 2u, 4096u);
     s.payload.resize(cap);
     uint32_t outLen = 0u;
@@ -1316,7 +1332,8 @@ SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
                                              const std::string& label,
                                              const SaveLoadOptions& opts,
                                              const std::vector<PendingPausedCommandV3>* pendingPaused,
-                                             uint32_t restoredExecState) {
+                                             bool hasExplicitExecState,
+                                             uint32_t explicitExecState) {
     SaveLoadResult res;
     const AeGameV3* api = plugin_->api();
     res.to_schema_version = api->state_schema_version;
@@ -1346,6 +1363,22 @@ SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
     const auto& sd = parsed.data;
     res.container_format    = sd.container_format;
     res.from_schema_version = sd.schema_version;
+
+    // Fail closed if this LSS2 save is bound to a companion .hostcp checkpoint and the caller
+    // invoked a standalone save loader without supplying verified companion host-queue state.
+    if (sd.host_checkpoint_binding_hash != 0ULL && pendingPaused == nullptr) {
+        res.error_code = SaveLoadErrorCode::HostCheckpointRequired;
+        res.message    = "Save requires its bound .hostcp companion checkpoint (load via loadHostCheckpointAtomic): " +
+                         label;
+        return res;
+    }
+
+    if (hasExplicitExecState && explicitExecState != sd.exec_state) {
+        res.error_code = SaveLoadErrorCode::CorruptLayout;
+        res.message    = "Host checkpoint exec_state disagrees with LSS2 header exec_state in " + label;
+        return res;
+    }
+    const uint32_t restoredExecState = hasExplicitExecState ? explicitExecState : sd.exec_state;
 
     // 2 & 3. Shared game identity, header hash, and schema version validation
     bool needsMigrate = false;
@@ -1485,14 +1518,32 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
                                          size_t rawLen,
                                          const std::string& label,
                                          const SaveLoadOptions& opts) {
-    return loadSaveAtomicImpl(rawBytes, rawLen, label, opts, nullptr, AE_EXEC_RUNNING);
+    return loadSaveAtomicImpl(rawBytes, rawLen, label, opts, nullptr, false, AE_EXEC_RUNNING);
 }
 
 SaveLoadResult StepperV3::loadHostCheckpointAtomic(const HostCheckpointV3& checkpoint,
                                                    const SaveLoadOptions& opts) {
-    const std::vector<uint8_t> encoded = checkpoint.save.encode();
+    if (checkpoint.save.host_checkpoint_binding_hash != 0ULL) {
+        constexpr uint64_t kHostCheckpointBindingSeed = 0x41454843424E44ULL;
+        const auto raw = checkpoint.encodePendingQueue();
+        const uint64_t h = raw.empty()
+            ? ae::core::xxh3_64("", 0u, kHostCheckpointBindingSeed)
+            : ae::core::xxh3_64(raw.data(), raw.size(), kHostCheckpointBindingSeed);
+        const uint64_t expectedBinding = (h != 0ULL) ? h : 1ULL;
+        if (checkpoint.save.host_checkpoint_binding_hash != expectedBinding) {
+            SaveLoadResult r;
+            r.error_code = SaveLoadErrorCode::CorruptLayout;
+            r.message    = "HostCheckpointV3 pending queue digest does not match bound LSS2 save";
+            return r;
+        }
+    }
+    SaveV3 boundCopy = checkpoint.save;
+    if (boundCopy.host_checkpoint_binding_hash == 0ULL) {
+        boundCopy.exec_state = checkpoint.exec_state;
+    }
+    const std::vector<uint8_t> encoded = boundCopy.encode();
     return loadSaveAtomicImpl(encoded.data(), encoded.size(), "<host_checkpoint>", opts,
-                              &checkpoint.pending_paused, checkpoint.exec_state);
+                              &checkpoint.pending_paused, true, checkpoint.exec_state);
 }
 
 SaveLoadResult StepperV3::loadSaveFileAtomic(const std::string& filePath,
@@ -1791,6 +1842,7 @@ void StepperV3::publishCommittedSnapshot() {
     snap->seed                 = seed_;
     snap->config_xxh3_64       = configHash_;
     snap->data_pack_xxh3_64    = dataPackHash_;
+    snap->exec_state           = committedSummary_.exec_state;
     snap->pending_paused_count = pausedQueue_.size() + openDrainedPaused_.size();
     snap->commit_wall_ns       = commitWallNs_;
     snap->tick_period_ns  = plugin_ ? plugin_->tickNs() : 0;
@@ -1843,6 +1895,7 @@ std::shared_ptr<const CommittedFrameSnapshotV3> StepperV3::acquireCommittedSnaps
         snap->seed                 = seed_;
         snap->config_xxh3_64       = configHash_;
         snap->data_pack_xxh3_64    = dataPackHash_;
+        snap->exec_state           = committedSummary_.exec_state;
         snap->pending_paused_count = pendingPausedAtomic_.load(std::memory_order_acquire);
         snap->commit_wall_ns       = commitWallNs_;
         snap->tick_period_ns  = plugin_ ? plugin_->tickNs() : 0;

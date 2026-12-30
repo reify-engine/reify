@@ -121,6 +121,7 @@ enum class SaveLoadErrorCode : uint8_t {
     UnsupportedSchemaVersion = 11,
     MigrationUnavailable     = 12,
     PluginRejected           = 13,
+    HostCheckpointRequired   = 14,
 };
 
 const char* saveLoadErrorCodeName(SaveLoadErrorCode c) noexcept;
@@ -154,6 +155,7 @@ struct SaveV3 {
     uint64_t                      state_hash_64     = 0;
     uint64_t                      payload_xxh3_64              = 0;
     uint64_t                      host_checkpoint_binding_hash = 0;
+    uint32_t                      exec_state                   = AE_EXEC_RUNNING;
     std::vector<uint8_t>          payload;
 
     std::vector<uint8_t> encode() const;     // Canonical "LSS2"
@@ -371,6 +373,7 @@ struct CommittedFrameSnapshotV3 {
     uint64_t                    seed                 = 0;
     uint64_t                    config_xxh3_64       = 0;
     uint64_t                    data_pack_xxh3_64    = 0;
+    uint32_t                    exec_state           = AE_EXEC_RUNNING;
     size_t                      pending_paused_count = 0;
     int64_t                     commit_wall_ns  = 0;    // Monotonic steady_clock commit timestamp (presentation only)
     int64_t                     tick_period_ns  = 0;    // Base simulation tick period in nanoseconds
@@ -490,8 +493,8 @@ public:
     size_t                 allocated_bytes() const noexcept;
     uint64_t               stateCopyCount() const noexcept { return stateCopyCount_; }
     uint64_t               stateCopyBytesTotal() const noexcept { return stateCopyBytesTotal_; }
-    size_t                 pendingPausedCount() const noexcept { return pausedQueue_.size() + openDrainedPaused_.size(); }
-    size_t                 pendingInputCount() const noexcept { return pausedQueue_.size() + openDrainedPaused_.size(); }
+    size_t                 pendingPausedCount() const noexcept { return pendingPausedAtomic_.load(std::memory_order_acquire); }
+    size_t                 pendingInputCount() const noexcept { return pendingPausedAtomic_.load(std::memory_order_acquire); }
     void                   adoptPendingPausedFrom(const StepperV3& src);
 
 private:
@@ -531,7 +534,8 @@ private:
                                       const std::string& label,
                                       const SaveLoadOptions& opts,
                                       const std::vector<PendingPausedCommandV3>* pendingPaused,
-                                      uint32_t restoredExecState);
+                                      bool hasExplicitExecState,
+                                      uint32_t explicitExecState);
 
     std::shared_ptr<PluginV3>      plugin_;
     uint64_t                       seed_ = 0;
@@ -964,6 +968,7 @@ struct SaveWalReplayOptions {
     uint64_t        tick_limit                    = 0u;
     bool            has_speed_override            = false;
     AeHostSpeedV3   speed_override                = ae_host_speed_v3_make(1u, 1u);
+    bool            capture_recorded_tail         = false;
 };
 
 struct SaveWalReplayResult {
@@ -992,6 +997,7 @@ struct SaveWalReplayResult {
     std::vector<std::vector<AeAudioEventV3>> audio_events_per_tick;
     std::vector<PendingPausedCommandV3>      pending_paused;
     SaveV3                         final_save;
+    TapeV3                         recorded_tail_tape;
 };
 
 // Atomically loads a baseline LSS2/LSS1 save into an isolated staging StepperV3, replays the .aei3 WAL

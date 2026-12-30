@@ -1653,9 +1653,8 @@ int opRun(const WorkerArgs& args) {
         }
         recorded_init_speed_num = tapeView.header.speed_num;
         recorded_init_speed_den = tapeView.header.speed_den ? tapeView.header.speed_den : 1u;
-        const bool includeTerminalBoundary =
-            (!canonicalRes.finished && !canonicalRes.paused &&
-             ticks_advanced == replay_tape.header.tick_count);
+        const bool includeBoundaryAtFinalTick =
+            (canonicalRes.halted_while_paused || canonicalRes.trailing_boundary_applied);
         recorded_v3.clear();
         recorded_v1.clear();
         recorded_payload.clear();
@@ -1666,11 +1665,7 @@ int opRun(const WorkerArgs& args) {
                     (ev.source == ae::core::kTapeSourceHostControl &&
                      ev.action == ae::core::kTapeHostActionSpeed);
                 const bool isPausedCmd = ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u);
-                if (!includeTerminalBoundary) {
-                    if (!(canonicalRes.paused && (isHostSpeed || isPausedCmd))) {
-                        continue;
-                    }
-                } else if (!isHostSpeed && !isPausedCmd) {
+                if (!includeBoundaryAtFinalTick || (!isHostSpeed && !isPausedCmd)) {
                     continue;
                 }
             }
