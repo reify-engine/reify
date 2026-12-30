@@ -1968,7 +1968,7 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
         EXPECT(!coreInc.empty());
         if (!coreInc.empty()) {
             auto writePluginSrc = [&](const fs::path& p, int tickHz, int extraStateBytes, int reloadBonus,
-                                      bool emitReloadHook = true) {
+                                      bool emitReloadHook = true, bool emitPausedHook = false) {
                 std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
                 ofs << "#include \"ae/abi_v3.h\"\n"
                     << "#include <cstdint>\n"
@@ -2043,6 +2043,21 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     << "    }\n"
                     << "    return AE_V3_OK;\n"
                     << "}\n"
+                    << "static int apply_paused_cmd(void* state, const AeInputEventV3* ev,\n"
+                    << "                            const uint8_t*, AeCommandResultV3* outRes) {\n"
+                    << "    auto* s = static_cast<HrState*>(state);\n"
+                    << "    if (!s || !ev || !outRes) return AE_V3_ERR_INVALID_ARG;\n"
+                    << "    std::memset(outRes, 0, sizeof(*outRes));\n"
+                    << "    outRes->command_id = ev->command_id;\n"
+                    << "    if (ev->action == 7u) {\n"
+                    << "        s->score += 13;\n"
+                    << "        outRes->status = AE_CMD_REJECTED;\n"
+                    << "        return AE_V3_OK;\n"
+                    << "    }\n"
+                    << "    s->score += static_cast<int32_t>(ev->tick) + ev->v[0];\n"
+                    << "    outRes->status = AE_CMD_ACCEPTED;\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
                     << "static int save_state(const void* st, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
                     << "    if (!outLen) return AE_V3_ERR_INVALID_ARG;\n"
                     << "    *outLen = sizeof(HrState);\n"
@@ -2111,6 +2126,7 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     << "        g_api.create_v3            = create_v3;\n"
                     << "        g_api.destroy              = destroy_v3;\n"
                     << "        g_api.step_v3              = step_v3;\n"
+                    << (emitPausedHook ? "        g_api.apply_paused_command = apply_paused_cmd;\n" : "")
                     << "        g_api.save_state           = save_state;\n"
                     << "        g_api.load_state           = load_state;\n"
                     << "        g_api.extract_entities     = extract_entities;\n"
@@ -2247,7 +2263,6 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
 
                 // StepperV3::hotReload must preserve AE_EXEC_FINISHED in lastCommitted().exec_state
                 {
-                    // Compile a tiny plugin that finishes on action 4 so we can test hotReload after AE_EXEC_FINISHED
                     StepperV3 finSt(basePlug, 91ULL);
                     AeInputEventV3 fEv{};
                     fEv.action = 4u;
@@ -2256,6 +2271,340 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     const auto finHr = finSt.hotReload(v2So.string());
                     EXPECT(finHr.ok);
                     EXPECT(finSt.lastCommitted().exec_state == AE_EXEC_FINISHED);
+
+                    // Once AE_EXEC_FINISHED is committed, begin/stepCommitted/applyPausedCommand must reject!
+                    bool beginRejected = false;
+                    try {
+                        (void)finSt.begin({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    } catch (const SessionError& e) {
+                        beginRejected = (e.code == "INPUT_AFTER_FINISH");
+                    }
+                    EXPECT(beginRejected);
+
+                    bool stepRejected = false;
+                    try {
+                        (void)finSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    } catch (const SessionError& e) {
+                        stepRejected = (e.code == "INPUT_AFTER_FINISH");
+                    }
+                    EXPECT(stepRejected);
+
+                    bool pausedRejected = false;
+                    try {
+                        AeInputEventV3 pev{};
+                        pev.action = 1u;
+                        AeCommandResultV3 pres{};
+                        (void)finSt.applyPausedCommand(pev, nullptr, 0u, pres);
+                    } catch (const SessionError& e) {
+                        pausedRejected = (e.code == "INPUT_AFTER_FINISH");
+                    }
+                    EXPECT(pausedRejected);
+                }
+
+                // CanonicalTapeStepperV3 reuse after AE_EXEC_FINISHED + replayTapeFileStreamingV3 finish/prepass parity
+                {
+                    TapeV3 finTape{};
+                    std::memcpy(finTape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                    finTape.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                    finTape.header.tick_hz     = basePlug->tickHz();
+                    finTape.header.seed        = 92ULL;
+                    finTape.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                    finTape.header.tick_count  = 5u;
+                    finTape.header.speed_num   = 1u;
+                    finTape.header.speed_den   = 1u;
+                    std::snprintf(finTape.header.game_id, sizeof(finTape.header.game_id), "hr_immutable_test");
+                    AeInputEventV3 fEv{};
+                    fEv.tick = 1u; fEv.command_id = 1u; fEv.action = 4u;
+                    finTape.events.push_back(fEv);
+                    finTape.header.event_count = 1u;
+
+                    TapeV3 okTape = finTape;
+                    okTape.events.clear();
+                    okTape.header.event_count = 0u;
+                    okTape.header.tick_count  = 4u;
+
+                    // Reuse same CanonicalTapeStepperV3 instance across finishing tape -> second normal tape
+                    ae::core::CanonicalTapeStepperV3 reuseStep;
+                    ae::core::CanonicalTapeViewV3 tv1{};
+                    tv1.header = finTape.header; tv1.events = finTape.events.data(); tv1.event_count = finTape.events.size();
+                    EXPECT(reuseStep.init(basePlug->api(), basePlug->spec(), tv1, nullptr, 0u, nullptr, 0u).ok);
+                    uint32_t steps1 = 0u;
+                    while (reuseStep.currentTickIndex() < reuseStep.plannedTicks() &&
+                           !reuseStep.haltedWhilePaused() && !reuseStep.haltedFinished()) {
+                        ae::core::CanonicalStepOutputV3 tr{};
+                        EXPECT(reuseStep.stepNextTick(tr).ok);
+                        if (!tr.advanced) break;
+                        ++steps1;
+                    }
+                    EXPECT(steps1 == 2u && reuseStep.haltedFinished());
+
+                    ae::core::CanonicalTapeViewV3 tv2{};
+                    tv2.header = okTape.header; tv2.events = nullptr; tv2.event_count = 0u;
+                    EXPECT(reuseStep.init(basePlug->api(), basePlug->spec(), tv2, nullptr, 0u, nullptr, 0u).ok);
+                    EXPECT(!reuseStep.haltedFinished());
+                    uint32_t steps2 = 0u;
+                    while (reuseStep.currentTickIndex() < reuseStep.plannedTicks() &&
+                           !reuseStep.haltedWhilePaused() && !reuseStep.haltedFinished()) {
+                        ae::core::CanonicalStepOutputV3 tr{};
+                        EXPECT(reuseStep.stepNextTick(tr).ok);
+                        if (!tr.advanced) break;
+                        ++steps2;
+                    }
+                    EXPECT(steps2 == 4u && !reuseStep.haltedFinished());
+
+                    // replayTapeFileStreamingV3 matches replayTapeV3 on AE_EXEC_FINISHED & rejects post-finish input
+                    const fs::path finPath = tmpRoot / "stream_fin.aei3";
+                    finTape.write(finPath.string());
+                    const auto memRep = replayTapeV3(basePlug, finTape);
+                    const auto stmRep = replayTapeFileStreamingV3(basePlug, finPath.string());
+                    EXPECT(stmRep.finished && stmRep.ticksExecuted == memRep.ticksExecuted && stmRep.ticksExecuted == 2u);
+                    EXPECT(stmRep.finalStateHash == memRep.finalStateHash);
+
+                    TapeV3 postFin = finTape;
+                    AeInputEventV3 late{};
+                    late.tick = 2u; late.command_id = 2u; late.action = 1u;
+                    postFin.events.push_back(late);
+                    postFin.header.event_count = 2u;
+                    const fs::path postFinPath = tmpRoot / "stream_post_fin.aei3";
+                    postFin.write(postFinPath.string());
+                    bool stmPostThrew = false;
+                    try {
+                        (void)replayTapeFileStreamingV3(basePlug, postFinPath.string());
+                    } catch (const SessionError& e) {
+                        stmPostThrew = (e.code == "INPUT_AFTER_FINISH");
+                    }
+                    EXPECT(stmPostThrew);
+
+                    // Streaming prepass rejects out-of-bounds payload_offset/payload_len even with tickLimit=1
+                    TapeV3 badPl = okTape;
+                    AeInputEventV3 badEv{};
+                    badEv.tick = 3u; badEv.command_id = 9u; badEv.action = 1u;
+                    badEv.payload_offset = 0u; badEv.payload_len = 64u; // payload section is 0 bytes!
+                    badPl.events.push_back(badEv);
+                    badPl.header.event_count = 1u;
+                    const fs::path badPlPath = tmpRoot / "stream_bad_pl.aei3";
+                    badPl.write(badPlPath.string());
+                    bool badPlThrew = false;
+                    try {
+                        ReplayStreamOptionsV3 limOpts{};
+                        limOpts.hasTickLimit = true;
+                        limOpts.tickLimit    = 1u;
+                        (void)replayTapeFileStreamingV3(basePlug, badPlPath.string(), {}, {}, limOpts);
+                    } catch (const SessionError& e) {
+                        badPlThrew = (e.code == "TAPE_DAMAGED");
+                    }
+                    EXPECT(badPlThrew);
+
+                    // replaySaveWithWalBytesV3 preserves AE_EXEC_FINISHED when committing into liveStepper
+                    StepperV3 liveFin(basePlug, 92ULL);
+                    const auto baseEnc = liveFin.save().encode();
+                    const auto finBytes = [&]() {
+                        std::ifstream ifs(finPath, std::ios::binary);
+                        return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                                                    std::istreambuf_iterator<char>());
+                    }();
+                    const auto walRes = replaySaveWithWalBytesV3(
+                        basePlug, baseEnc.data(), baseEnc.size(),
+                        finBytes.data(), finBytes.size(), {}, {}, {}, &liveFin);
+                    EXPECT(walRes.ok && walRes.finished && walRes.final_tick == 2u);
+                    EXPECT(liveFin.lastCommitted().exec_state == AE_EXEC_FINISHED);
+                    bool postWalRejected = false;
+                    try {
+                        (void)liveFin.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    } catch (const SessionError& e) {
+                        postWalRejected = (e.code == "INPUT_AFTER_FINISH");
+                    }
+                    EXPECT(postWalRejected);
+                }
+
+                // Observer invariance: StepperV3::applyPausedCommand returning AE_CMD_REJECTED must produce
+                // 0-bit identical state with vs without acquireCommittedSnapshot()
+                {
+                    const fs::path pausedSrc = tmpRoot / "hr_paused.cpp";
+                    const fs::path pausedSo  = tmpRoot / "libhr_paused.so";
+                    writePluginSrc(pausedSrc, 60, 0, 0, false, true);
+                    std::string pLog;
+                    EXPECT(compileTempPluginSo(pausedSrc, pausedSo, coreInc, pLog));
+                    if (fs::exists(pausedSo)) {
+                        auto pPlug = PluginV3::load(pausedSo.string());
+                        StepperV3 stNoObs(pPlug, 123ULL);
+                        StepperV3 stWithObs(pPlug, 123ULL);
+                        const auto heldSnap = stWithObs.acquireCommittedSnapshot();
+                        EXPECT(heldSnap != nullptr);
+
+                        AeInputEventV3 rejEv{};
+                        rejEv.tick = 0u; rejEv.command_id = 77u; rejEv.action = 7u; // returns AE_CMD_REJECTED + mutates score
+                        AeCommandResultV3 r1{}, r2{};
+                        EXPECT(stNoObs.applyPausedCommand(rejEv, nullptr, 0u, r1) && r1.status == AE_CMD_REJECTED);
+                        EXPECT(stWithObs.applyPausedCommand(rejEv, nullptr, 0u, r2) && r2.status == AE_CMD_REJECTED);
+
+                        const auto c1 = stNoObs.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                        const auto c2 = stWithObs.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                        EXPECT(c1.summary.state_hash_64 == c2.summary.state_hash_64);
+                    }
+                }
+
+                // HostCheckpointV3 cryptographic binding rejects stale companion at identical (tick, state_hash)
+                // AND concurrent write/read stress under TSan has 0 torn reads
+                {
+                    StepperV3 stA(basePlug, 555ULL);
+                    stA.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const HostCheckpointV3 cpEmpty = stA.saveHostCheckpoint();
+
+                    AeInputEventV3 qEv{};
+                    qEv.tick = 1u; qEv.command_id = 9u; qEv.action = 1u; qEv.v[0] = 42;
+                    AeCommandResultV3 qRes{};
+                    EXPECT(!stA.applyPausedCommand(qEv, nullptr, 0u, qRes));
+                    const HostCheckpointV3 cpQueued = stA.saveHostCheckpoint();
+                    EXPECT(cpEmpty.save.tick == cpQueued.save.tick &&
+                           cpEmpty.save.state_hash_64 == cpQueued.save.state_hash_64 &&
+                           cpQueued.pending_paused.size() == 1u);
+
+                    const fs::path pathA = tmpRoot / "cp_bind_a.lss2";
+                    const fs::path pathB = tmpRoot / "cp_bind_b.lss2";
+                    cpEmpty.write(pathA.string());
+                    cpQueued.write(pathB.string());
+
+                    // Swapping A's stale empty companion onto B's LSS2 must fail closed with CHECKPOINT_MISMATCH!
+                    const fs::path staleComp = HostCheckpointV3::defaultCompanionPath(pathA.string());
+                    bool swapRejected = false;
+                    try {
+                        (void)HostCheckpointV3::read(pathB.string(), staleComp.string());
+                    } catch (const SessionError& e) {
+                        swapRejected = (e.code == "CHECKPOINT_MISMATCH");
+                    }
+                    EXPECT(swapRejected);
+
+                    // Concurrent multi-threaded HostCheckpointV3::write + read stress on shared path
+                    const fs::path sharedPath = tmpRoot / "cp_concurrent.lss2";
+                    cpEmpty.write(sharedPath.string());
+                    std::atomic<bool> stopIo{false};
+                    std::atomic<int>  ioErrs{0};
+                    std::thread w1([&]() {
+                        for (int i = 0; i < 20; ++i) {
+                            try { cpEmpty.write(sharedPath.string()); } catch (...) { ioErrs.fetch_add(1); break; }
+                        }
+                    });
+                    std::thread w2([&]() {
+                        for (int i = 0; i < 20; ++i) {
+                            try { cpQueued.write(sharedPath.string()); } catch (...) { ioErrs.fetch_add(1); break; }
+                        }
+                    });
+                    std::thread rd([&]() {
+                        while (!stopIo.load(std::memory_order_acquire)) {
+                            try {
+                                const auto got = HostCheckpointV3::read(sharedPath.string());
+                                if (got.save.tick != 1u || got.pending_paused.size() > 1u) {
+                                    ioErrs.fetch_add(1);
+                                    break;
+                                }
+                            } catch (...) {
+                                ioErrs.fetch_add(1);
+                                break;
+                            }
+                        }
+                    });
+                    w1.join();
+                    w2.join();
+                    stopIo.store(true, std::memory_order_release);
+                    rd.join();
+                    EXPECT(ioErrs.load() == 0);
+                }
+
+                // Concurrent saveFromSnapshot() vs loadHostCheckpointAtomic(): zero torn seed & zero bypassed pending queue
+                {
+                    StepperV3 st1(basePlug, 1001ULL);
+                    st1.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const HostCheckpointV3 cpSeed1Empty = st1.saveHostCheckpoint();
+
+                    StepperV3 st2(basePlug, 2002ULL);
+                    st2.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    st2.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    AeInputEventV3 qEv{};
+                    qEv.tick = 2u; qEv.command_id = 5u; qEv.action = 1u;
+                    AeCommandResultV3 qRes{};
+                    EXPECT(!st2.applyPausedCommand(qEv, nullptr, 0u, qRes));
+                    const HostCheckpointV3 cpSeed2Queued = st2.saveHostCheckpoint();
+
+                    StepperV3 target(basePlug, 1001ULL);
+                    EXPECT(target.loadHostCheckpointAtomic(cpSeed1Empty).ok);
+
+                    std::atomic<bool> stopSnap{false};
+                    std::atomic<int>  snapErrs{0};
+                    std::thread snapReader([&]() {
+                        while (!stopSnap.load(std::memory_order_acquire)) {
+                            try {
+                                const SaveV3 sv = target.saveFromSnapshot();
+                                // Standalone saveFromSnapshot MUST ONLY succeed for cpSeed1Empty (tick=1, seed=1001)!
+                                // If it ever returns tick=2 or seed=2002, pending_paused visibility or seed coherence tore!
+                                if (sv.tick != 1u || sv.seed != 1001ULL) {
+                                    snapErrs.fetch_add(1);
+                                    break;
+                                }
+                            } catch (const SessionError& e) {
+                                if (e.code != "SAVE_PENDING_QUEUE_NONEMPTY") {
+                                    snapErrs.fetch_add(1);
+                                    break;
+                                }
+                            } catch (...) {
+                                snapErrs.fetch_add(1);
+                                break;
+                            }
+                        }
+                    });
+                    for (int i = 0; i < 40; ++i) {
+                        EXPECT(target.loadHostCheckpointAtomic((i % 2 == 0) ? cpSeed2Queued : cpSeed1Empty).ok);
+                    }
+                    stopSnap.store(true, std::memory_order_release);
+                    snapReader.join();
+                    EXPECT(snapErrs.load() == 0);
+                }
+
+                // SessionV3 race between AE_EXEC_FINISHED commit and concurrent setSpeed/pushInput (0 gap, TSan clean)
+                {
+                    SessionRequestV3 sreq{};
+                    sreq.plugin   = basePlug;
+                    sreq.seed     = 707ULL;
+                    sreq.paced    = false;
+                    sreq.maxSteps = 8u;
+                    auto sess = SessionV3::open(sreq);
+                    AeInputEventV3 fEv{};
+                    fEv.action = 4u;
+                    (void)sess->pushInput(fEv);
+                    sess->start();
+                    std::thread racer([&]() {
+                        int preFinishPushes = 0;
+                        for (int i = 0; i < 40; ++i) {
+                            sess->setSpeed(2u, 1u);
+                            sess->setSpeed(0u, 1u);
+                            if (preFinishPushes < 2 || sess->phase() == Phase::Ended) {
+                                AeInputEventV3 extra{};
+                                extra.action = 1u;
+                                try {
+                                    (void)sess->pushInput(extra);
+                                    ++preFinishPushes;
+                                } catch (...) {}
+                            }
+                            sess->setSpeed(1u, 1u);
+                        }
+                    });
+                    EXPECT(sess->wait(5000.0));
+                    racer.join();
+                    EXPECT(sess->phase() == Phase::Ended);
+                    // Post-finish calls must be ignored / rejected cleanly with zero tape corruption
+                    sess->setSpeed(0u, 1u);
+                    {
+                        AeInputEventV3 postFin{};
+                        postFin.action = 1u;
+                        bool threw = false;
+                        try { (void)sess->pushInput(postFin); } catch (const SessionError&) { threw = true; }
+                        EXPECT(threw);
+                    }
+                    const auto tPath = tmpRoot / "session_finish_race.aei3";
+                    sess->writeTape(tPath.string());
+                    const auto rep = replayTapeFileStreamingV3(basePlug, tPath.string());
+                    EXPECT(rep.finished && rep.finalStateHash == sess->digest().finalStateHash);
+                    sess->stop();
                 }
                 const auto snapAfter = hrSt.acquireCommittedSnapshot();
                 EXPECT(snapAfter != nullptr);

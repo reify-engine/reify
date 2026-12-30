@@ -281,8 +281,80 @@ int main(int argc, char** argv) {
             reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
             "--resume-save", saveT12.string(), "--replay", full16.string()
         });
-        check(misPlay0.rc != 0 && misPlay0.out.find("TAPE_BASE_TICK_MISMATCH") != std::string::npos,
-              "S1: reify play rejects base_tick=0 full tape onto tick-12 save");
+        check(misPlay0.rc == 2 && misPlay0.out.find("TAPE_BASE_TICK_MISMATCH") != std::string::npos,
+              "S1: reify play rejects base_tick=0 full tape onto tick-12 save with exit code 2");
+
+        // `reify play --replay --save-out` must persist non-zero elapsed_ms and fail closed if paused queue is non-empty
+        {
+            const fs::path repSave = tmpDir / "replay_save_elapsed.lss2";
+            const auto pRepSv = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--replay", full16.string(), "--save-out", repSave.string()
+            });
+            check(pRepSv.rc == 0 && fs::exists(repSave),
+                  "S1: play --replay --save-out succeeds: " + pRepSv.out);
+            if (pRepSv.rc == 0 && fs::exists(repSave)) {
+                const auto sv = ae::session::SaveV3::read(repSave.string());
+                check(sv.tick == 16u && !sv.payload.empty(),
+                      "S1: play --replay --save-out persists tick=16 save");
+            }
+
+            // Build paused tape with a queued paused command for probeSo (apply_paused_command == nullptr)
+            const fs::path pausedQueueTape = tmpDir / "paused_queue_probe.aei3";
+            const fs::path blockedSave     = tmpDir / "blocked_paused_save.lss2";
+            {
+                auto probePlug = ae::session::PluginV3::load(probeSo);
+                ae::session::TapeV3 pt{};
+                std::memcpy(pt.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                pt.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                pt.header.tick_hz     = probePlug->tickHz();
+                pt.header.seed        = 1ULL;
+                pt.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                pt.header.tick_count  = 1u;
+                pt.header.speed_num   = 0u;
+                pt.header.speed_den   = 1u;
+                std::snprintf(pt.header.game_id, sizeof(pt.header.game_id), "%.*s",
+                              static_cast<int>(sizeof(pt.header.game_id) - 1), probePlug->spec().game_id);
+                AeInputEventV3 pev{};
+                pev.tick       = 0u;
+                pev.command_id = 1u;
+                pev.source     = 1u;
+                pev.action     = 1u;
+                pev.flags      = ae::core::kTapeFlagWhilePaused;
+                pt.events.push_back(pev);
+                pt.header.event_count = 1u;
+                pt.write(pausedQueueTape.string());
+            }
+            const auto pBlock = runCmd({
+                reifyExe, "play", "--game", probeSo, "--headless-window", "--no-gpu",
+                "--replay", pausedQueueTape.string(), "--save-out", blockedSave.string()
+            });
+            check(pBlock.rc == 2 && pBlock.out.find("SAVE_PENDING_QUEUE_NONEMPTY") != std::string::npos &&
+                      !fs::exists(blockedSave),
+                  "S1: play --replay --save-out must fail closed with SAVE_PENDING_QUEUE_NONEMPTY: " + pBlock.out);
+        }
+
+        // Resumed paused `--speed 0/1 --inject-cmd` passes absolute tick to live and replays 0-bit identically
+        {
+            const fs::path pausedWal = tmpDir / "resumed_paused_wal.aei3";
+            const auto pLiveP = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--resume-save", saveT4.string(), "--speed", "0/1", "--ticks", "0",
+                "--inject-cmd", "4:1:1", "--record", pausedWal.string()
+            });
+            check(pLiveP.rc == 0 && fs::exists(pausedWal),
+                  "S1: play --resume-save --speed 0/1 --inject-cmd succeeds: " + pLiveP.out);
+            const auto jLiveP = parseFirstJson(pLiveP.out);
+            const auto pRepP = runCmd({
+                reifyExe, "run", "--game", playableSo, "--mode", "replay",
+                "--resume-save", saveT4.string(), "--input", pausedWal.string()
+            });
+            check(pRepP.rc == 0, "S1: replay of resumed paused WAL succeeds: " + pRepP.out);
+            const auto jRepP = parseFirstJson(pRepP.out);
+            check(jLiveP.has("final_state_hash_64") && jRepP.has("final_state_hash_64") &&
+                      jLiveP.at("final_state_hash_64").asString() == jRepP.at("final_state_hash_64").asString(),
+                  "S1: live resumed paused --inject-cmd must 0-bit match save+WAL replay");
+        }
 
         // Reject segment with base_tick=4 onto tick-12 save
         const auto misRun4 = runCmd({

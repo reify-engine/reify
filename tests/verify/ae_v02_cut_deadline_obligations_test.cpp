@@ -1571,6 +1571,116 @@ void testCliEndToEnd(const std::string& reify_bin, const std::string& game_so, c
             require(!ob_leak_doc.at("ok").asBool() &&
                     ob_leak_doc.at("error_code").asString() == "LEAK_DETECTED",
                     "CLI obligations leak spec must emit LEAK_DETECTED");
+
+            // (viii) Unpinned tape (config_hash=0) paired with non-empty --config must exit 2 CONFIG_HASH_MISMATCH
+            const fs::path nonEmptyCfg = tmp_dir / "nonempty.cfg";
+            {
+                std::ofstream ofs(nonEmptyCfg, std::ios::binary | std::ios::trunc);
+                ofs << "cfg=1";
+            }
+            const CmdResult ob_unpin_cfg = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--config", nonEmptyCfg.string(),
+                "--history-a", ha_ok.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_unpin_cfg.rc == 2,
+                    "CLI obligations unpinned tape + non-empty --config must exit 2, got " +
+                        std::to_string(ob_unpin_cfg.rc));
+            require(Json::parse(ob_unpin_cfg.out).at("error_code").asString() == "CONFIG_HASH_MISMATCH",
+                    "Expected CONFIG_HASH_MISMATCH for unpinned tape with non-empty --config");
+
+            // (ix) Ordinary event at ev.tick == header.tick_count must exit 2 TAPE_DAMAGED
+            const fs::path ha_oob = tmp_dir / "ob_ha_oob.aei3";
+            {
+                AeInputEventV3 oob{};
+                oob.tick       = 4ULL; // == tick_count (4)
+                oob.source     = 1u;
+                oob.command_id = 99u;
+                oob.action     = 1u;
+                oob.v[0]       = 1;
+                writeInputTapeV3(ha_oob.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL, 0ULL, 1u, 1u, 4u, {oob}, {});
+            }
+            const CmdResult ob_oob = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_oob.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_oob.rc == 2 &&
+                        Json::parse(ob_oob.out).at("error_code").asString() == "TAPE_DAMAGED",
+                    "CLI obligations event at ev.tick == tick_count must exit 2 TAPE_DAMAGED: " + ob_oob.out);
+
+            // (x) Invalid host speed event (speed_den == 0) propagates CLOCK_INVALID (exit 2), not UNREACHABLE_SAVE_PAIR
+            const fs::path ha_bad_spd = tmp_dir / "ob_ha_bad_spd.aei3";
+            {
+                AeInputEventV3 badSpd{};
+                badSpd.tick   = 1ULL;
+                badSpd.source = ae::core::kTapeSourceHostControl;
+                badSpd.action = ae::core::kTapeHostActionSpeed;
+                badSpd.v[0]   = 1;
+                badSpd.v[1]   = 0; // invalid speed_den
+                writeInputTapeV3(ha_bad_spd.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL, 0ULL, 1u, 1u, 4u, {badSpd}, {});
+            }
+            const CmdResult ob_bad_spd = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_bad_spd.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_bad_spd.rc == 2 &&
+                        Json::parse(ob_bad_spd.out).at("error_code").asString() == "CLOCK_INVALID",
+                    "CLI obligations invalid speed event must exit 2 CLOCK_INVALID: " + ob_bad_spd.out);
+
+            // (xi) Post-finish input in history tape must exit 2 INPUT_AFTER_FINISH
+            const fs::path ha_post_fin = tmp_dir / "ob_ha_post_fin.aei3";
+            {
+                AeInputEventV3 finEv{};
+                finEv.tick       = 1ULL;
+                finEv.source     = 1u;
+                finEv.command_id = 1u;
+                finEv.action     = 4u; // finishes game_v3_full
+                finEv.v[0]       = 1;
+                AeInputEventV3 lateEv{};
+                lateEv.tick       = 2ULL;
+                lateEv.source     = 1u;
+                lateEv.command_id = 2u;
+                lateEv.action     = 1u;
+                lateEv.v[0]       = 1;
+                writeInputTapeV3(ha_post_fin.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL, 0ULL, 1u, 1u, 4u, {finEv, lateEv}, {});
+            }
+            const CmdResult ob_post_fin = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_post_fin.string(), "--history-b", hb_ok.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_post_fin.rc == 2 &&
+                        Json::parse(ob_post_fin.out).at("error_code").asString() == "INPUT_AFTER_FINISH",
+                    "CLI obligations post-finish input must exit 2 INPUT_AFTER_FINISH: " + ob_post_fin.out);
+
+            // (xii) Paused command (kTapeFlagWhilePaused) at 0/1 speed is applied before halting
+            const fs::path ha_paused = tmp_dir / "ob_ha_paused.aei3";
+            const fs::path hb_paused = tmp_dir / "ob_hb_paused.aei3";
+            {
+                AeInputEventV3 pev{};
+                pev.tick       = 0ULL;
+                pev.source     = 1u;
+                pev.command_id = 11u;
+                pev.action     = 1u;
+                pev.v[0]       = 55;
+                pev.flags      = ae::core::kTapeFlagWhilePaused;
+                writeInputTapeV3(ha_paused.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL, 0ULL, 0u, 1u, 1u, {},    {});
+                writeInputTapeV3(hb_paused.string(), 20261227ULL, 60u, "v3_full_contract", 0ULL, 0ULL, 0u, 1u, 1u, {pev}, {});
+            }
+            const CmdResult ob_paused = runCmd({
+                reify_bin, "obligations", "--game", game_so,
+                "--history-a", ha_paused.string(), "--history-b", hb_paused.string(),
+                "--policy-tape", pol_ok.string(), "--horizon", "2"
+            });
+            require(ob_paused.rc == 0 || ob_paused.rc == 1,
+                    "CLI obligations paused 0/1 command must execute cleanly (rc 0 or 1, never operational error 2): " +
+                        ob_paused.out);
+            const Json jPaused = Json::parse(ob_paused.out);
+            require(jPaused.has("pair_id") || jPaused.has("ok"),
+                    "CLI obligations paused 0/1 command must emit structured report");
         }
     }
 }

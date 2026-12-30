@@ -172,6 +172,10 @@ public:
     }
 
     // Resets an initialized timeline to a restored state buffer at `base_tick`, preserving config & step callback.
+    // When resetting contiguously at the current confirmed or tip tick (`base_tick == confirmedTick()` or
+    // `base_tick == currentTick()` with `base_tick > 0`), preserves each peer's repeat-prediction seed from
+    // the immediately preceding tick (`base_tick - 1`) so delayed inputs match an uninterrupted timeline;
+    // jumping to any unrelated tick resets repeat-prediction seeds to zeroed `PeerInput{}`.
     [[nodiscard]] RollbackError reset(const void* initial_state,
                                       usize state_bytes,
                                       u64 base_tick = 0u);

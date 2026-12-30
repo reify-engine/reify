@@ -1235,11 +1235,11 @@ int main(int argc, char** argv) {
                 require(r.error_code == "TAPE_TAMPERED",
                         "[5d-tampered_wal] expected TAPE_TAMPERED, got " + r.error_code);
 
-                // CLI also fails cleanly with structured error JSON
+                // CLI also fails cleanly with structured error JSON (exit code 2 on tape integrity error)
                 auto prBad = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window",
                                      "--resume-save", save10kPath.string(),
                                      "--replay", badWalPath.string()});
-                require(prBad.rc == 1, "[5d-cli] tampered WAL must fail with exit 1");
+                require(prBad.rc == 2, "[5d-cli] tampered WAL must fail with exit 2");
                 Json pjBad = parseFirstJsonObject(prBad.out, "[5d-cli]");
                 require(pjBad.at("error_code").asString() == "TAPE_TAMPERED",
                         "[5d-cli] expected TAPE_TAMPERED");
@@ -1365,6 +1365,190 @@ int main(int argc, char** argv) {
                                    "--resume-save", saveAt4.string(), "--input", badWalTap.string()});
             require(pBadWal.rc != 0 && pBadWal.out.find("INPUT_AFTER_FINISH") != std::string::npos,
                     "[5e] save+WAL replay must reject post-finish input with INPUT_AFTER_FINISH: " + pBadWal.out);
+
+            // (5e-ii) `reify play --inject-cmd` with command strictly after finish tick must fail closed (exit 2)
+            auto pBadInj = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                   "--resume-save", saveAt4.string(), "--ticks", "5",
+                                   "--inject-cmd", "5:4:1", "--inject-cmd", "6:1:1"});
+            require(pBadInj.rc == 2 && pBadInj.out.find("INPUT_AFTER_FINISH") != std::string::npos,
+                    "[5e-ii] play --inject-cmd after finish must exit 2 with INPUT_AFTER_FINISH: " + pBadInj.out);
+
+            // (5e-iii) `reify fuzz --golden` passes cleanly on a valid finishing tape
+            {
+                const ae::session::TapeV3 contT = ae::session::TapeV3::read(contTape.string());
+                const auto contRep = ae::session::replayTapeV3(plugin, contT, {}, {}, false);
+                require(contRep.ticksExecuted == 6u, "[5e-iii] expected 6 executed ticks on finishing tape");
+                Json gJson = Json::object();
+                gJson["seed"]                = static_cast<int64_t>(77);
+                gJson["tape_path"]           = contTape.string();
+                gJson["final_state_hash_64"] = recHash;
+                gJson["state_chain_sha256"]  = contRep.stateChainSha256;
+                Json arr = Json::array();
+                for (const auto& s : contRep.summaries) {
+                    arr.push(ae::Sha256::hex(&s, sizeof(s)));
+                }
+                gJson["state_hashes"] = arr;
+                const fs::path goldenJsonPath = finDir / "finish_golden.json";
+                {
+                    std::ofstream ofs(goldenJsonPath, std::ios::binary | std::ios::trunc);
+                    ofs << gJson.dump(2) << "\n";
+                }
+                auto pFuzz = runCmd({reifyBin, "fuzz", "--game", gameFullSo, "--golden", goldenJsonPath.string(),
+                                     "--seed", "77", "--ticks", "5"});
+                require(pFuzz.rc == 0, "[5e-iii] fuzz --golden on valid finishing tape failed: " + pFuzz.out);
+                Json jFuzz = parseFirstJsonObject(pFuzz.out, "[5e-iii-fuzz]");
+                require(jFuzz.has("l4_golden") && jFuzz.at("l4_golden").at("match").asBool() &&
+                            jFuzz.at("l4_golden").at("expected_ticks").asU64() == 6u &&
+                            jFuzz.at("l4_golden").at("compared_ticks").asU64() == 6u,
+                        "[5e-iii] fuzz --golden must report l4_golden.match=true with 6 ticks: " + pFuzz.out);
+            }
+
+            // (5e-iiib) `reify play --replay --save-out` preserves positive elapsed_ms from game_v3_full
+            //           and `play --resume-save --speed 0/1 --inject-cmd` matches WAL replay 0-bit on apply_paused_command
+            {
+                const fs::path repSave = finDir / "cont_rep_save.lss2";
+                auto pRepSv = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                      "--replay", contTape.string(), "--save-out", repSave.string()});
+                require(pRepSv.rc == 0 && fs::exists(repSave),
+                        "[5e-iiib] play --replay --save-out failed: " + pRepSv.out);
+                const auto sv = ae::session::SaveV3::read(repSave.string());
+                require(sv.tick == 6u && sv.elapsed_ms > 0,
+                        "[5e-iiib] play --replay --save-out must preserve positive elapsed_ms, got " +
+                            std::to_string(sv.elapsed_ms));
+
+                const fs::path pWal = finDir / "full_paused_wal.aei3";
+                auto pLiveP = runCmd({reifyBin, "play", "--game", gameFullSo, "--headless-window", "--no-gpu",
+                                      "--resume-save", saveAt4.string(), "--speed", "0/1", "--ticks", "0",
+                                      "--inject-cmd", "4:1:7", "--record", pWal.string()});
+                require(pLiveP.rc == 0 && fs::exists(pWal),
+                        "[5e-iiib] play --resume-save --speed 0/1 --inject-cmd failed: " + pLiveP.out);
+                Json jLP = parseFirstJsonObject(pLiveP.out, "[5e-iiib-lp]");
+                auto pRepP = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                     "--resume-save", saveAt4.string(), "--input", pWal.string()});
+                require(pRepP.rc == 0, "[5e-iiib] run --resume-save paused WAL failed: " + pRepP.out);
+                Json jRP = parseFirstJsonObject(pRepP.out, "[5e-iiib-rp]");
+                require(jLP.at("final_state_hash_64").asString() == jRP.at("final_state_hash_64").asString(),
+                        "[5e-iiib] live paused --inject-cmd on apply_paused_command must 0-bit match WAL replay");
+            }
+
+            // (5e-iv) `reify run --mode replay --record` (in-process + --sandbox) trims post-finish host speed events
+            const fs::path lateSpdTap = finDir / "cont_finish_late_speed.aei3";
+            const fs::path trimInProc = finDir / "trimmed_inproc.aei3";
+            const fs::path trimSandbx = finDir / "trimmed_sandbox.aei3";
+            {
+                ae::session::TapeV3 t = buildFullTape(false);
+                AeInputEventV3 lateSpd{};
+                lateSpd.tick   = 7u;
+                lateSpd.source = ae::core::kTapeSourceHostControl;
+                lateSpd.action = ae::core::kTapeHostActionSpeed;
+                lateSpd.v[0]   = 2;
+                lateSpd.v[1]   = 1;
+                t.events.push_back(lateSpd);
+                t.header.event_count = static_cast<uint32_t>(t.events.size());
+                t.write(lateSpdTap.string());
+            }
+            for (int sb = 0; sb < 2; ++sb) {
+                const fs::path outTap = (sb == 0) ? trimInProc : trimSandbx;
+                std::vector<std::string> cmd = {reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                                "--input", lateSpdTap.string(), "--record", outTap.string()};
+                if (sb == 1) cmd.push_back("--sandbox");
+                auto pTrim = runCmd(cmd);
+                require(pTrim.rc == 0 && fs::exists(outTap),
+                        "[5e-iv] replay --record (sb=" + std::to_string(sb) + ") failed: " + pTrim.out);
+                const ae::session::TapeV3 trimmed = ae::session::TapeV3::read(outTap.string());
+                require(trimmed.header.tick_count == 6u,
+                        "[5e-iv] recorded finishing tape must have tick_count=6");
+                for (const auto& ev : trimmed.events) {
+                    require(ev.tick < trimmed.header.tick_count,
+                            "[5e-iv] recorded finishing tape must not retain events at or past tick_count");
+                }
+                auto pRe = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                   "--input", outTap.string()});
+                require(pRe.rc == 0, "[5e-iv] replaying trimmed recorded tape failed: " + pRe.out);
+                Json jRe = parseFirstJsonObject(pRe.out, "[5e-iv-re]");
+                require(jRe.at("final_tick").asU64() == 6u &&
+                        jRe.at("final_state_hash_64").asString() == recHash,
+                        "[5e-iv] trimmed recorded tape replay must match 0-bit: " + pRe.out);
+            }
+
+            // (5e-v) `reify run --mode pipe --record` stops cleanly on AE_EXEC_FINISHED & recorded tape replays 0-bit
+            const fs::path pipeRecTap = finDir / "pipe_finish.aei3";
+            const fs::path pipeOutDir = finDir / "pipe_out";
+            {
+                const std::string pipeScript =
+                    "printf '%s\\n' "
+                    "'{\"action\":0}' "
+                    "'{\"action\":0}' "
+                    "'{\"action\":0}' "
+                    "'{\"action\":0}' "
+                    "'{\"action\":0}' "
+                    "'{\"action\":4,\"move_x\":1}' "
+                    "'{\"action\":1,\"move_x\":1}' "
+                    "| \"" + reifyBin + "\" run --game \"" + gameFullSo + "\" --mode pipe --pipe-format jsonl --seed 77 --ticks 9 "
+                    "--out \"" + pipeOutDir.string() + "\" --record \"" + pipeRecTap.string() + "\"";
+                auto pPipe = runCmd({"/bin/sh", "-c", pipeScript});
+                require(pPipe.rc == 0 && fs::exists(pipeRecTap),
+                        "[5e-v] run --mode pipe --record failed: " + pPipe.out);
+                const Json jPipeRep = Json::parse(readTextFile(pipeOutDir / "pipe_report.json"));
+                require(jPipeRep.at("ticks_executed").asU64() == 6u &&
+                            jPipeRep.at("finished").asBool() &&
+                            jPipeRep.at("stopped_reason").asString() == "finished",
+                        "[5e-v] pipe_report.json must report finished=true at tick 6");
+                const ae::session::TapeV3 pTape = ae::session::TapeV3::read(pipeRecTap.string());
+                require(pTape.header.tick_count == 6u,
+                        "[5e-v] pipe recorded tape must halt at finishing tick 6, got " +
+                            std::to_string(pTape.header.tick_count));
+                auto pPipeRe = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                       "--input", pipeRecTap.string()});
+                require(pPipeRe.rc == 0, "[5e-v] replaying pipe recorded tape failed: " + pPipeRe.out);
+                Json jPipeRe = parseFirstJsonObject(pPipeRe.out, "[5e-v-re]");
+                require(jPipeRe.at("final_tick").asU64() == 6u &&
+                        jPipeRe.at("finished").asBool() &&
+                        jPipeRe.at("state_chain_sha256").asString() == jPipeRep.at("state_chain_sha256").asString(),
+                        "[5e-v] pipe recorded tape must replay 0-bit identically: " + pPipeRe.out);
+            }
+
+            // (5e-vi) `reify run --mode replay --resume-save` forwards --ticks, --speed 0/1,
+            //         accepts untagged relative WAL (_pad0 == 0, tick_count < save.tick), and rejects --sandbox (exit 2)
+            {
+                const fs::path untaggedRel = finDir / "untagged_rel.aei3";
+                ae::session::TapeV3 uRel = tailTape;
+                uRel.header._pad0 = 0u; // untagged relative WAL (tick_count=2 < save.tick=4)
+                uRel.write(untaggedRel.string());
+
+                auto pURel = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                     "--resume-save", saveAt4.string(), "--input", untaggedRel.string()});
+                require(pURel.rc == 0, "[5e-vi] untagged relative WAL must succeed: " + pURel.out);
+                Json jURel = parseFirstJsonObject(pURel.out, "[5e-vi-urel]");
+                require(jURel.at("final_tick").asU64() == 6u &&
+                        jURel.at("final_state_hash_64").asString() == recHash,
+                        "[5e-vi] untagged relative WAL must 0-bit match tagged WAL");
+
+                auto pLim1 = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                     "--resume-save", saveAt4.string(), "--input", recTail.string(),
+                                     "--ticks", "1"});
+                require(pLim1.rc == 0, "[5e-vi] run --resume-save --ticks 1 failed: " + pLim1.out);
+                Json jLim1 = parseFirstJsonObject(pLim1.out, "[5e-vi-lim1]");
+                require(jLim1.at("ticks").asU64() == 1u && jLim1.at("final_tick").asU64() == 5u,
+                        "[5e-vi] run --resume-save --ticks 1 must advance strictly 1 tick (4 -> 5): " + pLim1.out);
+
+                auto pPause = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                      "--resume-save", saveAt4.string(), "--input", recTail.string(),
+                                      "--speed", "0/1"});
+                require(pPause.rc == 0, "[5e-vi] run --resume-save --speed 0/1 failed: " + pPause.out);
+                Json jPause = parseFirstJsonObject(pPause.out, "[5e-vi-pause]");
+                require(jPause.at("ticks").asU64() == 0u && jPause.at("final_tick").asU64() == 4u,
+                        "[5e-vi] run --resume-save --speed 0/1 must halt at base tick 4 with 0 advanced ticks: " +
+                            pPause.out);
+
+                auto pSbReject = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                         "--resume-save", saveAt4.string(), "--input", recTail.string(),
+                                         "--sandbox"});
+                require(pSbReject.rc == 2 &&
+                            pSbReject.out.find("UNSUPPORTED_FLAG_COMBINATION") != std::string::npos,
+                        "[5e-vi] run --resume-save --sandbox must exit 2 with UNSUPPORTED_FLAG_COMBINATION: " +
+                            pSbReject.out);
+            }
         }
 
         std::cout << "[PASS] [5] 10,000-tick LSS2 + 120-tick WAL 0-bit parity, AE_EXEC_FINISHED parity & 6 hostile checks PASS\n";

@@ -43,6 +43,7 @@ inline constexpr uint32_t kSaveLss1Version = 2u;
 inline constexpr uint32_t kSaveLss2Version = 2u;
 inline constexpr size_t   kSaveLss1Header  = 24u;
 inline constexpr size_t   kSaveLss2Header  = 96u;
+inline constexpr uint32_t kSaveLss2FlagHostCheckpoint = 0x00000001u;
 
 inline constexpr uint64_t kSaveLss1Seed        = 0x4C5353315633ULL;
 inline constexpr uint64_t kSaveLss2PayloadSeed = 0x4C535332504159ULL;
@@ -100,8 +101,9 @@ struct SaveContainerData {
     uint64_t             data_pack_xxh3_64 = 0;
     uint64_t             tick              = 0;
     int32_t              elapsed_ms        = 0;
-    uint64_t             state_hash_64     = 0;
-    uint64_t             payload_xxh3_64   = 0;
+    uint64_t             state_hash_64                = 0;
+    uint64_t             payload_xxh3_64              = 0;
+    uint64_t             host_checkpoint_binding_hash = 0;
     std::vector<uint8_t> payload;
 };
 
@@ -159,8 +161,11 @@ inline uint64_t getLeU64(const uint8_t* p) noexcept {
         if (outError) *outError = "LSS2 payload length exceeds uint32 wire limit";
         return false;
     }
+    const bool hasCpBinding = (s.host_checkpoint_binding_hash != 0ULL);
+    const uint32_t flags = hasCpBinding ? kSaveLss2FlagHostCheckpoint : 0u;
+    const uint64_t bindingTrailerSize = hasCpBinding ? 8ULL : 0ULL;
     const uint64_t bodySize = 8ULL + static_cast<uint64_t>(s.game_identity.size()) +
-                              static_cast<uint64_t>(s.payload.size());
+                              static_cast<uint64_t>(s.payload.size()) + bindingTrailerSize;
     const uint64_t totalSize = static_cast<uint64_t>(kSaveLss2Header) + bodySize;
     if (totalSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         if (outError) *outError = "LSS2 total encoded size exceeds host address space";
@@ -180,6 +185,9 @@ inline uint64_t getLeU64(const uint8_t* p) noexcept {
     body.insert(body.end(), s.game_identity.begin(), s.game_identity.end());
     detail::putLeU32(body, static_cast<uint32_t>(s.payload.size()));
     body.insert(body.end(), s.payload.begin(), s.payload.end());
+    if (hasCpBinding) {
+        detail::putLeU64(body, s.host_checkpoint_binding_hash);
+    }
 
     out.reserve(static_cast<size_t>(totalSize));
     detail::putLeU32(out, kSaveMagicLss2);
@@ -194,15 +202,20 @@ inline uint64_t getLeU64(const uint8_t* p) noexcept {
     detail::putLeU64(out, s.tick);
     detail::putLeU64(out, s.state_hash_64);
     detail::putLeU32(out, static_cast<uint32_t>(s.elapsed_ms));
-    detail::putLeU32(out, 0u); // flags
+    detail::putLeU32(out, flags);
     detail::putLeU64(out, payloadHash);
 
-    // Header checksum covers header[0..88) + identity section (payload has its own dedicated XXH3-64).
+    // Header checksum covers header[0..88) + identity section (+ optional 8-byte checkpoint binding trailer).
     const size_t idSectionLen = 4u + s.game_identity.size() + 4u;
     std::vector<uint8_t> hdrCheckBuf;
-    hdrCheckBuf.reserve(88u + idSectionLen);
+    hdrCheckBuf.reserve(88u + idSectionLen + static_cast<size_t>(bindingTrailerSize));
     hdrCheckBuf.insert(hdrCheckBuf.end(), out.begin(), out.end());
     hdrCheckBuf.insert(hdrCheckBuf.end(), body.begin(), body.begin() + static_cast<std::ptrdiff_t>(idSectionLen));
+    if (hasCpBinding) {
+        hdrCheckBuf.insert(hdrCheckBuf.end(),
+                           body.end() - 8,
+                           body.end());
+    }
     const uint64_t headerHash = xxh3_64(hdrCheckBuf.data(), hdrCheckBuf.size(), kSaveLss2HeaderSeed);
 
     detail::putLeU64(out, headerHash);
@@ -286,22 +299,24 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         const uint32_t flags       = detail::getLeU32(data + 76);
         const uint64_t wantPayHash = detail::getLeU64(data + 80);
         const uint64_t wantHdrHash = detail::getLeU64(data + 88);
-        if (flags != 0u) {
+        if ((flags & ~kSaveLss2FlagHostCheckpoint) != 0u) {
             res.error = SaveParseError::UnsupportedFormat;
             res.message = "Unsupported non-zero LSS2 flags in " + label;
             return res;
         }
+        const bool hasCpBinding = ((flags & kSaveLss2FlagHostCheckpoint) != 0u);
+        const size_t bindingTrailerLen = hasCpBinding ? 8u : 0u;
 
         const uint8_t* body = data + kSaveLss2Header;
         const size_t bodyLen = len - kSaveLss2Header;
-        if (bodyLen < 8u) {
+        if (bodyLen < 8u + bindingTrailerLen) {
             res.error = SaveParseError::Truncated;
             res.message = "Truncated LSS2 variable body in " + label;
             return res;
         }
 
         const uint32_t idLen = detail::getLeU32(body);
-        if (static_cast<size_t>(idLen) > bodyLen - 8u) {
+        if (static_cast<size_t>(idLen) > bodyLen - 8u - bindingTrailerLen) {
             res.error = SaveParseError::CorruptLayout;
             res.message = "Corrupt LSS2 identity length in " + label;
             return res;
@@ -309,17 +324,30 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         const size_t payLenOff = 4u + static_cast<size_t>(idLen);
         const uint32_t payLen  = detail::getLeU32(body + payLenOff);
         const size_t payOff    = payLenOff + 4u;
-        if (static_cast<size_t>(payLen) != bodyLen - payOff) {
+        if (static_cast<size_t>(payLen) != bodyLen - payOff - bindingTrailerLen) {
             res.error = SaveParseError::CorruptLayout;
             res.message = "Corrupt LSS2 payload length in " + label;
             return res;
         }
 
-        // Verify header + identity integrity first
+        uint64_t cpBindingHash = 0ULL;
+        if (hasCpBinding) {
+            cpBindingHash = detail::getLeU64(body + payOff + payLen);
+            if (cpBindingHash == 0ULL) {
+                res.error = SaveParseError::CorruptLayout;
+                res.message = "Zero host checkpoint binding hash in flagged LSS2 save in " + label;
+                return res;
+            }
+        }
+
+        // Verify header + identity (+ optional checkpoint binding trailer) integrity first
         std::vector<uint8_t> hdrCheckBuf;
-        hdrCheckBuf.reserve(88u + payOff);
+        hdrCheckBuf.reserve(88u + payOff + bindingTrailerLen);
         hdrCheckBuf.insert(hdrCheckBuf.end(), data, data + 88u);
         hdrCheckBuf.insert(hdrCheckBuf.end(), body, body + payOff);
+        if (hasCpBinding) {
+            hdrCheckBuf.insert(hdrCheckBuf.end(), body + payOff + payLen, body + bodyLen);
+        }
         const uint64_t gotHdrHash = xxh3_64(hdrCheckBuf.data(), hdrCheckBuf.size(), kSaveLss2HeaderSeed);
         if (gotHdrHash != wantHdrHash) {
             res.error = SaveParseError::HeaderChecksumError;
@@ -337,16 +365,17 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
             return res;
         }
 
-        res.data.container_format  = SaveContainerFormat::Lss2;
-        res.data.schema_version    = detail::getLeU32(data + 20);
-        res.data.game_id_hash      = detail::getLeU64(data + 24);
-        res.data.config_xxh3_64    = detail::getLeU64(data + 32);
-        res.data.data_pack_xxh3_64 = detail::getLeU64(data + 40);
-        res.data.seed              = detail::getLeU64(data + 48);
-        res.data.tick              = detail::getLeU64(data + 56);
-        res.data.state_hash_64     = detail::getLeU64(data + 64);
-        res.data.elapsed_ms        = static_cast<int32_t>(detail::getLeU32(data + 72));
-        res.data.payload_xxh3_64   = wantPayHash;
+        res.data.container_format             = SaveContainerFormat::Lss2;
+        res.data.schema_version               = detail::getLeU32(data + 20);
+        res.data.game_id_hash                 = detail::getLeU64(data + 24);
+        res.data.config_xxh3_64               = detail::getLeU64(data + 32);
+        res.data.data_pack_xxh3_64            = detail::getLeU64(data + 40);
+        res.data.seed                         = detail::getLeU64(data + 48);
+        res.data.tick                         = detail::getLeU64(data + 56);
+        res.data.state_hash_64                = detail::getLeU64(data + 64);
+        res.data.elapsed_ms                   = static_cast<int32_t>(detail::getLeU32(data + 72));
+        res.data.payload_xxh3_64              = wantPayHash;
+        res.data.host_checkpoint_binding_hash = cpBindingHash;
         res.data.game_identity.assign(reinterpret_cast<const char*>(body + 4u), idLen);
         res.data.payload.assign(body + payOff, body + payOff + payLen);
         res.error = SaveParseError::Ok;

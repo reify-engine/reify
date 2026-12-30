@@ -189,9 +189,13 @@ void SessionV3::setSpeed(uint32_t num, uint32_t den) {
         std::unique_lock<std::mutex> l(m_);
         // Serialize concurrent pause transitions and hot-reloads so speed publication shares one boundary.
         cv_.wait(l, [&] {
-            return (!pauseTransitioning_ && !hotReloading_) || stopping_ ||
+            return (!pauseTransitioning_ && !hotReloading_) || stopping_ || finishedCommitted_ ||
                    phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
         });
+        if (stopping_ || finishedCommitted_ ||
+            phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed) {
+            return;
+        }
         if (speed_.speed_num == next.speed_num && speed_.speed_den == next.speed_den) return;
         if (next.speed_num == 0u) {
             if (stepInProgress_) {
@@ -200,10 +204,15 @@ void SessionV3::setSpeed(uint32_t num, uint32_t den) {
                 pauseTransitioning_ = true;
                 cv_.notify_all();
                 cv_.wait(l, [&] {
-                    return !stepInProgress_ || stopping_ ||
+                    return !stepInProgress_ || stopping_ || finishedCommitted_ ||
                            phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
                 });
                 pauseTransitioning_ = false;
+                if (stopping_ || finishedCommitted_ ||
+                    phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed) {
+                    cv_.notify_all();
+                    return;
+                }
             }
             speed_ = next;
         } else {
@@ -234,11 +243,13 @@ uint64_t SessionV3::pushInput(AeInputEventV3 ev, std::vector<uint8_t> payload) {
     std::unique_lock<std::mutex> l(m_);
     // Wait out any in-flight pause transition or hot-reload so paused commands never race an active step.
     cv_.wait(l, [&] {
-        return (!pauseTransitioning_ && !hotReloading_) || stopping_ ||
+        return (!pauseTransitioning_ && !hotReloading_) || stopping_ || finishedCommitted_ ||
                phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
     });
-    if (phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed) {
-        throw SessionError("SESSION_OVER", std::string("Session already ended: ") + phaseName(phase_));
+    if (finishedCommitted_ || phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed) {
+        throw SessionError("SESSION_OVER",
+                           std::string("Session already ended: ") +
+                               (finishedCommitted_ ? "ended" : phaseName(phase_)));
     }
     const uint64_t ticket = ++nextTicket_;
     if (ev.command_id == 0u) ev.command_id = static_cast<uint32_t>(ticket);
@@ -868,6 +879,9 @@ uint32_t SessionV3::finalizeCommittedStep() {
 
     ticksCommitted_ = c.tick + 1u;
     amendedFrames_  = stepper_->amendedFrames();
+    if (committedExecState == AE_EXEC_FINISHED) {
+        finishedCommitted_ = true;
+    }
     stepInProgress_ = false;
     if (!keptRing_.empty()) {
         std::swap(keptRing_[keptWritePos_], scratchCommit_);

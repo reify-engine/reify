@@ -633,6 +633,15 @@ void StepperV3::ensureNotPoisoned(const char* op) const {
     }
 }
 
+void StepperV3::ensureNotFinished(const char* op) const {
+    if (committedSummary_.exec_state == AE_EXEC_FINISHED) {
+        throw SessionError("INPUT_AFTER_FINISH",
+                           std::string(op ? op : "StepperV3") +
+                               ": cannot submit inputs or advance after simulation reached AE_EXEC_FINISHED at tick " +
+                               std::to_string(committedSummary_.tick));
+    }
+}
+
 std::string StepperV3::statePoisonReason() const {
     std::lock_guard<std::mutex> ig(inPlaceMu_);
     return poisonReason_;
@@ -658,6 +667,9 @@ void StepperV3::clearPendingPaused() noexcept {
         openDrainedPaused_.clear();
     }
     pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
+    if (snapshotConsumerActive_.load(std::memory_order_acquire)) {
+        publishCommittedSnapshot();
+    }
 }
 
 void StepperV3::captureSaveBytes(const void* statePtr, std::vector<uint8_t>& outBytes) const {
@@ -676,6 +688,7 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
                                    uint32_t payloadLen,
                                    AeCommandResultV3& outResult) {
     ensureNotPoisoned("applyPausedCommand");
+    ensureNotFinished("applyPausedCommand");
     std::memset(&outResult, 0, sizeof(outResult));
     outResult.command_id = ev.command_id;
     if (payloadLen > 0u && payload == nullptr) {
@@ -703,17 +716,18 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
             }
         };
 
+        // Preserve strict observer invariance with headless in-place execution and CanonicalTapeStepperV3:
+        // always commit the post-call state slot (even when status == AE_CMD_REJECTED) so deterministic
+        // plugin counters mutated inside apply_paused_command never depend on whether a snapshot reader exists.
         bool doneInPlace = false;
         if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> ig(inPlaceMu_);
             if (!snapshotConsumerActive_.load(std::memory_order_relaxed)) {
                 applyTo(baseSlot_->data);
-                if (outResult.status == AE_CMD_ACCEPTED) {
-                    prevSlot_      = baseSlot_;
-                    prevIsRebased_ = true;
-                    commitWallNs_  = nowNs();
-                    snapshotGeneration_.fetch_add(1u, std::memory_order_release);
-                }
+                prevSlot_      = baseSlot_;
+                prevIsRebased_ = true;
+                commitWallNs_  = nowNs();
+                snapshotGeneration_.fetch_add(1u, std::memory_order_release);
                 doneInPlace = true;
             }
         }
@@ -724,13 +738,11 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
             ++stateCopyCount_;
             stateCopyBytesTotal_ += stateBytes_;
             applyTo(nextSlot->data);
-            if (outResult.status == AE_CMD_ACCEPTED) {
-                baseSlot_      = std::move(nextSlot);
-                prevSlot_      = baseSlot_;
-                prevIsRebased_ = true;
-                commitWallNs_  = nowNs();
-                publishCommittedSnapshot();
-            }
+            baseSlot_      = std::move(nextSlot);
+            prevSlot_      = baseSlot_;
+            prevIsRebased_ = true;
+            commitWallNs_  = nowNs();
+            publishCommittedSnapshot();
         }
         return true; // Applied immediately while paused
     }
@@ -744,7 +756,10 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
     q.ev.payload_offset = 0u;
     q.ev.payload_len    = static_cast<uint32_t>(q.payload.size());
     pausedQueue_.push_back(std::move(q));
-    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
+    pendingPausedAtomic_.store(pausedQueue_.size() + openDrainedPaused_.size(), std::memory_order_release);
+    if (snapshotConsumerActive_.load(std::memory_order_acquire)) {
+        publishCommittedSnapshot();
+    }
     outResult.status = AE_CMD_ACCEPTED;
     std::snprintf(outResult.diag_field, sizeof(outResult.diag_field), "paused_queue");
     std::snprintf(outResult.diag_msg, sizeof(outResult.diag_msg), "queued_for_resume_tick");
@@ -753,7 +768,10 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
 
 void StepperV3::adoptPendingPausedFrom(const StepperV3& src) {
     pausedQueue_ = src.pausedQueue_;
-    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
+    pendingPausedAtomic_.store(pausedQueue_.size() + openDrainedPaused_.size(), std::memory_order_release);
+    if (snapshotConsumerActive_.load(std::memory_order_acquire)) {
+        publishCommittedSnapshot();
+    }
 }
 
 void StepperV3::buildStepBatch(const std::vector<QueuedPaused>& drainedPaused,
@@ -951,6 +969,7 @@ const AeStepSummaryV3& StepperV3::begin(const std::vector<AeInputEventV3>& event
                                         const std::vector<uint8_t>& payload,
                                         const AeHostSpeedV3& hostSpeed) {
     ensureNotPoisoned("begin");
+    ensureNotFinished("begin");
     static const std::vector<QueuedPaused> kEmptyDrained;
     const auto& stagedDrained = (hostSpeed.speed_num > 0u) ? pausedQueue_ : kEmptyDrained;
 
@@ -973,6 +992,7 @@ const AeStepSummaryV3& StepperV3::amend(const std::vector<AeInputEventV3>& moreE
                                         const std::vector<uint8_t>& morePayload,
                                         const AeHostSpeedV3& hostSpeed) {
     ensureNotPoisoned("amend");
+    ensureNotFinished("amend");
     if (!isOpen_) {
         return begin(moreEvents, morePayload, hostSpeed);
     }
@@ -1062,6 +1082,7 @@ void StepperV3::stepCommittedInto(const std::vector<AeInputEventV3>& events,
                                   const AeHostSpeedV3& hostSpeed,
                                   CommittedStepV3& out) {
     ensureNotPoisoned("stepCommitted");
+    ensureNotFinished("stepCommitted");
     if (isOpen_) {
         throw SessionError("STEPPER_STATE", "stepCommitted() called while step is open");
     }
@@ -1242,7 +1263,12 @@ SaveV3 StepperV3::save() const {
 
 SaveV3 StepperV3::saveFromSnapshot() const {
     ensureNotPoisoned("saveFromSnapshot");
-    const size_t pendingCnt = pendingPausedAtomic_.load(std::memory_order_acquire);
+    const auto snap = acquireCommittedSnapshot();
+    if (!snap || !snap->curr_state || !snap->plugin) {
+        return save();
+    }
+    const size_t pendingCnt = std::max(snap->pending_paused_count,
+                                       pendingPausedAtomic_.load(std::memory_order_acquire));
     if (pendingCnt > 0u) {
         throw SessionError("SAVE_PENDING_QUEUE_NONEMPTY",
                            "Cannot write standalone LSS2 save while " +
@@ -1250,19 +1276,15 @@ SaveV3 StepperV3::saveFromSnapshot() const {
                                " unconsumed paused command(s) remain in host queue; step/resume, call "
                                "clearPendingPaused(), or use saveHostCheckpoint()");
     }
-    const auto snap = acquireCommittedSnapshot();
-    if (!snap || !snap->curr_state || !snap->plugin) {
-        return save();
-    }
     const PluginV3& snapPlugin = *snap->plugin;
     SaveV3 s;
     s.container_format  = ae::core::SaveContainerFormat::Lss2;
     s.game_identity     = snapPlugin.identity();
     s.schema_version    = snapPlugin.api()->state_schema_version;
     s.game_id_hash      = ae::core::computeSaveGameIdHash(snapPlugin.gameId());
-    s.seed              = seed_;
-    s.config_xxh3_64    = configHash_;
-    s.data_pack_xxh3_64 = dataPackHash_;
+    s.seed              = snap->seed;
+    s.config_xxh3_64    = snap->config_xxh3_64;
+    s.data_pack_xxh3_64 = snap->data_pack_xxh3_64;
     s.tick              = snap->committed_tick;
     s.elapsed_ms        = snap->elapsed_ms;
     s.state_hash_64     = snap->state_hash_64;
@@ -1285,13 +1307,16 @@ HostCheckpointV3 StepperV3::saveHostCheckpoint() const {
     HostCheckpointV3 cp;
     cp.save           = captureSaveUnchecked();
     cp.pending_paused = pendingPausedCommands();
+    cp.exec_state     = committedSummary_.exec_state;
     return cp;
 }
 
-SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
-                                         size_t rawLen,
-                                         const std::string& label,
-                                         const SaveLoadOptions& opts) {
+SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
+                                             size_t rawLen,
+                                             const std::string& label,
+                                             const SaveLoadOptions& opts,
+                                             const std::vector<PendingPausedCommandV3>* pendingPaused,
+                                             uint32_t restoredExecState) {
     SaveLoadResult res;
     const AeGameV3* api = plugin_->api();
     res.to_schema_version = api->state_schema_version;
@@ -1398,6 +1423,9 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
         committedSummary_ = makeRestoredSummary(
             sd.tick, sd.elapsed_ms, restoredHash,
             configHash_, dataPackHash_, curSchema, 1u, 1u);
+        if (restoredExecState <= AE_EXEC_FINISHED) {
+            committedSummary_.exec_state = restoredExecState;
+        }
         openSummary_  = committedSummary_;
         isOpen_       = false;
         openRevision_ = 0;
@@ -1406,7 +1434,19 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
         openCmdResults_.clear();
         openDrainedPaused_.clear();
         pausedQueue_.clear();
-        pendingPausedAtomic_.store(0u, std::memory_order_release);
+        if (pendingPaused != nullptr) {
+            pausedQueue_.reserve(pendingPaused->size());
+            for (const auto& item : *pendingPaused) {
+                QueuedPaused q{};
+                q.ev = item.event;
+                q.ev.flags &= ~kFlagWhilePaused;
+                q.payload = item.payload;
+                q.ev.payload_offset = 0u;
+                q.ev.payload_len    = static_cast<uint32_t>(q.payload.size());
+                pausedQueue_.push_back(std::move(q));
+            }
+        }
+        pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
         prevIsRebased_ = true;
         commitWallNs_  = nowNs();
         poisonReason_.clear();
@@ -1441,26 +1481,18 @@ SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
     return res;
 }
 
+SaveLoadResult StepperV3::loadSaveAtomic(const uint8_t* rawBytes,
+                                         size_t rawLen,
+                                         const std::string& label,
+                                         const SaveLoadOptions& opts) {
+    return loadSaveAtomicImpl(rawBytes, rawLen, label, opts, nullptr, AE_EXEC_RUNNING);
+}
+
 SaveLoadResult StepperV3::loadHostCheckpointAtomic(const HostCheckpointV3& checkpoint,
                                                    const SaveLoadOptions& opts) {
     const std::vector<uint8_t> encoded = checkpoint.save.encode();
-    SaveLoadResult res = loadSaveAtomic(encoded.data(), encoded.size(), "<host_checkpoint>", opts);
-    if (!res.ok) {
-        return res;
-    }
-    pausedQueue_.clear();
-    pausedQueue_.reserve(checkpoint.pending_paused.size());
-    for (const auto& item : checkpoint.pending_paused) {
-        QueuedPaused q{};
-        q.ev = item.event;
-        q.ev.flags &= ~kFlagWhilePaused;
-        q.payload = item.payload;
-        q.ev.payload_offset = 0u;
-        q.ev.payload_len    = static_cast<uint32_t>(q.payload.size());
-        pausedQueue_.push_back(std::move(q));
-    }
-    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
-    return res;
+    return loadSaveAtomicImpl(encoded.data(), encoded.size(), "<host_checkpoint>", opts,
+                              &checkpoint.pending_paused, checkpoint.exec_state);
 }
 
 SaveLoadResult StepperV3::loadSaveFileAtomic(const std::string& filePath,
@@ -1752,11 +1784,15 @@ void StepperV3::publishCommittedSnapshot() {
     snap->plugin          = plugin_;
     snap->prev_state      = prev->data;
     snap->curr_state      = baseSlot_->data;
-    snap->state_bytes     = stateBytes_;
-    snap->committed_tick  = committedTicks_;
-    snap->elapsed_ms      = committedSummary_.elapsed_ms;
-    snap->state_hash_64   = committedSummary_.state_hash_64;
-    snap->commit_wall_ns  = commitWallNs_;
+    snap->state_bytes          = stateBytes_;
+    snap->committed_tick       = committedTicks_;
+    snap->elapsed_ms           = committedSummary_.elapsed_ms;
+    snap->state_hash_64        = committedSummary_.state_hash_64;
+    snap->seed                 = seed_;
+    snap->config_xxh3_64       = configHash_;
+    snap->data_pack_xxh3_64    = dataPackHash_;
+    snap->pending_paused_count = pausedQueue_.size() + openDrainedPaused_.size();
+    snap->commit_wall_ns       = commitWallNs_;
     snap->tick_period_ns  = plugin_ ? plugin_->tickNs() : 0;
     snap->prev_is_rebased = prevIsRebased_ || (prev.get() == baseSlot_.get());
     snap->speed_num       = committedSummary_.speed_num;
@@ -1801,10 +1837,14 @@ std::shared_ptr<const CommittedFrameSnapshotV3> StepperV3::acquireCommittedSnaps
         snap->prev_state      = prev->data;
         snap->curr_state      = baseSlot_->data;
         snap->state_bytes     = stateBytes_;
-        snap->committed_tick  = committedTicks_;
-        snap->elapsed_ms      = committedSummary_.elapsed_ms;
-        snap->state_hash_64   = committedSummary_.state_hash_64;
-        snap->commit_wall_ns  = commitWallNs_;
+        snap->committed_tick       = committedTicks_;
+        snap->elapsed_ms           = committedSummary_.elapsed_ms;
+        snap->state_hash_64        = committedSummary_.state_hash_64;
+        snap->seed                 = seed_;
+        snap->config_xxh3_64       = configHash_;
+        snap->data_pack_xxh3_64    = dataPackHash_;
+        snap->pending_paused_count = pendingPausedAtomic_.load(std::memory_order_acquire);
+        snap->commit_wall_ns       = commitWallNs_;
         snap->tick_period_ns  = plugin_ ? plugin_->tickNs() : 0;
         snap->prev_is_rebased = prevIsRebased_ || (prev.get() == baseSlot_.get());
         snap->speed_num       = committedSummary_.speed_num;

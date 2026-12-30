@@ -939,7 +939,157 @@ void testPhysicsSnapshotAndLayerBSoundness() {
                 "AECT trailer with body_a == body_b must fail full-rebuild restore");
     }
 
-    std::printf("[PASS] Layer-B monotonic generation, Jolt trailing-byte rollback, friction parity, and AECT self-contact rejection\n");
+    // (E) Cross-world restore with matching topo_hash but differing dead-slot generations / next_gen succeeds
+    {
+        PhysicsWorld wA, wB;
+        require(wA.init() && wB.init(), "cross-world topo init failed");
+        // World A: spawn & remove a dummy box before spawning final box + char
+        const BodyHandle dummy = wA.add_dynamic_box({5.0f, 5.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 1.0f, false);
+        require(dummy.valid() && wA.remove_body(dummy), "wA dummy spawn/remove failed");
+        const BodyHandle boxA  = wA.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 1.0f, false);
+        const CharHandle chA   = wA.add_character({2.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(boxA.valid() && chA.valid() && wA.try_step(1.0f / 60.0f), "wA step failed");
+
+        // World B: same live box + char, but different dead-slot/next_gen history (dummy char instead of dummy box)
+        const CharHandle dummyC = wB.add_character({-5.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(dummyC.valid() && wB.remove_character(dummyC), "wB dummy char spawn/remove failed");
+        const BodyHandle boxB   = wB.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.5f, 0.5f, 0.5f}, 1.0f, false);
+        const CharHandle chB    = wB.add_character({2.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(boxB.valid() && chB.valid() && wB.try_step(1.0f / 60.0f), "wB step failed");
+
+        PhysicsSnapshot snapA{};
+        require(wA.save_snapshot(snapA), "wA save failed");
+        require(wB.restore_snapshot(snapA, nullptr, true),
+                "restore_snapshot must succeed across worlds with matching topo_hash and differing dead-slot metadata");
+        require(wB.compute_layer_a_hash() == wA.compute_layer_a_hash(),
+                "cross-world restored Layer-A hash must match 0-bit");
+    }
+
+    // (F) Duplicate character slot index in snapshot must be rejected with 0-bit live world mutation
+    {
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "dup-char init failed");
+        require(w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f}).valid(), "floor failed");
+        const CharHandle c0 = w.add_character({-1.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        const CharHandle c1 = w.add_character({ 1.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(c0.valid() && c1.valid() && w.try_step(1.0f / 60.0f), "dup-char step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "dup-char save failed");
+        const uint64_t live_before = w.compute_layer_a_hash();
+
+        uint32_t jolt_len = 0u, char_len = 0u, nav_len = 0u, topo_len = 0u;
+        ae::core::LeReader hr(snap.bytes.data() + 40u, 16u);
+        require(hr.read_u32(jolt_len) && hr.read_u32(char_len) && hr.read_u32(nav_len) && hr.read_u32(topo_len),
+                "read header lengths failed");
+
+        // Parse first char record and duplicate it as record 1 (omitting slot 1)
+        const size_t char_start = 88u + jolt_len;
+        ae::core::LeReader cr(snap.bytes.data() + char_start, char_len);
+        uint32_t idx0 = 0u, gen0 = 0u, cv0_len = 0u;
+        float dvx = 0.0f, dvy = 0.0f, dvz = 0.0f;
+        require(cr.read_u32(idx0) && cr.read_u32(gen0) &&
+                cr.read_f32(dvx) && cr.read_f32(dvy) && cr.read_f32(dvz) && cr.read_u32(cv0_len),
+                "parse char 0 failed");
+        const size_t rec0_bytes = cr.pos() + cv0_len;
+        std::vector<uint8_t> dup_chars;
+        dup_chars.insert(dup_chars.end(), snap.bytes.data() + char_start, snap.bytes.data() + char_start + rec0_bytes);
+        dup_chars.insert(dup_chars.end(), snap.bytes.data() + char_start, snap.bytes.data() + char_start + rec0_bytes);
+
+        PhysicsSnapshot dup_snap = snap;
+        dup_snap.bytes.erase(dup_snap.bytes.begin() + static_cast<std::ptrdiff_t>(char_start),
+                             dup_snap.bytes.begin() + static_cast<std::ptrdiff_t>(char_start + char_len));
+        dup_snap.bytes.insert(dup_snap.bytes.begin() + static_cast<std::ptrdiff_t>(char_start),
+                              dup_chars.begin(), dup_chars.end());
+        // Patch char_len at offset 44, then reseal total_len + xxh3 + secondary hash
+        const uint32_t new_char_len = static_cast<uint32_t>(dup_chars.size());
+        dup_snap.bytes[44] = static_cast<uint8_t>(new_char_len & 0xFFu);
+        dup_snap.bytes[45] = static_cast<uint8_t>((new_char_len >> 8) & 0xFFu);
+        dup_snap.bytes[46] = static_cast<uint8_t>((new_char_len >> 16) & 0xFFu);
+        dup_snap.bytes[47] = static_cast<uint8_t>((new_char_len >> 24) & 0xFFu);
+        reseal_snapshot(dup_snap, jolt_len, topo_len);
+
+        require(!w.restore_snapshot(dup_snap, nullptr, false),
+                "duplicate char slot snapshot must fail same-topology restore");
+        require(w.compute_layer_a_hash() == live_before,
+                "failed duplicate char slot restore must leave live world 0-bit unchanged");
+        require(!fresh.restore_snapshot(dup_snap, nullptr, true),
+                "duplicate char slot snapshot must fail full-rebuild restore");
+    }
+
+    // (G) Tampered Mesh vertex coordinate with stale shape_hash must fail BOTH same-topology & full-rebuild
+    {
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "tampered-mesh init failed");
+        const ae::core::Vec3 verts[3] = {{-4.0f, 0.0f, -4.0f}, {4.0f, 0.0f, -4.0f}, {0.0f, 0.0f, 4.0f}};
+        const uint32_t indices[3]     = {0u, 1u, 2u};
+        const BodyHandle mh = w.add_static_triangle_mesh(verts, 3u, indices, 3u, StaticTransform{}, 11ULL);
+        require(mh.valid() && w.try_step(1.0f / 60.0f), "mesh setup failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "mesh save failed");
+        uint32_t jolt_len = 0u, char_len = 0u, nav_len = 0u, topo_len = 0u;
+        ae::core::LeReader hr(snap.bytes.data() + 40u, 16u);
+        require(hr.read_u32(jolt_len) && hr.read_u32(char_len) && hr.read_u32(nav_len) && hr.read_u32(topo_len),
+                "read mesh header failed");
+
+        const size_t topo_start = 88u + jolt_len + char_len + nav_len;
+        const uint32_t needle_bits = ae::core::f32_to_bits(-4.0f);
+        uint8_t needle[4]{
+            static_cast<uint8_t>(needle_bits & 0xFFu),
+            static_cast<uint8_t>((needle_bits >> 8) & 0xFFu),
+            static_cast<uint8_t>((needle_bits >> 16) & 0xFFu),
+            static_cast<uint8_t>((needle_bits >> 24) & 0xFFu),
+        };
+        size_t pos = snap.bytes.size();
+        for (size_t p = topo_start; p + 4u <= snap.bytes.size(); ++p) {
+            if (std::memcmp(snap.bytes.data() + p, needle, 4u) == 0) {
+                pos = p;
+                break;
+            }
+        }
+        require(pos < snap.bytes.size(), "expected serialized mesh vertex -4.0f in topology section");
+
+        PhysicsSnapshot bad_mesh = snap;
+        const uint32_t tampered_bits = ae::core::f32_to_bits(-9.5f);
+        bad_mesh.bytes[pos + 0] = static_cast<uint8_t>(tampered_bits & 0xFFu);
+        bad_mesh.bytes[pos + 1] = static_cast<uint8_t>((tampered_bits >> 8) & 0xFFu);
+        bad_mesh.bytes[pos + 2] = static_cast<uint8_t>((tampered_bits >> 16) & 0xFFu);
+        bad_mesh.bytes[pos + 3] = static_cast<uint8_t>((tampered_bits >> 24) & 0xFFu);
+        reseal_snapshot(bad_mesh, jolt_len, topo_len);
+
+        require(!w.restore_snapshot(bad_mesh, nullptr, false),
+                "tampered mesh vertex with stale shape_hash must fail same-topology restore");
+        require(!fresh.restore_snapshot(bad_mesh, nullptr, true),
+                "tampered mesh vertex with stale shape_hash must fail full-rebuild restore");
+    }
+
+    // (H) Contact ring-buffer + pending_remove_separations restore parity (poll once + step matches uninterrupted 0-bit)
+    {
+        PhysicsWorld orig, restored;
+        require(orig.init() && restored.init(), "contact-ring parity init failed");
+        require(orig.add_static_box({0.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 3.0f}).valid(), "floor failed");
+        const BodyHandle s = orig.add_dynamic_sphere({0.0f, 0.97f, 0.0f}, 1.0f, 1.0f, false);
+        require(s.valid() && orig.try_step(1.0f / 60.0f), "contact step failed");
+        require(orig.remove_body(s), "remove contacting sphere failed"); // queues Separate in ring + pending_remove_separations
+
+        PhysicsSnapshot snap{};
+        require(orig.save_snapshot(snap), "save contact-ring snap failed");
+        require(restored.restore_snapshot(snap, nullptr, true), "restore contact-ring snap failed");
+        require(restored.compute_contact_events_hash() == orig.compute_contact_events_hash(),
+                "unpolled contact ring must match 0-bit immediately after restore");
+
+        PhysicsContactEvent evOrig[16]{}, evRest[16]{};
+        const size_t nOrig = orig.poll_contact_events(evOrig, 16u);
+        const size_t nRest = restored.poll_contact_events(evRest, 16u);
+        require(nOrig > 0u && nOrig == nRest, "poll_contact_events count must match after restore");
+        require(orig.try_step(1.0f / 60.0f) && restored.try_step(1.0f / 60.0f), "post-poll step failed");
+        require(restored.compute_contact_events_hash() == orig.compute_contact_events_hash() &&
+                restored.compute_layer_a_hash() == orig.compute_layer_a_hash(),
+                "post-poll step contact events & Layer-A hash must match uninterrupted world 0-bit");
+    }
+
+    std::printf("[PASS] Layer-B monotonic generation, Jolt trailing-byte rollback, friction/mesh/char/contact-ring parity\n");
 }
 
 // =============================================================================

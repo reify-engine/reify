@@ -1504,7 +1504,10 @@ int opRun(const WorkerArgs& args) {
 
     Sha256 state_chain, hud_chain, contact_chain, audio_chain;
     std::vector<AeInputEventV3> recorded_v3;
+    std::vector<uint8_t> recorded_payload;
     std::vector<AeInputFrame> recorded_v1;
+    uint32_t recorded_init_speed_num = host_speed.speed_num;
+    uint32_t recorded_init_speed_den = host_speed.speed_den ? host_speed.speed_den : 1u;
     recorded_v3.reserve(ticks);
 
     const uint32_t tick_hz = plugin.tickHz();
@@ -1648,16 +1651,49 @@ int opRun(const WorkerArgs& args) {
             last_sum.speed_num  = host_speed.speed_num;
             last_sum.speed_den  = host_speed.speed_den;
         }
-        recorded_v3 = replay_tape.events;
-        for (const auto& ev : recorded_v3) {
+        recorded_init_speed_num = tapeView.header.speed_num;
+        recorded_init_speed_den = tapeView.header.speed_den ? tapeView.header.speed_den : 1u;
+        const bool includeTerminalBoundary =
+            (!canonicalRes.finished && !canonicalRes.paused &&
+             ticks_advanced == replay_tape.header.tick_count);
+        recorded_v3.clear();
+        recorded_v1.clear();
+        recorded_payload.clear();
+        for (const auto& ev : replay_tape.events) {
+            if (ev.tick > ticks_advanced) continue;
+            if (ev.tick == ticks_advanced) {
+                const bool isHostSpeed =
+                    (ev.source == ae::core::kTapeSourceHostControl &&
+                     ev.action == ae::core::kTapeHostActionSpeed);
+                const bool isPausedCmd = ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u);
+                if (!includeTerminalBoundary) {
+                    if (!(canonicalRes.paused && (isHostSpeed || isPausedCmd))) {
+                        continue;
+                    }
+                } else if (!isHostSpeed && !isPausedCmd) {
+                    continue;
+                }
+            }
+            AeInputEventV3 outEv = ev;
+            if (ev.payload_len > 0u &&
+                static_cast<uint64_t>(ev.payload_offset) + ev.payload_len <= replay_tape.payload_bytes.size()) {
+                outEv.payload_offset = static_cast<uint32_t>(recorded_payload.size());
+                recorded_payload.insert(recorded_payload.end(),
+                                        replay_tape.payload_bytes.begin() + ev.payload_offset,
+                                        replay_tape.payload_bytes.begin() + ev.payload_offset + ev.payload_len);
+            } else {
+                outEv.payload_offset = 0u;
+                outEv.payload_len    = 0u;
+            }
+            recorded_v3.push_back(outEv);
             AeInputFrame f1{};
-            f1.tick       = static_cast<uint32_t>(ev.tick);
-            f1.move_x     = static_cast<int8_t>(std::clamp<int64_t>(ev.v[0], -127, 127));
-            f1.move_z     = static_cast<int8_t>(std::clamp<int64_t>(ev.v[1], -127, 127));
-            f1.buttons    = static_cast<uint16_t>(ev.flags & 0xFFFFu);
-            f1.cursor_x   = static_cast<int16_t>(std::clamp<int64_t>(ev.v[2], -32768, 32767));
-            f1.cursor_y   = static_cast<int16_t>(std::clamp<int64_t>(ev.v[3], -32768, 32767));
-            f1.action_arg = static_cast<uint16_t>(ev.action & 0xFFFFu);
+            f1.tick       = static_cast<uint32_t>(outEv.tick);
+            f1.move_x     = static_cast<int8_t>(std::clamp<int64_t>(outEv.v[0], -127, 127));
+            f1.move_z     = static_cast<int8_t>(std::clamp<int64_t>(outEv.v[1], -127, 127));
+            f1.buttons    = static_cast<uint16_t>(outEv.flags & 0xFFFFu);
+            f1.cursor_x   = static_cast<int16_t>(std::clamp<int64_t>(outEv.v[2], -32768, 32767));
+            f1.cursor_y   = static_cast<int16_t>(std::clamp<int64_t>(outEv.v[3], -32768, 32767));
+            f1.action_arg = static_cast<uint16_t>(outEv.action & 0xFFFFu);
             recorded_v1.push_back(f1);
         }
     } else {
@@ -1792,9 +1828,9 @@ int opRun(const WorkerArgs& args) {
         } else {
             writeInputTapeV3(record_path, seed, tick_hz, spec.game_id,
                              cfg_xxh3, dp_xxh3,
-                             (mode == "replay") ? replay_tape.header.speed_num : host_speed.speed_num,
-                             (mode == "replay") ? replay_tape.header.speed_den : host_speed.speed_den,
-                             ticks_advanced, recorded_v3, replay_tape.payload_bytes);
+                             recorded_init_speed_num,
+                             recorded_init_speed_den,
+                             ticks_advanced, recorded_v3, recorded_payload);
         }
     }
     if (!prewrite_path.empty()) writePrewriteF32(prewrite_path, sample_hz, master_f32);

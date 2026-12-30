@@ -1218,6 +1218,37 @@ void testConsensusHardeningRegressions() {
         std::vector<u8> self_alias_bytes;
         CHECK(restored.copyConfirmedState(self_alias_bytes) && self_alias_bytes == snap_at_4,
               "self-aliasing reset must retain exact state payload bytes");
+
+        // Contiguous checkpoint reset(stateBytesPtr(), stateSize(), current_tick) must preserve repeat-prediction seeds
+        {
+            RollbackConfig one_cfg{};
+            one_cfg.peer_count   = 1u;
+            one_cfg.window_ticks = 16u;
+
+            TestMultiPeerState s0{};
+            RollbackTimeline tl_cont, tl_rst;
+            CHECK(tl_cont.init(&s0, sizeof(s0), one_cfg, pureDeterministicMultiPeerStep) == RollbackError::Ok,
+                  "1-peer unbroken init");
+            CHECK(tl_rst.init(&s0, sizeof(s0), one_cfg, pureDeterministicMultiPeerStep) == RollbackError::Ok,
+                  "1-peer reset init");
+
+            PeerInput in0{};
+            in0.axis_x = 5;
+            CHECK(tl_cont.submitPeerInput(0u, 0u, in0).ok() && tl_cont.advanceTick() == RollbackError::Ok,
+                  "1-peer unbroken tick 0");
+            CHECK(tl_rst.submitPeerInput(0u, 0u, in0).ok() && tl_rst.advanceTick() == RollbackError::Ok,
+                  "1-peer reset tick 0");
+
+            // Contiguous reset at tick 1 must preserve last_confirmed_inputs_[0] == {axis_x=5}
+            CHECK(tl_rst.reset(tl_rst.stateBytesPtr(), tl_rst.stateSize(), 1u) == RollbackError::Ok,
+                  "1-peer contiguous reset at tick 1");
+
+            // Advance tick 1 WITHOUT submitting tick-1 input (relies on RepeatLastConfirmed predicting axis_x=5!)
+            CHECK(tl_cont.advanceTick() == RollbackError::Ok && tl_rst.advanceTick() == RollbackError::Ok,
+                  "1-peer predicted tick 1 advance");
+            CHECK(tl_rst.currentRoot() == tl_cont.currentRoot(),
+                  "contiguous reset at current_tick must preserve repeat-prediction seed 0-bit");
+        }
     }
 }
 
