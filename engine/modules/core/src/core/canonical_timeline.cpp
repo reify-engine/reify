@@ -511,9 +511,10 @@ struct CanonicalTapeStepperV3::Impl {
     uint32_t            tapeTicks     = 0;
     uint32_t            plannedTicks  = 0;
     uint32_t            nextTick      = 0;
-    bool                trailingDone   = false;
-    bool                haltedPaused   = false;
-    bool                haltedFinished = false;
+    bool                trailingDone    = false;
+    bool                trailingApplied = false;
+    bool                haltedPaused    = false;
+    bool                haltedFinished  = false;
 
     const uint8_t*      payloadBytes  = nullptr;
     size_t              payloadSize   = 0;
@@ -550,10 +551,11 @@ struct CanonicalTapeStepperV3::Impl {
         prevState      = nullptr;
         ownsState      = false;
         ownsPrev       = false;
-        created        = false;
-        trailingDone   = false;
-        haltedPaused   = false;
-        haltedFinished = false;
+        created         = false;
+        trailingDone    = false;
+        trailingApplied = false;
+        haltedPaused    = false;
+        haltedFinished  = false;
     }
 
     CanonicalError applyPausedEvent(const AeInputEventV3& ev,
@@ -579,14 +581,16 @@ struct CanonicalTapeStepperV3::Impl {
             cmdChain.update(&outRes, sizeof(outRes));
             if (outRes.status == AE_CMD_ACCEPTED) {
                 ++acceptedCommands;
-                uint64_t h = 0ULL;
-                const auto herr = hashSavedState(api, state, stateBytes, h);
-                if (!herr.ok) return herr;
-                finalStateHash            = h;
-                lastSummary.state_hash_64 = h;
             } else {
                 ++rejectedCommands;
             }
+            // Refresh canonical state hash on every committed apply_paused_command call
+            // (matches StepperV3 and replayTapeFileStreamingV3 even when status == AE_CMD_REJECTED).
+            uint64_t h = 0ULL;
+            const auto herr = hashSavedState(api, state, stateBytes, h);
+            if (!herr.ok) return herr;
+            finalStateHash            = h;
+            lastSummary.state_hash_64 = h;
             outAppliedImmediate = true;
             return CanonicalError::success();
         }
@@ -688,6 +692,23 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
         return perr;
     }
 
+    // Pre-validate every event payload slice BEFORE allocating state or invoking create_v3
+    // (matches TapeV3::parse and replayTapeFileStreamingV3 even when speed == 0/1 or tick_limit == 0).
+    for (size_t i = 0; i < tape.event_count; ++i) {
+        const AeInputEventV3& ev = tape.events[i];
+        if (ev.payload_len > 0u) {
+            if (!tape.payload_bytes ||
+                static_cast<size_t>(ev.payload_offset) > tape.payload_size ||
+                static_cast<size_t>(ev.payload_len) > tape.payload_size - static_cast<size_t>(ev.payload_offset)) {
+                return CanonicalError::fail(
+                    "TAPE_DAMAGED",
+                    "Event #" + std::to_string(i) + " payload slice [" +
+                        std::to_string(ev.payload_offset) + ", +" + std::to_string(ev.payload_len) +
+                        ") exceeds tape payload_size (" + std::to_string(tape.payload_size) + ")");
+            }
+        }
+    }
+
     impl_->api          = api;
     impl_->spec         = spec;
     impl_->opts         = opts;
@@ -698,10 +719,11 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     impl_->dataPackHash = dpHash;
     impl_->tapeTicks    = static_cast<uint32_t>(plan.delta_ticks);
     impl_->plannedTicks = static_cast<uint32_t>(plan.planned_ticks);
-    impl_->nextTick       = 0u;
-    impl_->trailingDone   = false;
-    impl_->haltedPaused   = false;
-    impl_->haltedFinished = false;
+    impl_->nextTick        = 0u;
+    impl_->trailingDone    = false;
+    impl_->trailingApplied = false;
+    impl_->haltedPaused    = false;
+    impl_->haltedFinished  = false;
     impl_->payloadBytes   = tape.payload_bytes;
     impl_->payloadSize  = tape.payload_size;
     impl_->curSpeed     = plan.initial_speed;
@@ -1049,7 +1071,8 @@ CanonicalError CanonicalTapeStepperV3::applyTrailingBoundary(CanonicalTrailingOu
     }
     CanonicalTrailingOutputV3 localOut{};
     if (!impl_->trailingDone && impl_->nextTick == impl_->tapeTicks) {
-        impl_->trailingDone = true;
+        impl_->trailingDone    = true;
+        impl_->trailingApplied = true;
         const auto& bucket = impl_->byTick[static_cast<size_t>(impl_->tapeTicks)];
         for (const auto& ev : bucket) {
             if (ev.source == kTapeSourceHostControl && ev.action == kTapeHostActionSpeed) {
@@ -1100,8 +1123,10 @@ CanonicalTapeResultV3 CanonicalTapeStepperV3::finishResult() const {
     r.final_state_hash       = impl_->finalStateHash;
     r.last_summary           = impl_->lastSummary;
     r.final_speed            = impl_->curSpeed;
-    r.paused                 = (impl_->curSpeed.paused_flag != 0u);
-    r.finished               = impl_->haltedFinished || (impl_->lastSummary.exec_state == AE_EXEC_FINISHED);
+    r.paused                    = (impl_->curSpeed.paused_flag != 0u);
+    r.finished                  = impl_->haltedFinished || (impl_->lastSummary.exec_state == AE_EXEC_FINISHED);
+    r.halted_while_paused       = impl_->haltedPaused;
+    r.trailing_boundary_applied = impl_->trailingApplied;
     r.config_hash            = impl_->configHash;
     r.data_pack_hash         = impl_->dataPackHash;
     r.clock                  = impl_->clock;

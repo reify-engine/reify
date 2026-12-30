@@ -803,9 +803,11 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
                                 const ObligationsRunOptions& opts,
                                 AlignedStateBuffer& out_state,
                                 AeStepSummaryV3& out_last_summary,
+                                PausedCommandQueue& out_paused_queue,
                                 std::string& out_error,
                                 std::string& out_error_code) {
     out_error_code.clear();
+    out_paused_queue.clear();
     out_state.resize(plugin.stateBytes(), plugin.stateAlign());
     const int crc = plugin.createV3(
         seed,
@@ -911,6 +913,7 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
             return false;
         }
     }
+    out_paused_queue = std::move(pq);
     return true;
 }
 
@@ -918,6 +921,7 @@ bool executeHistoryToCheckpoint(const GamePlugin& plugin,
 bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
                                const AlignedStateBuffer& checkpoint_state,
                                const AeStepSummaryV3& checkpoint_summary,
+                               const PausedCommandQueue& checkpoint_paused_queue,
                                const InputTapeV3Data& follow_tape,
                                uint32_t horizon_ticks,
                                bool capture_initial_tick0,
@@ -973,7 +977,7 @@ bool runFollowUpFromCheckpoint(const GamePlugin& plugin,
         if (out_error) *out_error = spd_err;
         return false;
     }
-    PausedCommandQueue pq;
+    PausedCommandQueue pq = checkpoint_paused_queue;
     std::vector<AeCommandResultV3> cmd_res;
     const uint64_t base_samples = checkpoint_summary.audio_sample_cursor;
     const uint64_t spt          = plugin.samplesPerTick();
@@ -1723,18 +1727,20 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
 
         AlignedStateBuffer old_state_a, old_state_b;
         AeStepSummaryV3    old_sum_a{}, old_sum_b{};
+        PausedCommandQueue old_pq_a, old_pq_b;
         AlignedStateBuffer new_state_a, new_state_b;
         AeStepSummaryV3    new_sum_a{}, new_sum_b{};
+        PausedCommandQueue new_pq_a, new_pq_b;
 
         std::string err_msg;
         std::string err_code;
         if (four_run) {
             const bool ha_ok = executeHistoryToCheckpoint(*old_plugin, pair.history_a, seed_a, hist_ticks, opts,
-                                                          old_state_a, old_sum_a, err_msg, err_code);
+                                                          old_state_a, old_sum_a, old_pq_a, err_msg, err_code);
             bool hb_ok = false;
             if (ha_ok) {
                 hb_ok = executeHistoryToCheckpoint(*old_plugin, pair.history_b, seed_b, hist_ticks, opts,
-                                                   old_state_b, old_sum_b, err_msg, err_code);
+                                                   old_state_b, old_sum_b, old_pq_b, err_msg, err_code);
                 if (!hb_ok) {
                     old_plugin->destroyV3(old_state_a.data());
                 }
@@ -1807,13 +1813,16 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
             }
             new_sum_a = old_sum_a;
             new_sum_b = old_sum_b;
+            // Carry host-side queued paused commands across save/migrate matching HostCheckpointV3 semantics.
+            new_pq_a  = old_pq_a;
+            new_pq_b  = old_pq_b;
         } else {
             const bool ha_ok = executeHistoryToCheckpoint(new_plugin, pair.history_a, seed_a, hist_ticks, opts,
-                                                          new_state_a, new_sum_a, err_msg, err_code);
+                                                          new_state_a, new_sum_a, new_pq_a, err_msg, err_code);
             bool hb_ok = false;
             if (ha_ok) {
                 hb_ok = executeHistoryToCheckpoint(new_plugin, pair.history_b, seed_b, hist_ticks, opts,
-                                                   new_state_b, new_sum_b, err_msg, err_code);
+                                                   new_state_b, new_sum_b, new_pq_b, err_msg, err_code);
                 if (!hb_ok) {
                     new_plugin.destroyV3(new_state_a.data());
                 }
@@ -1855,10 +1864,10 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
             bool app_a = true, app_b = true;
             std::string keep_err_a, keep_err_b;
             std::string keep_code_a, keep_code_b;
-            const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
+            const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a, new_pq_a,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
                                                         kch, kmask, obs.keep_a, app_a, &keep_err_a, &keep_code_a);
-            const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
+            const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b, new_pq_b,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
                                                         kch, kmask, obs.keep_b, app_b, &keep_err_b, &keep_code_b);
             if (!ok_a || !ok_b) {
@@ -1919,10 +1928,10 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
                 CanonicalPairObservation::PolicyTrace new_pt{};
                 bool app_a = true, app_b = true;
                 std::string perr_a, perr_b, pcode_a, pcode_b;
-                const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
+                const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a, new_pq_a,
                                                             pol.tape, horizon, false,
                                                             sch, smask, new_pt.trace_a, app_a, &perr_a, &pcode_a);
-                const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
+                const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b, new_pq_b,
                                                             pol.tape, horizon, false,
                                                             sch, smask, new_pt.trace_b, app_b, &perr_b, &pcode_b);
                 const std::string op_code_new = !ok_a && isOperationalObligationError(pcode_a)
@@ -1947,10 +1956,10 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
                     CanonicalPairObservation::PolicyTrace old_pt{};
                     bool oapp_a = true, oapp_b = true;
                     std::string oerr_a, oerr_b, ocode_a, ocode_b;
-                    const bool ook_a = runFollowUpFromCheckpoint(*old_plugin, old_state_a, old_sum_a,
+                    const bool ook_a = runFollowUpFromCheckpoint(*old_plugin, old_state_a, old_sum_a, old_pq_a,
                                                                  pol.tape, horizon, false,
                                                                  sch, smask, old_pt.trace_a, oapp_a, &oerr_a, &ocode_a);
-                    const bool ook_b = runFollowUpFromCheckpoint(*old_plugin, old_state_b, old_sum_b,
+                    const bool ook_b = runFollowUpFromCheckpoint(*old_plugin, old_state_b, old_sum_b, old_pq_b,
                                                                  pol.tape, horizon, false,
                                                                  sch, smask, old_pt.trace_b, oapp_b, &oerr_b, &ocode_b);
                     const std::string op_code_old = !ook_a && isOperationalObligationError(ocode_a)

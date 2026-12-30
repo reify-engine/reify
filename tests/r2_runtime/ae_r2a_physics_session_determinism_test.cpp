@@ -1089,6 +1089,42 @@ void testPhysicsSnapshotAndLayerBSoundness() {
                 "post-poll step contact events & Layer-A hash must match uninterrupted world 0-bit");
     }
 
+    // (I) Virtual-character slot cap (2 * max_bodies): add_character() enforces cap matching restore_snapshot()
+    {
+        PhysicsWorldConfig cfg{};
+        cfg.max_bodies = 4u;
+        PhysicsWorld w, fresh;
+        require(w.init(cfg) && fresh.init(cfg), "char-cap init failed");
+        std::vector<CharHandle> handles;
+        for (int i = 0; i < 8; ++i) {
+            const CharHandle ch = w.add_character({3.0f * static_cast<float>(i), 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+            require(ch.valid(), "add_character within 2 * max_bodies cap must succeed");
+            handles.push_back(ch);
+        }
+        require(w.character_count() == 8u, "expected 8 virtual characters");
+        const uint64_t hash_before_cap = w.compute_layer_a_hash();
+        const CharHandle ninth = w.add_character({27.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(!ninth.valid(), "9th add_character must fail closed at 2 * max_bodies cap");
+        require(w.character_count() == 8u && w.compute_layer_a_hash() == hash_before_cap,
+                "rejected 9th add_character must leave world 0-bit unchanged");
+
+        require(w.try_step(1.0f / 60.0f), "8-char step failed");
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "8-char save_snapshot failed");
+        require(fresh.restore_snapshot(snap, nullptr, true),
+                "8-char snapshot must round-trip into fresh world with identical max_bodies and rebuild=true");
+        require(fresh.character_count() == 8u && fresh.compute_layer_a_hash() == w.compute_layer_a_hash(),
+                "8-char restored world must match 0-bit");
+
+        // Removing a character frees its slot for deterministic reuse within cap
+        require(w.remove_character(handles[3]), "remove_character failed");
+        require(w.character_count() == 7u, "character_count after remove must be 7");
+        const CharHandle reused = w.add_character({9.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f);
+        require(reused.valid() && w.character_count() == 8u, "freed virtual-character slot must be reusable");
+        require(!w.add_character({30.0f, 1.0f, 0.0f}, 0.3f, 0.5f, 70.0f).valid(),
+                "cap must still reject once freed slot is refilled");
+    }
+
     std::printf("[PASS] Layer-B monotonic generation, Jolt trailing-byte rollback, friction/mesh/char/contact-ring parity\n");
 }
 

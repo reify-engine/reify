@@ -1548,6 +1548,91 @@ int main(int argc, char** argv) {
                             pSbReject.out.find("UNSUPPORTED_FLAG_COMBINATION") != std::string::npos,
                         "[5e-vi] run --resume-save --sandbox must exit 2 with UNSUPPORTED_FLAG_COMBINATION: " +
                             pSbReject.out);
+
+                // (5e-vii) `reify run --mode replay --resume-save --record` writes a replay-valid tail tape
+                //          (never exits 0 without creating the file) and rejects .aei1 with exit 2.
+                const fs::path walCopyTap = finDir / "wal_recorded_copy.aei3";
+                auto pWalRec = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                       "--resume-save", saveAt4.string(), "--input", recTail.string(),
+                                       "--record", walCopyTap.string()});
+                require(pWalRec.rc == 0 && fs::exists(walCopyTap),
+                        "[5e-vii] run --resume-save --record must create target .aei3: " + pWalRec.out);
+                Json jWalRec = parseFirstJsonObject(pWalRec.out, "[5e-vii-rec]");
+                require(jWalRec.has("record_path") && jWalRec.at("final_tick").asU64() == 6u &&
+                            jWalRec.at("final_state_hash_64").asString() == recHash,
+                        "[5e-vii] run --resume-save --record report mismatch: " + pWalRec.out);
+                auto pWalCopyRe = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                          "--resume-save", saveAt4.string(), "--input", walCopyTap.string()});
+                require(pWalCopyRe.rc == 0, "[5e-vii] replaying recorded WAL copy failed: " + pWalCopyRe.out);
+                Json jWalCopyRe = parseFirstJsonObject(pWalCopyRe.out, "[5e-vii-re]");
+                require(jWalCopyRe.at("final_tick").asU64() == 6u &&
+                            jWalCopyRe.at("finished").asBool() &&
+                            jWalCopyRe.at("final_state_hash_64").asString() == recHash,
+                        "[5e-vii] recorded WAL copy must replay 0-bit identically: " + pWalCopyRe.out);
+
+                auto pBadAei1 = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                        "--resume-save", saveAt4.string(), "--input", recTail.string(),
+                                        "--record", (finDir / "bad.aei1").string()});
+                require(pBadAei1.rc == 2 &&
+                            pBadAei1.out.find("UNSUPPORTED_FLAG_COMBINATION") != std::string::npos,
+                        "[5e-vii] run --resume-save --record .aei1 must fail closed (exit 2): " + pBadAei1.out);
+
+                // (5e-viii) `reify run --mode replay --ticks 0 --record` (in-process & --sandbox) must NOT
+                //           copy unprocessed tick-0 kTapeFlagWhilePaused commands when tick_count=1 > 0.
+                const fs::path pausedInTap = finDir / "paused_1tick_in.aei3";
+                const fs::path empty0Tap   = finDir / "paused_0tick_clean.aei3";
+                {
+                    ae::session::TapeV3 t{};
+                    std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                    t.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                    t.header.tick_hz     = plugin->tickHz();
+                    t.header.seed        = 77ULL;
+                    t.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                    t.header.tick_count  = 1u;
+                    t.header.speed_num   = 0u;
+                    t.header.speed_den   = 1u;
+                    std::snprintf(t.header.game_id, sizeof(t.header.game_id), "%.*s",
+                                  static_cast<int>(sizeof(t.header.game_id) - 1), plugin->spec().game_id);
+                    AeInputEventV3 pev{};
+                    pev.tick       = 0u;
+                    pev.command_id = 1u;
+                    pev.source     = 1u;
+                    pev.action     = 1u;
+                    pev.v[0]       = 7;
+                    pev.flags      = ae::core::kTapeFlagWhilePaused;
+                    t.events.push_back(pev);
+                    t.header.event_count = 1u;
+                    t.write(pausedInTap.string());
+
+                    t.events.clear();
+                    t.header.tick_count  = 0u;
+                    t.header.event_count = 0u;
+                    t.write(empty0Tap.string());
+                }
+                auto pClean0 = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                       "--input", empty0Tap.string()});
+                require(pClean0.rc == 0, "[5e-viii] clean 0-tick baseline failed: " + pClean0.out);
+                const std::string clean0Hash =
+                    parseFirstJsonObject(pClean0.out, "[5e-viii-clean0]").at("final_state_hash_64").asString();
+
+                for (int sb = 0; sb < 2; ++sb) {
+                    const fs::path outZero = finDir / (sb == 0 ? "paused_zero_inproc.aei3" : "paused_zero_sandbox.aei3");
+                    std::vector<std::string> cmd = {reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                                    "--ticks", "0", "--input", pausedInTap.string(),
+                                                    "--record", outZero.string()};
+                    if (sb == 1) cmd.push_back("--sandbox");
+                    auto pZ = runCmd(cmd);
+                    require(pZ.rc == 0 && fs::exists(outZero),
+                            "[5e-viii] --ticks 0 --record (sb=" + std::to_string(sb) + ") failed: " + pZ.out);
+                    auto pZRe = runCmd({reifyBin, "run", "--game", gameFullSo, "--mode", "replay",
+                                        "--input", outZero.string()});
+                    require(pZRe.rc == 0, "[5e-viii] replay of --ticks 0 recorded tape failed: " + pZRe.out);
+                    Json jZRe = parseFirstJsonObject(pZRe.out, "[5e-viii-zre]");
+                    require(jZRe.at("command_accepted").asU64() == 0u &&
+                                jZRe.at("final_state_hash_64").asString() == clean0Hash,
+                            "[5e-viii] --ticks 0 --record must not copy unprocessed paused command (sb=" +
+                                std::to_string(sb) + "): " + pZRe.out);
+                }
             }
         }
 

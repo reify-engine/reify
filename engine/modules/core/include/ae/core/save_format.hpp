@@ -44,6 +44,10 @@ inline constexpr uint32_t kSaveLss2Version = 2u;
 inline constexpr size_t   kSaveLss1Header  = 24u;
 inline constexpr size_t   kSaveLss2Header  = 96u;
 inline constexpr uint32_t kSaveLss2FlagHostCheckpoint = 0x00000001u;
+inline constexpr uint32_t kSaveLss2FlagExecPaused     = 0x00000002u;
+inline constexpr uint32_t kSaveLss2FlagExecFinished   = 0x00000004u;
+inline constexpr uint32_t kSaveLss2KnownFlags =
+    kSaveLss2FlagHostCheckpoint | kSaveLss2FlagExecPaused | kSaveLss2FlagExecFinished;
 
 inline constexpr uint64_t kSaveLss1Seed        = 0x4C5353315633ULL;
 inline constexpr uint64_t kSaveLss2PayloadSeed = 0x4C535332504159ULL;
@@ -104,6 +108,7 @@ struct SaveContainerData {
     uint64_t             state_hash_64                = 0;
     uint64_t             payload_xxh3_64              = 0;
     uint64_t             host_checkpoint_binding_hash = 0;
+    uint32_t             exec_state                   = 0; // 0=RUNNING, 1=PAUSED, 2=FINISHED (ABI AeExecState)
     std::vector<uint8_t> payload;
 };
 
@@ -161,8 +166,17 @@ inline uint64_t getLeU64(const uint8_t* p) noexcept {
         if (outError) *outError = "LSS2 payload length exceeds uint32 wire limit";
         return false;
     }
+    if (s.exec_state > 2u) {
+        if (outError) *outError = "LSS2 exec_state exceeds supported committed state range [0..2]";
+        return false;
+    }
     const bool hasCpBinding = (s.host_checkpoint_binding_hash != 0ULL);
-    const uint32_t flags = hasCpBinding ? kSaveLss2FlagHostCheckpoint : 0u;
+    uint32_t flags = hasCpBinding ? kSaveLss2FlagHostCheckpoint : 0u;
+    if (s.exec_state == 1u) {
+        flags |= kSaveLss2FlagExecPaused;
+    } else if (s.exec_state == 2u) {
+        flags |= kSaveLss2FlagExecFinished;
+    }
     const uint64_t bindingTrailerSize = hasCpBinding ? 8ULL : 0ULL;
     const uint64_t bodySize = 8ULL + static_cast<uint64_t>(s.game_identity.size()) +
                               static_cast<uint64_t>(s.payload.size()) + bindingTrailerSize;
@@ -299,12 +313,20 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         const uint32_t flags       = detail::getLeU32(data + 76);
         const uint64_t wantPayHash = detail::getLeU64(data + 80);
         const uint64_t wantHdrHash = detail::getLeU64(data + 88);
-        if ((flags & ~kSaveLss2FlagHostCheckpoint) != 0u) {
+        if ((flags & ~kSaveLss2KnownFlags) != 0u) {
             res.error = SaveParseError::UnsupportedFormat;
             res.message = "Unsupported non-zero LSS2 flags in " + label;
             return res;
         }
+        if ((flags & kSaveLss2FlagExecPaused) != 0u && (flags & kSaveLss2FlagExecFinished) != 0u) {
+            res.error = SaveParseError::CorruptLayout;
+            res.message = "Conflicting LSS2 exec_state flags in " + label;
+            return res;
+        }
         const bool hasCpBinding = ((flags & kSaveLss2FlagHostCheckpoint) != 0u);
+        const uint32_t decodedExecState = ((flags & kSaveLss2FlagExecFinished) != 0u)
+            ? 2u
+            : (((flags & kSaveLss2FlagExecPaused) != 0u) ? 1u : 0u);
         const size_t bindingTrailerLen = hasCpBinding ? 8u : 0u;
 
         const uint8_t* body = data + kSaveLss2Header;
@@ -376,6 +398,7 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
         res.data.elapsed_ms                   = static_cast<int32_t>(detail::getLeU32(data + 72));
         res.data.payload_xxh3_64              = wantPayHash;
         res.data.host_checkpoint_binding_hash = cpBindingHash;
+        res.data.exec_state                   = decodedExecState;
         res.data.game_identity.assign(reinterpret_cast<const char*>(body + 4u), idLen);
         res.data.payload.assign(body + payOff, body + payOff + payLen);
         res.error = SaveParseError::Ok;

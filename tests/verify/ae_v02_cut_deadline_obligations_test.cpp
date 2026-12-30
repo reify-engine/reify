@@ -998,7 +998,8 @@ void testObligationsVerifier(const std::string& game_so) {
 // =========================================================================
 // Test 3b: CutDescV1 SECRET > PUBLIC Precedence on Overlapping Byte Intervals
 // =========================================================================
-void testOverlappingPublicSecretPrecedence(const fs::path& repo_root,
+void testOverlappingPublicSecretPrecedence(const std::string& reify_bin,
+                                           const fs::path& repo_root,
                                            const std::string& c_compiler,
                                            const fs::path& tmp_dir) {
     if (c_compiler.empty()) return;
@@ -1220,6 +1221,75 @@ void testOverlappingPublicSecretPrecedence(const fs::path& repo_root,
                 r_leak.pairs[0].verdict == ObligationVerdict::LeakDetected,
                 "Public bytes outside SECRET carve-out must still detect leaks (order=" +
                 std::to_string(order) + ")");
+
+        // Case C: Queued paused command on apply_paused_command == NULL plugin MUST propagate from
+        // executeHistoryToCheckpoint into runFollowUpFromCheckpoint across BOTH 2-run and 4-run save+migrate,
+        // and via CLI `reify obligations`.
+        if (order == 0) {
+            ObligationPairSpec pq_pair{};
+            pq_pair.pair_id = "paused_queue_propagate_leak";
+            pq_pair.history_ticks = 1u;
+            pq_pair.history_a.header.tick_count = 1u;
+            pq_pair.history_a.header.speed_num  = 0u;
+            pq_pair.history_a.header.speed_den  = 1u;
+            pq_pair.history_b = pq_pair.history_a;
+
+            AeInputEventV3 pq_ev{};
+            pq_ev.tick   = 0ULL;
+            pq_ev.source = 1u;
+            pq_ev.action = 3u;
+            pq_ev.v[0]   = 999;
+            pq_ev.flags  = ae::core::kTapeFlagWhilePaused;
+            pq_pair.history_b.events.push_back(pq_ev);
+            pq_pair.history_b.header.event_count = 1u;
+
+            pq_pair.keep.enabled    = true;
+            pq_pair.keep.keep_ticks = 1u;
+            pq_pair.keep.pre_reveal_tape.header.tick_count = 1u;
+            pq_pair.keep.pre_reveal_tape.header.speed_num  = 1u;
+            pq_pair.keep.pre_reveal_tape.header.speed_den  = 1u;
+            pq_pair.keep.channels   = {ProjectionChannelKind::StateMask};
+            pq_pair.keep.state_mask = {ObligationByteRange{0u, 4u}};
+            pq_pair.separate.enabled = false;
+
+            const ObligationsVerifyResult r_pq_2run = ObligationsVerifier::verifyPlugins(
+                plug, nullptr, {pq_pair}, {});
+            require(!r_pq_2run.ok && r_pq_2run.leak_detected_count == 1ULL &&
+                    r_pq_2run.pairs[0].verdict == ObligationVerdict::LeakDetected,
+                    "2-run obligations must propagate queued paused command into keep follow-up and detect LEAK_DETECTED");
+
+            const ObligationsVerifyResult r_pq_4run = ObligationsVerifier::verifyPlugins(
+                plug, &plug, {pq_pair}, {});
+            require(!r_pq_4run.ok && r_pq_4run.leak_detected_count == 1ULL &&
+                    r_pq_4run.pairs[0].verdict == ObligationVerdict::LeakDetected,
+                    "4-run save+migrate obligations must propagate queued paused command into keep follow-up and detect LEAK_DETECTED");
+
+            // CLI `reify obligations` parity with apply_paused_command == NULL plugin
+            const fs::path pq_ha  = tmp_dir / "pq_ha.aei3";
+            const fs::path pq_hb  = tmp_dir / "pq_hb.aei3";
+            const fs::path pq_pol = tmp_dir / "pq_pol.aei3";
+            writeInputTapeV3(pq_ha.string(),  123ULL, 60u, "cut_overlap_test", 0ULL, 0ULL, 0u, 1u, 1u, {},      {});
+            writeInputTapeV3(pq_hb.string(),  123ULL, 60u, "cut_overlap_test", 0ULL, 0ULL, 0u, 1u, 1u, {pq_ev}, {});
+            writeInputTapeV3(pq_pol.string(), 123ULL, 60u, "cut_overlap_test", 0ULL, 0ULL, 1u, 1u, 1u, {},      {});
+
+            const CmdResult cli_sep = runCmd({
+                reify_bin, "obligations", "--game", so_p.string(),
+                "--history-a", pq_ha.string(), "--history-b", pq_hb.string(),
+                "--policy-tape", pq_pol.string(), "--horizon", "1", "--keep-ticks", "0"
+            });
+            require(cli_sep.rc == 0,
+                    "CLI obligations on apply_paused_command==NULL plugin must separate queued write (rc=0): " +
+                    cli_sep.out);
+
+            const CmdResult cli_leak = runCmd({
+                reify_bin, "obligations", "--game", so_p.string(),
+                "--history-a", pq_ha.string(), "--history-b", pq_hb.string(),
+                "--policy-tape", pq_pol.string(), "--horizon", "1", "--keep-ticks", "1"
+            });
+            require(cli_leak.rc == 1 &&
+                    Json::parse(cli_leak.out).at("error_code").asString() == "LEAK_DETECTED",
+                    "CLI obligations with --keep-ticks 1 must detect LEAK_DETECTED (rc=1): " + cli_leak.out);
+        }
     }
     std::cout << "  PASS: CutDescV1 SECRET > PUBLIC precedence verified in both field declaration orders.\n";
 }
@@ -1704,7 +1774,7 @@ int main(int argc, char** argv) {
     testCutDescV1(repo_root, c_compiler, tmp_dir);
     testDeadlineAnalyzer(game_so);
     testObligationsVerifier(game_so);
-    testOverlappingPublicSecretPrecedence(repo_root, c_compiler, tmp_dir);
+    testOverlappingPublicSecretPrecedence(reify_bin, repo_root, c_compiler, tmp_dir);
     testCliEndToEnd(reify_bin, game_so, tmp_dir);
 
     std::error_code ec;

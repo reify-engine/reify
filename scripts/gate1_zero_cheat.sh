@@ -64,20 +64,31 @@ violations = {
 }
 
 # ---------------------------------------------------------------------------
-# Common C/C++ comment & string stripper (preserves exact line numbers)
+# Common C/C++ comment & string stripper (preserves exact line numbers).
+# Numeric literals (including C++14 digit separators such as `1'000.0`) are
+# matched BEFORE char literals and kept verbatim so digit separators never
+# swallow intervening expressions.
 # ---------------------------------------------------------------------------
 TOKEN_RE = re.compile(
     r'//[^\n]*'
     r'|/\*[\s\S]*?\*/'
     r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
     r'|"(?:\\[\s\S]|[^"\\])*"'
-    r'|\'(?:\\[\s\S]|[^\'\\])*\'',
+    r'|(?<![A-Za-z_])(?:'
+        r'0[xX][0-9A-Fa-f](?:\'?[0-9A-Fa-f])*(?:\.[0-9A-Fa-f](?:\'?[0-9A-Fa-f])*)?(?:[pP][+-]?[0-9](?:\'?[0-9])*)?'
+        r'|0[bB][01](?:\'?[01])*'
+        r'|[0-9](?:\'?[0-9])*(?:\.[0-9]*(?:\'?[0-9])*)?(?:[eE][+-]?[0-9](?:\'?[0-9])*)?'
+        r'|\.[0-9](?:\'?[0-9])*(?:[eE][+-]?[0-9](?:\'?[0-9])*)?'
+    r')[A-Za-z0-9_]*'
+    r'|\'(?:\\[\s\S]|[^\'\\\n])+\'',
     re.MULTILINE,
 )
 
 def strip_comments_and_strings(src: str) -> str:
     def repl(m: re.Match) -> str:
         s = m.group(0)
+        if not s.startswith(('//', '/*', 'R"', '"', "'")):
+            return s
         return '\n' * s.count('\n') if '\n' in s else ' '
     return TOKEN_RE.sub(repl, src)
 
@@ -104,11 +115,20 @@ for fn in BASE_LIBM_FUNCS:
 LIBM_FUNC_SET = set(ALL_LIBM_FUNCS)
 
 FORBIDDEN_LIBM_CALL_RE = re.compile(
-    r'(?<![.\w>])(?:(?:::)?std\s*::\s*|::\s*)?(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b\s*\(',
+    r'(?:'
+    r'(?<![.\w>])::\s*std\s*::\s*'
+    r'|(?<![.\w>])(?<!::)std\s*::\s*'
+    r'|(?<![.\w>])::\s*'
+    r'|(?<![.\w>])(?<!::)'
+    r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b(?:\s*\))*\s*\(',
     re.MULTILINE,
 )
 FORBIDDEN_LIBM_REF_RE = re.compile(
-    r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b',
+    r'(?:'
+    r'(?<![.\w>])::\s*std\s*::\s*'
+    r'|(?<![.\w>])(?<!::)std\s*::\s*'
+    r'|(?<![.\w>])::\s*'
+    r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b',
     re.MULTILINE,
 )
 
@@ -193,15 +213,16 @@ if build_dir_arg:
     else:
         found_archives = []
         for dirpath, _, filenames in os.walk(bdir):
-            rel_dp = str(Path(dirpath).relative_to(bdir))
+            dp = Path(dirpath)
+            rel_dp = str(dp.relative_to(bdir))
             if "third_party" in rel_dp or "_deps" in rel_dp:
                 continue
-            base_dir = Path(dirpath).name
+            in_cli_obj_dir = "reify_cli_obj.dir" in dp.parts
             for fn in sorted(filenames):
                 if fn in ZONE_A_ARCHIVES:
-                    found_archives.append(Path(dirpath) / fn)
-                elif base_dir == "reify_cli_obj.dir" and fn.endswith((".o", ".obj")):
-                    found_archives.append(Path(dirpath) / fn)
+                    found_archives.append(dp / fn)
+                elif in_cli_obj_dir and fn.endswith((".o", ".obj")):
+                    found_archives.append(dp / fn)
         if not found_archives:
             violations["1_zone_a_libm_nm"].append(
                 f"{bdir}:0: no Zone-A static libraries ({', '.join(sorted(ZONE_A_ARCHIVES))}) found under --build-dir"

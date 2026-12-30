@@ -146,8 +146,10 @@ struct CanonicalTapeResultV3 {
     uint64_t          final_state_hash       = 0;
     AeStepSummaryV3   last_summary{};
     AeHostSpeedV3     final_speed{};
-    bool              paused                 = false;
-    bool              finished               = false;
+    bool              paused                    = false;
+    bool              finished                  = false;
+    bool              halted_while_paused       = false;
+    bool              trailing_boundary_applied = false;
     uint64_t          config_hash            = 0;
     uint64_t          data_pack_hash         = 0;
     RationalClockInfo clock{};

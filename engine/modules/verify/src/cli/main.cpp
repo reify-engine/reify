@@ -1172,8 +1172,20 @@ int cmdRun(const ArgMap& args) {
 #if !defined(AE_CLI_HAS_RUNTIME)
         throw std::runtime_error("RUNTIME_MODULES_NOT_LINKED: --resume-save requires ae_session runtime");
 #else
+        if (mode != "replay") {
+            throw std::runtime_error("UNSUPPORTED_FLAG_COMBINATION: reify run --resume-save is only supported with --mode replay");
+        }
         if (input_path.empty()) {
             throw std::runtime_error("INVALID_ARG: reify run --resume-save requires --input <tape.aei3>");
+        }
+        if (!wav_path.empty() || !prewrite_path.empty() || render_tick >= 0) {
+            throw std::runtime_error(
+                "UNSUPPORTED_FLAG_COMBINATION: --write-wav/--write-prewrite/--render-tick are not supported with --resume-save");
+        }
+        if (!record_path.empty() && record_path.size() >= 5 &&
+            record_path.substr(record_path.size() - 5) == ".aei1") {
+            throw std::runtime_error(
+                "UNSUPPORTED_FLAG_COMBINATION: reify run --resume-save --record requires .aei3 output");
         }
         auto sPlugin = ae::session::PluginV3::load(game_so);
         ae::session::WalTickMode resolvedMode = ae::session::WalTickMode::Auto;
@@ -1200,11 +1212,15 @@ int cmdRun(const ArgMap& args) {
         walOpts.has_speed_override            = has_explicit_speed;
         walOpts.speed_override                = host_speed;
         walOpts.allow_unconsumed_paused_queue = true;
+        walOpts.capture_recorded_tail         = !record_path.empty();
         const auto wres = ae::session::replaySaveWithWalFilesV3(
             sPlugin, resume_save_path, input_path, cfg_bytes, dp_bytes, walOpts, nullptr);
         if (!wres.ok) {
             throw std::runtime_error((wres.error_code.empty() ? "WAL_REPLAY_FAILED" : wres.error_code) +
                                      ": " + wres.message);
+        }
+        if (!record_path.empty()) {
+            wres.recorded_tail_tape.write(record_path);
         }
         Json rep = Json::object();
         rep["protocol"]               = "ae-run/v3";
@@ -1214,6 +1230,9 @@ int cmdRun(const ArgMap& args) {
         rep["game_id"]                = sPlugin->gameId();
         rep["resume_save_path"]       = resume_save_path;
         rep["input_path"]             = input_path;
+        if (!record_path.empty()) {
+            rep["record_path"] = record_path;
+        }
         rep["base_tick"]              = static_cast<int64_t>(wres.base_tick);
         rep["replayed_ticks"]         = static_cast<int64_t>(wres.replayed_ticks);
         rep["ticks_advanced"]         = static_cast<int64_t>(wres.replayed_ticks);
@@ -1673,9 +1692,8 @@ int cmdRun(const ArgMap& args) {
         }
         recorded_init_speed_num = tapeView.header.speed_num;
         recorded_init_speed_den = tapeView.header.speed_den ? tapeView.header.speed_den : 1u;
-        const bool includeTerminalBoundary =
-            (!canonicalRes.finished && !canonicalRes.paused &&
-             ticks_advanced == replay_tape.header.tick_count);
+        const bool includeBoundaryAtFinalTick =
+            (canonicalRes.halted_while_paused || canonicalRes.trailing_boundary_applied);
         recorded_v3.clear();
         recorded_v1.clear();
         recorded_payload.clear();
@@ -1686,11 +1704,7 @@ int cmdRun(const ArgMap& args) {
                     (ev.source == ae::core::kTapeSourceHostControl &&
                      ev.action == ae::core::kTapeHostActionSpeed);
                 const bool isPausedCmd = ((ev.flags & ae::core::kTapeFlagWhilePaused) != 0u);
-                if (!includeTerminalBoundary) {
-                    if (!(canonicalRes.paused && (isHostSpeed || isPausedCmd))) {
-                        continue;
-                    }
-                } else if (!isHostSpeed && !isPausedCmd) {
+                if (!includeBoundaryAtFinalTick || (!isHostSpeed && !isPausedCmd)) {
                     continue;
                 }
             }
@@ -5648,6 +5662,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             outSave.tick              = cr.ticks_executed;
             outSave.elapsed_ms        = cr.last_summary.elapsed_ms;
             outSave.state_hash_64     = cr.final_state_hash;
+            outSave.exec_state        = cr.last_summary.exec_state;
             outSave.config_xxh3_64    = cr.config_hash;
             outSave.data_pack_xxh3_64 = cr.data_pack_hash;
             outSave.payload           = std::move(savePayload);

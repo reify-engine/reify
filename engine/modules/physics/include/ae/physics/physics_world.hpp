@@ -237,6 +237,9 @@ public:
     BodyHandle add_kinematic_box(core::Vec3 pos, core::Vec3 half_extents,
                                  const BodyMaterialOptions& material) noexcept;
 
+    // Creates a Layer A CharacterVirtual. Total character slots are capped at `2 * cfg.max_bodies`
+    // (reusing freed slots from remove_character()) so every reachable world round-trips through
+    // save_snapshot() / restore_snapshot(allow_topology_rebuild=true). Returns invalid CharHandle on cap/bad input.
     CharHandle add_character(core::Vec3 pos, core::f32 radius, core::f32 half_height,
                              core::f32 mass = 80.0f) noexcept;
     bool       remove_body(BodyHandle h) noexcept;
@@ -316,7 +319,8 @@ public:
     // mutable per-body metadata, and canonical active Layer A contact pairs).
     // Layer B visual-only bodies live in an isolated domain (handle flag kLayerBHandleFlag) and never perturb
     // Layer A handles, capacity, BodyIDs, snapshots, or hashes; topology rebuilds reconstruct the exact Layer A
-    // snapshot topology atomically (clearing any non-snapshotted Layer B bodies) and optimize broad phase.
+    // snapshot topology atomically (up to cfg.max_bodies Layer A bodies and 2 * cfg.max_bodies virtual-character
+    // slots, clearing any non-snapshotted Layer B bodies) and optimize broad phase.
     // When allow_topology_rebuild == false, topology diffs are rejected atomically with 0-bit mutation.
     [[nodiscard]] bool save_snapshot(PhysicsSnapshot& out, const NavWorld* nav = nullptr) const noexcept;
     [[nodiscard]] bool restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav = nullptr,

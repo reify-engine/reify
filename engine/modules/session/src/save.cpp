@@ -43,6 +43,7 @@ const char* saveLoadErrorCodeName(SaveLoadErrorCode c) noexcept {
         case SaveLoadErrorCode::UnsupportedSchemaVersion: return "UNSUPPORTED_SCHEMA_VERSION";
         case SaveLoadErrorCode::MigrationUnavailable:     return "MIGRATION_UNAVAILABLE";
         case SaveLoadErrorCode::PluginRejected:           return "PLUGIN_REJECTED";
+        case SaveLoadErrorCode::HostCheckpointRequired:   return "CHECKPOINT_REQUIRED";
     }
     return "UNKNOWN";
 }
@@ -133,6 +134,7 @@ ae::core::SaveContainerData toContainerData(const SaveV3& s) {
     d.state_hash_64                = s.state_hash_64;
     d.payload_xxh3_64              = s.payload_xxh3_64;
     d.host_checkpoint_binding_hash = s.host_checkpoint_binding_hash;
+    d.exec_state                   = s.exec_state;
     d.payload                      = s.payload;
     return d;
 }
@@ -151,6 +153,7 @@ SaveV3 fromContainerData(ae::core::SaveContainerData&& d) {
     s.state_hash_64                = d.state_hash_64;
     s.payload_xxh3_64              = d.payload_xxh3_64;
     s.host_checkpoint_binding_hash = d.host_checkpoint_binding_hash;
+    s.exec_state                   = d.exec_state;
     s.payload                      = std::move(d.payload);
     return s;
 }
@@ -411,6 +414,7 @@ void HostCheckpointV3::write(const std::string& lss2Path, const std::string& com
     // companions at identical (tick, state_hash) or interleaved crashes always fail closed.
     const auto raw = encodePendingQueue();
     SaveV3 boundSave = save;
+    boundSave.exec_state                   = exec_state;
     boundSave.host_checkpoint_binding_hash = computeCompanionBindingHash(raw);
     writeFileAtomic(cpPath, raw.data(), raw.size());
     boundSave.write(lss2Path);
@@ -429,6 +433,11 @@ HostCheckpointV3 HostCheckpointV3::read(const std::string& lss2Path, const std::
     uint32_t parsedExecState = AE_EXEC_RUNNING;
     cp.pending_paused = parsePendingQueue(
         raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath, &parsedExecState);
+    if (cp.save.exec_state != parsedExecState) {
+        throw SessionError("CHECKPOINT_MISMATCH",
+                           "Host checkpoint companion exec_state does not match LSS2 header: " + cpPath,
+                           cpPath);
+    }
     cp.exec_state = parsedExecState;
     const uint64_t gotBinding = computeCompanionBindingHash(raw);
     if (cp.save.host_checkpoint_binding_hash == 0ULL ||
@@ -1011,6 +1020,11 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
         return fail("SAVE_DAMAGED", e.what());
     }
 
+    if (parsedSave.host_checkpoint_binding_hash != 0ULL) {
+        return fail("CHECKPOINT_REQUIRED",
+                    "Baseline save requires its bound .hostcp companion checkpoint (load via HostCheckpointV3)");
+    }
+
     if (opts.strict_seed_match && parsedSave.seed != walTape.header.seed) {
         return fail("SEED_MISMATCH",
                     "Baseline save seed (" + std::to_string(parsedSave.seed) +
@@ -1124,17 +1138,57 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     }
 
     bool haltedWhilePaused = false;
-    bool haltedFinished    = false;
+    bool haltedFinished    = (staging->lastCommitted().exec_state == AE_EXEC_FINISHED);
+    const AeHostSpeedV3 initialTailSpeed = curSpeed;
+    std::vector<AeInputEventV3> recordedTailEvents;
+    std::vector<uint8_t>        recordedTailPayload;
+    auto appendRecordedTailEvent = [&](uint64_t absTick, const AeInputEventV3& ev,
+                                       const std::vector<uint8_t>& pl) {
+        if (!opts.capture_recorded_tail) return;
+        AeInputEventV3 outEv = ev;
+        outEv.tick = absTick - baseTick;
+        if (!pl.empty()) {
+            outEv.payload_offset = static_cast<uint32_t>(recordedTailPayload.size());
+            outEv.payload_len    = static_cast<uint32_t>(pl.size());
+            recordedTailPayload.insert(recordedTailPayload.end(), pl.begin(), pl.end());
+        } else {
+            outEv.payload_offset = 0u;
+            outEv.payload_len    = 0u;
+        }
+        recordedTailEvents.push_back(outEv);
+    };
+
     try {
-        for (uint64_t absTick = baseTick; absTick < plan.limit_end; ++absTick) {
+        if (haltedFinished) {
+            for (const auto& kv : byTick) {
+                for (const auto& rem : kv.second) {
+                    const bool isHostSpeed =
+                        (rem.ev.source == kSourceHostControl && rem.ev.action == kHostActionSpeed);
+                    if (!isHostSpeed) {
+                        out.finished         = true;
+                        out.stopped_reason   = "finished";
+                        out.replayed_ticks   = 0u;
+                        out.final_tick       = staging->lastCommitted().tick;
+                        out.final_state_hash = staging->lastCommitted().state_hash_64;
+                        return fail("INPUT_AFTER_FINISH",
+                                    "Executable input at tick " + std::to_string(kv.first) +
+                                        " remains after baseline save reached AE_EXEC_FINISHED at tick " +
+                                        std::to_string(staging->lastCommitted().tick));
+                    }
+                }
+            }
+        }
+        for (uint64_t absTick = baseTick; !haltedFinished && absTick < plan.limit_end; ++absTick) {
             std::vector<AeInputEventV3> tickEvents;
             std::vector<uint8_t>        tickPayload;
+            std::vector<RawEv>          boundaryRecEvents;
             auto it = byTick.find(absTick);
             if (it != byTick.end()) {
                 for (const auto& re : it->second) {
                     if (re.ev.source == kSourceHostControl && re.ev.action == kHostActionSpeed) {
                         const auto decErr = ae::core::decodeTapeSpeedEventV3(re.ev, curSpeed);
                         if (!decErr.ok) return fail(decErr.code, decErr.message);
+                        if (opts.capture_recorded_tail) boundaryRecEvents.push_back(re);
                     } else if ((re.ev.flags & kFlagWhilePaused) != 0u) {
                         AeInputEventV3 clean = re.ev;
                         clean.flags &= ~kFlagWhilePaused;
@@ -1146,6 +1200,7 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                             re.payload.empty() ? nullptr : re.payload.data(),
                             static_cast<uint32_t>(re.payload.size()),
                             res);
+                        if (opts.capture_recorded_tail) boundaryRecEvents.push_back(re);
                         // Hash ONLY immediate outcomes here; queued commands are executed & hashed once on resume.
                         if (appliedImmediate) {
                             hashCmdResult(res);
@@ -1161,8 +1216,16 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
             }
 
             if (curSpeed.speed_num == 0u) {
+                for (const auto& bre : boundaryRecEvents) {
+                    appendRecordedTailEvent(absTick, bre.ev, bre.payload);
+                }
                 haltedWhilePaused = true;
                 break;
+            }
+            if (opts.capture_recorded_tail && it != byTick.end()) {
+                for (const auto& re : it->second) {
+                    appendRecordedTailEvent(absTick, re.ev, re.payload);
+                }
             }
 
             staging->begin(tickEvents, tickPayload, curSpeed);
@@ -1219,6 +1282,7 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                     if (re.ev.source == kSourceHostControl && re.ev.action == kHostActionSpeed) {
                         const auto decErr = ae::core::decodeTapeSpeedEventV3(re.ev, curSpeed);
                         if (!decErr.ok) return fail(decErr.code, decErr.message);
+                        appendRecordedTailEvent(plan.declared_end, re.ev, re.payload);
                     } else if ((re.ev.flags & kFlagWhilePaused) != 0u) {
                         AeInputEventV3 clean = re.ev;
                         clean.flags &= ~kFlagWhilePaused;
@@ -1230,6 +1294,7 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                             re.payload.empty() ? nullptr : re.payload.data(),
                             static_cast<uint32_t>(re.payload.size()),
                             res);
+                        appendRecordedTailEvent(plan.declared_end, re.ev, re.payload);
                         if (appliedImmediate) {
                             hashCmdResult(res);
                         }
@@ -1293,6 +1358,19 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     out.pending_paused_count   = finalCp.pending_paused.size();
     out.pending_paused         = std::move(finalCp.pending_paused);
     out.final_save             = std::move(finalCp.save);
+    if (opts.capture_recorded_tail) {
+        TapeV3 tail{};
+        tail.header               = walTape.header;
+        tail.header.tick_count    = static_cast<uint32_t>(
+            std::min<uint64_t>(executed, std::numeric_limits<uint32_t>::max()));
+        tail.header.speed_num     = initialTailSpeed.speed_num;
+        tail.header.speed_den     = initialTailSpeed.speed_den ? initialTailSpeed.speed_den : 1u;
+        tail.header.event_count   = static_cast<uint32_t>(recordedTailEvents.size());
+        tail.header.payload_bytes = static_cast<uint32_t>(recordedTailPayload.size());
+        tail.events               = std::move(recordedTailEvents);
+        tail.payload_bytes        = std::move(recordedTailPayload);
+        out.recorded_tail_tape    = std::move(tail);
+    }
     return out;
 }
 

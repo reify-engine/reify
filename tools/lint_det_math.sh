@@ -130,14 +130,29 @@ for fn in expand_suffixes(NM_BASE_FUNCS):
 # Both exclude identifiers ending in `_sqrt` (e.g. `det_sqrt`), member access (`.` / `->`),
 # and scoped non-std calls (e.g. `Fixed32_32::sqrt`).
 def make_call_regex(funcs):
+    alt = '|'.join(funcs)
+    # Match qualified (`std::fn`, `::std::fn`, global `::fn`) and unqualified (`fn`) calls,
+    # including after single-colon ternary/label tokens (`x>0?x:std::sqrt(-x)`, `x>0?x:sqrt(-x)`)
+    # and parenthesized callees (`(std::sqrt)(x)`), while excluding member access (`.` / `->`),
+    # scoped non-std helpers (`Fixed32_32::sqrt`), and `_sqrt` suffixes (`det_sqrt`).
     return re.compile(
-        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)?(?:' + '|'.join(funcs) + r')\b(?:\s*\))*\s*\(',
+        r'(?:'
+        r'(?<![.\w>])::\s*std\s*::\s*'
+        r'|(?<![.\w>])(?<!::)std\s*::\s*'
+        r'|(?<![.\w>])::\s*'
+        r'|(?<![.\w>])(?<!::)'
+        r')(?:' + alt + r')\b(?:\s*\))*\s*\(',
         re.MULTILINE,
     )
 
 def make_qualified_ref_regex(funcs):
+    alt = '|'.join(funcs)
     return re.compile(
-        r'(?<![.\w>:])(?:(?:::)?std\s*::\s*|(?<![\w>])::\s*)(?:' + '|'.join(funcs) + r')\b',
+        r'(?:'
+        r'(?<![.\w>])::\s*std\s*::\s*'
+        r'|(?<![.\w>])(?<!::)std\s*::\s*'
+        r'|(?<![.\w>])::\s*'
+        r')(?:' + alt + r')\b',
         re.MULTILINE,
     )
 
@@ -155,18 +170,28 @@ CALL_PRECEDING_KEYWORDS = {
 PREV_IDENT_RE = re.compile(r'([A-Za-z_]\w*)\s*$')
 
 # Strips C/C++ comments, raw string literals, normal string literals, and char literals while preserving newlines.
+# Numeric literals (including C++14 digit separators such as `1'000.0` or `0xFF'AA`) are matched BEFORE char
+# literals and returned verbatim so two digit separators on the same line never swallow code between them.
 TOKEN_RE = re.compile(
     r'//[^\n]*'
     r'|/\*[\s\S]*?\*/'
     r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
     r'|"(?:\\[\s\S]|[^"\\])*"'
-    r'|\'(?:\\[\s\S]|[^\'\\])*\'',
+    r'|(?<![A-Za-z_])(?:'
+        r'0[xX][0-9A-Fa-f](?:\'?[0-9A-Fa-f])*(?:\.[0-9A-Fa-f](?:\'?[0-9A-Fa-f])*)?(?:[pP][+-]?[0-9](?:\'?[0-9])*)?'
+        r'|0[bB][01](?:\'?[01])*'
+        r'|[0-9](?:\'?[0-9])*(?:\.[0-9]*(?:\'?[0-9])*)?(?:[eE][+-]?[0-9](?:\'?[0-9])*)?'
+        r'|\.[0-9](?:\'?[0-9])*(?:[eE][+-]?[0-9](?:\'?[0-9])*)?'
+    r')[A-Za-z0-9_]*'
+    r'|\'(?:\\[\s\S]|[^\'\\\n])+\'',
     re.MULTILINE,
 )
 
 def strip_comments_and_strings(src: str) -> str:
     def repl(m: re.Match) -> str:
         s = m.group(0)
+        if not s.startswith(('//', '/*', 'R"', '"', "'")):
+            return s
         return '\n' * s.count('\n') if '\n' in s else ' '
     return TOKEN_RE.sub(repl, src)
 
@@ -283,15 +308,17 @@ if build_dir:
         sys.exit(2)
 
     nm_targets = [(name, found_archives[name]) for name in expected_archives]
-    # Also inspect verify archive and CLI object files (`reify_cli_obj.dir/*.o`) when built under build_dir.
+    # Also inspect verify archive and CLI object files (`reify_cli_obj.dir/**/*.o`) when built under build_dir.
     for dirpath, dirnames, filenames in os.walk(build_dir):
         dirnames[:] = sorted(d for d in dirnames if d not in ('_deps', '.git'))
-        base_dir = os.path.basename(dirpath)
+        path_parts = dirpath.split(os.sep)
+        in_cli_obj_dir = 'reify_cli_obj.dir' in path_parts
         for fn in sorted(filenames):
-            if fn == 'libae_verify.a' and 'CMakeFiles' not in dirpath.split(os.sep):
+            if fn == 'libae_verify.a' and 'CMakeFiles' not in path_parts:
                 nm_targets.append((fn, os.path.join(dirpath, fn)))
-            elif base_dir == 'reify_cli_obj.dir' and fn.endswith(('.o', '.obj')):
-                nm_targets.append((f'reify_cli_obj/{fn}', os.path.join(dirpath, fn)))
+            elif in_cli_obj_dir and fn.endswith(('.o', '.obj')):
+                rel_obj = os.path.relpath(os.path.join(dirpath, fn), build_dir)
+                nm_targets.append((f'reify_cli_obj/{rel_obj}', os.path.join(dirpath, fn)))
 
     nm_violations = []
     for name, archive_path in nm_targets:

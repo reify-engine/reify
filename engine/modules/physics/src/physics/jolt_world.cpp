@@ -2660,6 +2660,10 @@ CharHandle PhysicsWorld::add_character(core::Vec3 pos, core::f32 radius, core::f
         !core::is_finite_f32(mass) || mass <= 0.0f) {
         return {};
     }
+    const size_t max_char_slots = static_cast<size_t>(impl_->cfg.max_bodies) * 2u;
+    if (impl_->free_char_slots.empty() && impl_->chars.size() >= max_char_slots) {
+        return {};
+    }
     const core::f32 max_slope = JPH::DegreesToRadians(45.0f);
     JPH::CharacterVirtualSettings cv_cfg;
     cv_cfg.mShape = new JPH::CapsuleShape(half_height, radius);
@@ -3954,7 +3958,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
 
         core::u32 char_slots = 0u;
         if (!tr.read_u32(char_slots)) return false;
-        if (char_slots > impl_->cfg.max_bodies * 2u) return false;
+        if (static_cast<uint64_t>(char_slots) > static_cast<uint64_t>(impl_->cfg.max_bodies) * 2ULL) return false;
         new_impl->chars.reserve(char_slots);
         for (core::u32 ci = 0u; ci < char_slots; ++ci) {
             core::u8 alive_u8 = 0u;
