@@ -7,6 +7,7 @@
 #include "ae/verify/scene_manifest_gfx.hpp"
 #include "ae/abi_v3.h"
 #include "ae/core/canonical_timeline.hpp"
+#include "ae/core/det_math.hpp"
 #include "ae/json.hpp"
 #include "ae/plugin_loader.hpp"
 #include "ae/verify.hpp"
@@ -17,7 +18,6 @@
 #include "ae/gfx/t1_rhi.hpp"
 #include "ae/gfx/why_invisible.hpp"
 #elif defined(AE_CLI_HAS_METAL_GFX)
-#include "ae/core/det_math.hpp"
 #include "ae/gfx/t1_metal.hpp"
 #include "ae/gfx/why_invisible.hpp"
 #endif
@@ -391,6 +391,41 @@ int runWhyInvisibleCli(const WhyInvisibleCliOptions& opts) {
             (void)metalRenderer.register_material(m);
         }
     }
+#if defined(AE_CLI_HAS_RUNTIME)
+    if (!hasManifest && !collectedTexts.empty()) {
+        const char* envFontC = std::getenv("REIFY_FONT_PATH");
+        const std::string effFont = !opts.font_path.empty()
+            ? opts.font_path
+            : ((envFontC && envFontC[0] != '\0') ? std::string(envFontC) : std::string{});
+        std::vector<uint32_t> cps;
+        for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
+        for (const auto& s : collectedTexts) {
+            for (uint32_t cp : ae::ui::utf8_decode_all(s)) cps.push_back(cp);
+        }
+        std::sort(cps.begin(), cps.end());
+        cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+        ae::ui::FontAtlasConfig fcfg{};
+        fcfg.atlas_width  = 512u;
+        fcfg.atlas_height = 512u;
+        fcfg.em_size_px   = 28.0f;
+        fcfg.sdf_px_range = 3.0f;
+        fcfg.gutter_px    = 1u;
+        fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+        fcfg.auto_expand  = true;
+        if (!effFont.empty()) {
+            if (!uiAtlas.build_from_ttf_file(effFont, cps, fcfg)) {
+                metalRenderer.shutdown();
+                plugin.destroyV3(stateBuf.data());
+                throw std::runtime_error("why-invisible: failed loading explicit font file: " + effFont);
+            }
+        } else {
+            uiAtlas.build_fallback_only(cps, fcfg);
+        }
+        hasUiAtlas = metalRenderer.upload_ui_font_atlas_rgb8(
+            0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(),
+            effFont.empty() ? "why_invisible_builtin_fallback_sdf" : "why_invisible_font_msdf");
+    }
+#endif
 
     ae::gfx::T1MetalFrameRecorder frec;
     frec.reset(renderW, renderH);
@@ -473,16 +508,14 @@ int runWhyInvisibleCli(const WhyInvisibleCliOptions& opts) {
     const AeFrameCameraV3& cam = frec.camera();
     std::memcpy(report.cam_pos_m, cam.position, sizeof(float) * 3);
     {
-        float fx = cam.target[0] - cam.position[0];
-        float fy = cam.target[1] - cam.position[1];
-        float fz = cam.target[2] - cam.position[2];
-        const double flen = std::sqrt(static_cast<double>(fx) * fx +
-                                      static_cast<double>(fy) * fy +
-                                      static_cast<double>(fz) * fz);
-        if (flen > 1e-9) {
-            report.cam_fwd[0] = static_cast<float>(fx / flen);
-            report.cam_fwd[1] = static_cast<float>(fy / flen);
-            report.cam_fwd[2] = static_cast<float>(fz / flen);
+        const float fx = cam.target[0] - cam.position[0];
+        const float fy = cam.target[1] - cam.position[1];
+        const float fz = cam.target[2] - cam.position[2];
+        const float flen = ae::core::det_sqrt(fx * fx + fy * fy + fz * fz);
+        if (flen > 1e-6f && std::isfinite(flen)) {
+            report.cam_fwd[0] = fx / flen;
+            report.cam_fwd[1] = fy / flen;
+            report.cam_fwd[2] = fz / flen;
         }
     }
 
@@ -675,9 +708,9 @@ int runWhyInvisibleCli(const WhyInvisibleCliOptions& opts) {
             report.det_3x3 = m00 * (m11 * m22 - m12 * m21)
                            - m01 * (m10 * m22 - m12 * m20)
                            + m02 * (m10 * m21 - m11 * m20);
-            report.axis_scales[0] = static_cast<float>(std::sqrt(m00 * m00 + m10 * m10 + m20 * m20));
-            report.axis_scales[1] = static_cast<float>(std::sqrt(m01 * m01 + m11 * m11 + m21 * m21));
-            report.axis_scales[2] = static_cast<float>(std::sqrt(m02 * m02 + m12 * m12 + m22 * m22));
+            report.axis_scales[0] = ae::core::det_sqrt(static_cast<float>(m00 * m00 + m10 * m10 + m20 * m20));
+            report.axis_scales[1] = ae::core::det_sqrt(static_cast<float>(m01 * m01 + m11 * m11 + m21 * m21));
+            report.axis_scales[2] = ae::core::det_sqrt(static_cast<float>(m02 * m02 + m12 * m12 + m22 * m22));
 
             if (!fin) {
                 report.stage = "STAGE_A_SUBMISSION"; report.reason = "NON_FINITE_TRANSFORM";
@@ -1076,6 +1109,42 @@ int runWhyInvisibleCli(const WhyInvisibleCliOptions& opts) {
             (void)renderer.register_material(m);
         }
     }
+#if defined(AE_CLI_HAS_RUNTIME)
+    if (!hasManifest && !collectedTexts.empty()) {
+        const char* envFontC = std::getenv("REIFY_FONT_PATH");
+        const std::string effFont = !opts.font_path.empty()
+            ? opts.font_path
+            : ((envFontC && envFontC[0] != '\0') ? std::string(envFontC) : std::string{});
+        std::vector<uint32_t> cps;
+        for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
+        for (const auto& s : collectedTexts) {
+            for (uint32_t cp : ae::ui::utf8_decode_all(s)) cps.push_back(cp);
+        }
+        std::sort(cps.begin(), cps.end());
+        cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+        ae::ui::FontAtlasConfig fcfg{};
+        fcfg.atlas_width  = 512u;
+        fcfg.atlas_height = 512u;
+        fcfg.em_size_px   = 28.0f;
+        fcfg.sdf_px_range = 3.0f;
+        fcfg.gutter_px    = 1u;
+        fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+        fcfg.auto_expand  = true;
+        if (!effFont.empty()) {
+            if (!uiAtlas.build_from_ttf_file(effFont, cps, fcfg)) {
+                renderer.shutdown();
+                vkDev.shutdown();
+                plugin.destroyV3(stateBuf.data());
+                throw std::runtime_error("why-invisible: failed loading explicit font file: " + effFont);
+            }
+        } else {
+            uiAtlas.build_fallback_only(cps, fcfg);
+        }
+        hasUiAtlas = renderer.upload_ui_font_atlas_rgb8(
+            0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(),
+            effFont.empty() ? "why_invisible_builtin_fallback_sdf" : "why_invisible_font_msdf");
+    }
+#endif
 
     ae::gfx::T1FrameRecorder frec;
     frec.reset(renderW, renderH);

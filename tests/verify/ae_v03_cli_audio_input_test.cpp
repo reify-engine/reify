@@ -57,11 +57,14 @@ struct ProcOut {
     std::string out;
 };
 
-ProcOut runCmd(const std::vector<std::string>& args, const fs::path& cwd = {}) {
+ProcOut runCmd(const std::vector<std::string>& args,
+               const fs::path& cwd = {},
+               const std::vector<std::string>& unsetEnv = {}) {
     ProcOut r{};
 #if defined(_WIN32)
     (void)args;
     (void)cwd;
+    (void)unsetEnv;
     return r;
 #else
     int pfd[2]{-1, -1};
@@ -72,6 +75,9 @@ ProcOut runCmd(const std::vector<std::string>& args, const fs::path& cwd = {}) {
         ::dup2(pfd[1], STDOUT_FILENO);
         ::dup2(pfd[1], STDERR_FILENO);
         ::close(pfd[1]);
+        for (const auto& k : unsetEnv) {
+            ::unsetenv(k.c_str());
+        }
         if (!cwd.empty()) {
             if (::chdir(cwd.c_str()) != 0) ::_exit(126);
         }
@@ -151,7 +157,6 @@ int main(int argc, char** argv) {
     const std::string playableSo = argv[2];
     const std::string probeSo    = argv[3];
     const std::string exampleDir = argv[4];
-    (void)exampleDir;
 
     const fs::path tmpDir = fs::temp_directory_path() / "ae_v03_cli_audio_input_test_tmp";
     std::error_code ec;
@@ -302,6 +307,129 @@ int main(int argc, char** argv) {
         });
         check(failFrame.rc != 0 && readTextFile(protectedSave) == sentinel,
               "S1: injected build_frame failure exits non-zero and preserves existing --save-out untouched");
+
+        // Realtime --resume-save + --record + --save-out (without --inject-*):
+        // must export WAL tail tape cleanly, report exact base_tick/advanced_ticks/final_tick,
+        // and replay with 0-bit identical final_state_hash_64.
+        const fs::path rtTail5   = tmpDir / "rt_tail_5.aei3";
+        const fs::path rtSaveT9  = tmpDir / "rt_save_t9.lss2";
+        const auto rtResumeRec = runCmd({
+            reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+            "--resume-save", saveT4.string(), "--ticks", "5",
+            "--record", rtTail5.string(), "--save-out", rtSaveT9.string()
+        });
+        check(rtResumeRec.rc == 0 && fs::exists(rtTail5) && fs::exists(rtSaveT9),
+              "S1: realtime --resume-save + --record + --save-out exits 0 and writes both files: " + rtResumeRec.out);
+        if (rtResumeRec.rc == 0 && fs::exists(rtTail5) && fs::exists(rtSaveT9)) {
+            const auto rtJ = parseFirstJson(rtResumeRec.out);
+            const std::string rtHash = rtJ.has("final_state_hash_64")
+                ? rtJ.at("final_state_hash_64").asString() : "";
+            check(rtJ.has("base_tick") && rtJ.at("base_tick").asInt() == 4 &&
+                  rtJ.has("advanced_ticks") && rtJ.at("advanced_ticks").asInt() == 5 &&
+                  rtJ.has("ticks_committed") && rtJ.at("ticks_committed").asInt() == 5 &&
+                  rtJ.has("final_tick") && rtJ.at("final_tick").asInt() == 9,
+                  "S1: realtime resumed play reports base_tick=4, advanced_ticks=5, ticks_committed=5, final_tick=9: " + rtResumeRec.out);
+            const ae::session::TapeV3 rtTailTape = ae::session::TapeV3::read(rtTail5.string());
+            check(rtTailTape.header._pad0 == 4u && rtTailTape.header.tick_count == 5u,
+                  "S1: realtime resumed tail tape stores base_tick=4 and tick_count=5");
+            const ae::session::SaveV3 savedT9 = ae::session::SaveV3::read(rtSaveT9.string());
+            check(savedT9.tick == 9u && hexU64(savedT9.state_hash_64) == rtHash,
+                  "S1: realtime --save-out stores exact tick=9 and matching state_hash_64");
+
+            const auto rtRunRep = runCmd({
+                reifyExe, "run", "--game", playableSo, "--mode", "replay",
+                "--resume-save", saveT4.string(), "--input", rtTail5.string()
+            });
+            const auto rtRunRepJ = parseFirstJson(rtRunRep.out);
+            check(rtRunRep.rc == 0 &&
+                  rtRunRepJ.has("final_tick") && rtRunRepJ.at("final_tick").asInt() == 9 &&
+                  rtRunRepJ.has("final_state_hash_64") &&
+                  rtRunRepJ.at("final_state_hash_64").asString() == rtHash,
+                  "S1: reify run --resume-save replays realtime tail tape with 0-bit hash parity: " + rtRunRep.out);
+
+            const auto rtPlayRep = runCmd({
+                reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+                "--resume-save", saveT4.string(), "--replay", rtTail5.string()
+            });
+            const auto rtPlayRepJ = parseFirstJson(rtPlayRep.out);
+            check(rtPlayRep.rc == 0 &&
+                  rtPlayRepJ.has("final_tick") && rtPlayRepJ.at("final_tick").asInt() == 9 &&
+                  rtPlayRepJ.has("final_state_hash_64") &&
+                  rtPlayRepJ.at("final_state_hash_64").asString() == rtHash,
+                  "S1: reify play --resume-save --replay replays realtime tail tape with 0-bit hash parity: " + rtPlayRep.out);
+        }
+
+        // Save-before-record priority (realtime_resume_record_keeps_save):
+        // when --record targets an unwritable path (an existing directory), --save-out must ALREADY be persisted intact.
+        const fs::path unwritableRecordDir = tmpDir / "unwritable_record_dir";
+        fs::create_directories(unwritableRecordDir);
+        const fs::path keptRtSave = tmpDir / "realtime_resume_record_keeps_save.lss2";
+        const auto rtBadRec = runCmd({
+            reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+            "--resume-save", saveT4.string(), "--ticks", "3",
+            "--save-out", keptRtSave.string(), "--record", unwritableRecordDir.string()
+        });
+        check(rtBadRec.rc != 0 && fs::exists(keptRtSave),
+              "S1: realtime_resume_record_keeps_save fails tape write but preserves --save-out intact");
+        if (fs::exists(keptRtSave)) {
+            const ae::session::SaveV3 keptSv = ae::session::SaveV3::read(keptRtSave.string());
+            check(keptSv.tick == 7u,
+                  "S1: realtime_resume_record_keeps_save persisted valid save at tick 7");
+        }
+
+        const fs::path keptInjSave = tmpDir / "injected_resume_record_keeps_save.lss2";
+        const auto injBadRec = runCmd({
+            reifyExe, "play", "--game", playableSo, "--headless-window", "--no-gpu",
+            "--resume-save", saveT4.string(), "--ticks", "3", "--inject-cmd", "5:1:1",
+            "--save-out", keptInjSave.string(), "--record", unwritableRecordDir.string()
+        });
+        check(injBadRec.rc != 0 && fs::exists(keptInjSave),
+              "S1: injected resume+record fails tape write but preserves --save-out intact");
+        if (fs::exists(keptInjSave)) {
+            const ae::session::SaveV3 keptInjSv = ae::session::SaveV3::read(keptInjSave.string());
+            check(keptInjSv.tick == 7u,
+                  "S1: injected resume+record persisted valid save at tick 7");
+        }
+
+#if defined(__APPLE__) && defined(AE_CLI_HAS_METAL_GFX)
+        // macOS Metal T1 inspect without --font and without REIFY_FONT_PATH must succeed on first invocation
+        // via built-in zero-file ASCII SDF atlas fallback, while explicit missing --font still fails closed.
+        {
+            const fs::path sceneJson = fs::path(exampleDir) / "scene.json";
+            const fs::path inspectOut = tmpDir / "metal_zero_font_inspect";
+            const auto mInsp = runCmd({
+                reifyExe, "inspect", "--game", playableSo,
+                "--assets", sceneJson.string(),
+                "--tick", "5", "--width", "320", "--height", "180",
+                "--out", inspectOut.string()
+            }, {}, {"REIFY_FONT_PATH"});
+            check(mInsp.rc == 0 && fs::exists(inspectOut / "inspect_rgb.png"),
+                  "S1(Metal): reify inspect without --font or REIFY_FONT_PATH exits 0 and writes PNG: " + mInsp.out);
+            const auto mInspJ = parseFirstJson(mInsp.out);
+            check(mInspJ.has("real_render_inspect") &&
+                  mInspJ.at("real_render_inspect").has("gpu_pixels_observed") &&
+                  mInspJ.at("real_render_inspect").at("gpu_pixels_observed").asBool(),
+                  "S1(Metal): reify inspect without --font observes real Metal GPU pixels");
+
+            const auto mWhy = runCmd({
+                reifyExe, "inspect", "--why-invisible", "entity:101",
+                "--game", playableSo, "--assets", sceneJson.string(),
+                "--tick", "5", "--width", "320", "--height", "180"
+            }, {}, {"REIFY_FONT_PATH"});
+            check(mWhy.rc == 0,
+                  "S1(Metal): reify inspect --why-invisible without --font or REIFY_FONT_PATH exits 0: " + mWhy.out);
+
+            const auto mBadFont = runCmd({
+                reifyExe, "inspect", "--game", playableSo,
+                "--assets", sceneJson.string(),
+                "--font", (tmpDir / "nonexistent_missing_font.ttf").string(),
+                "--tick", "5", "--width", "160", "--height", "120"
+            }, {}, {"REIFY_FONT_PATH"});
+            check(mBadFont.rc != 0 &&
+                  mBadFont.out.find("SCENE_MANIFEST_FONT_LOAD_FAILED") != std::string::npos,
+                  "S1(Metal): explicit nonexistent --font fails closed with SCENE_MANIFEST_FONT_LOAD_FAILED");
+        }
+#endif
     }
 
     // =========================================================================

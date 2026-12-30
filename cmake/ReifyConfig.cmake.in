@@ -12,8 +12,6 @@ set(REIFY_INCLUDE_DIR "${_reify_prefix}/@CMAKE_INSTALL_INCLUDEDIR@")
 set(REIFY_LIB_DIR "${_reify_prefix}/@CMAKE_INSTALL_LIBDIR@")
 set(REIFY_BIN_DIR "${_reify_prefix}/@CMAKE_INSTALL_BINDIR@")
 set(REIFY_SHADER_DIR "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/shaders")
-set(REIFY_FONT_DIR "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/fonts")
-set(REIFY_DEFAULT_FONT "${REIFY_FONT_DIR}/NanumGothic.ttf")
 set(REIFY_DOCS_DIR "${_reify_prefix}/docs")
 set(REIFY_SCHEMA_DIR "${_reify_prefix}/schemas")
 set(REIFY_SUPPORTED_MODULES_JSON "${_reify_prefix}/@CMAKE_INSTALL_DATADIR@/reify/SUPPORTED_MODULES.json")
@@ -140,7 +138,7 @@ if(NOT CMAKE_CXX_COMPILER_LOADED AND TARGET Reify::ae_core)
   endforeach()
 endif()
 
-# Attach relocatable installed shader & font paths dynamically from _reify_prefix
+# Attach relocatable installed shader paths dynamically from _reify_prefix
 if(TARGET Reify::ae_gfx)
   set(REIFY_GFX_SHADER_SRC_DIR "${REIFY_SHADER_DIR}/gfx/src")
   set(REIFY_GFX_SHADER_SPV_DIR "${REIFY_SHADER_DIR}/gfx/spv")
@@ -159,11 +157,6 @@ if(TARGET Reify::ae_vfx)
   set(REIFY_VFX_SHADER_SPV_DIR "${REIFY_SHADER_DIR}/vfx/spv")
   set_property(TARGET Reify::ae_vfx APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
     "AE_VFX_SHADER_SPV_DIR=\"${REIFY_VFX_SHADER_SPV_DIR}\""
-  )
-endif()
-if(TARGET Reify::ae_ui)
-  set_property(TARGET Reify::ae_ui APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
-    "AE_DEFAULT_FONT_PATH=\"${REIFY_DEFAULT_FONT}\""
   )
 endif()
 

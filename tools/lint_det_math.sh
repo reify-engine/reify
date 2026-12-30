@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI Lint: Enforce 0 libm transcendental calls across engine/modules/{core,sim,physics,anim,audio,scene,ui,geo,vfx,platform,session,jit,continuum,consensus,verify/src},
-# 0 bare/std sqrt/cbrt/hypot calls across Zone-A modules (core,sim,anim,audio,continuum,consensus,jit,verify/src/verify),
+# 0 bare/std sqrt/cbrt/hypot calls across Zone-A modules (core,sim,anim,audio,continuum,consensus,jit,verify/src/verify,verify/src/cli),
 # and (with --build-dir <dir>) 0 undefined libm symbols in Zone-A static archives via `nm -u`.
 # Strips C/C++ comments and string literals before scanning the full token stream (catching multiline calls).
 set -euo pipefail
@@ -69,6 +69,7 @@ ZONE_A_SQRT_TARGETS=(
   "${ROOT_DIR}/engine/modules/consensus"
   "${ROOT_DIR}/engine/modules/jit"
   "${ROOT_DIR}/engine/modules/verify/src/verify"
+  "${ROOT_DIR}/engine/modules/verify/src/cli"
 )
 
 export _AE_LINT_BUILD_DIR="$BUILD_DIR"

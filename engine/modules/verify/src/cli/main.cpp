@@ -700,6 +700,14 @@ void updateAudioListenerFromCamera(const AeFrameCameraV3& cam, ae::audio::TickAu
 }
 
 #if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
+std::string resolveExplicitFontArg(const std::string& cliFontArg) {
+    if (!cliFontArg.empty()) return cliFontArg;
+    if (const char* envFont = std::getenv("REIFY_FONT_PATH"); envFont && envFont[0] != '\0') {
+        return std::string(envFont);
+    }
+    return {};
+}
+
 // Zero-file procedural 5x7 ASCII SDF font atlas (printable 0x20..0x7E + 0xFFFD tofu).
 // Deterministic pure C++23 with zero external font files and zero libm calls.
 struct BuiltinAsciiSdfAtlas {
@@ -2866,16 +2874,18 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
 #endif
                     ae::verify::SceneManifestBindResult bindRes{};
                     bool assetsReady = true;
+                    const std::string effectiveFontArg = resolveExplicitFontArg(fontArg);
 
                     if (hasManifest) {
-                        const bool hasExplicitFont = !fontArg.empty() || manifestLoad.manifest.has_font;
+                        const bool hasExplicitFont = !effectiveFontArg.empty() ||
+                            (manifestLoad.manifest.has_font && !manifestLoad.manifest.font.resolved_path.empty());
 #if defined(AE_CLI_HAS_RUNTIME)
                         const std::vector<std::string> manifestTexts =
                             hasExplicitFont ? collectedTexts : std::vector<std::string>{};
                         bindRes = ae::verify::bindSceneManifestToT1Renderer(
-                            manifestLoad.manifest, renderer, fontArg, manifestTexts, &uiAtlas);
+                            manifestLoad.manifest, renderer, effectiveFontArg, manifestTexts, &uiAtlas);
                         hasUiAtlas = bindRes.font_loaded;
-                        if (bindRes.ok && !hasExplicitFont && !collectedTexts.empty()) {
+                        if (bindRes.ok && !hasUiAtlas && !hasExplicitFont && !collectedTexts.empty()) {
                             bool slot0Used = false;
                             for (const auto& ut : manifestLoad.manifest.ui_textures) {
                                 if (ut.slot == 0u) { slot0Used = true; break; }
@@ -2898,7 +2908,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                         }
 #else
                         bindRes = ae::verify::bindSceneManifestToT1Renderer(
-                            manifestLoad.manifest, renderer, fontArg, collectedTexts, nullptr);
+                            manifestLoad.manifest, renderer, effectiveFontArg, collectedTexts, nullptr);
 #endif
                         if (!bindRes.ok) {
                             assetsReady = false;
@@ -2939,7 +2949,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
 
 #if defined(AE_CLI_HAS_RUNTIME)
                         if (!collectedTexts.empty()) {
-                            if (!fontArg.empty()) {
+                            if (!effectiveFontArg.empty()) {
                                 std::vector<uint32_t> cps;
                                 for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
                                 for (const auto& s : collectedTexts) {
@@ -2954,10 +2964,10 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                                 fcfg.sdf_px_range = 3.0f;
                                 fcfg.gutter_px    = 1u;
                                 fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
-                                if (!uiAtlas.build_from_ttf_file(fontArg, cps, fcfg)) {
+                                if (!uiAtlas.build_from_ttf_file(effectiveFontArg, cps, fcfg)) {
                                     assetsReady = false;
                                     emitStrictError("MANIFEST_ERROR", "SCENE_MANIFEST_FONT_LOAD_FAILED",
-                                                    "Failed loading explicit --font TTF file: " + fontArg, nullptr);
+                                                    "Failed loading explicit --font TTF file: " + effectiveFontArg, nullptr);
                                     renderer.shutdown();
                                     vkDev.shutdown();
                                 } else {
@@ -2976,7 +2986,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                             }
                         }
 #else
-                        (void)fontArg;
+                        (void)effectiveFontArg;
 #endif
                     }
 
@@ -3310,16 +3320,18 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
 #endif
                 ae::verify::SceneManifestBindResult bindRes{};
                 bool assetsReady = true;
+                const std::string effectiveFontArg = resolveExplicitFontArg(fontArg);
 
                 if (hasManifest) {
-                    const bool hasExplicitFont = !fontArg.empty() || manifestLoad.manifest.has_font;
+                    const bool hasExplicitFont = !effectiveFontArg.empty() ||
+                        (manifestLoad.manifest.has_font && !manifestLoad.manifest.font.resolved_path.empty());
 #if defined(AE_CLI_HAS_RUNTIME)
                     const std::vector<std::string> manifestTexts =
                         hasExplicitFont ? cpuProbe.texts : std::vector<std::string>{};
                     bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
-                        manifestLoad.manifest, renderer, fontArg, manifestTexts, &uiAtlas);
+                        manifestLoad.manifest, renderer, effectiveFontArg, manifestTexts, &uiAtlas);
                     hasUiAtlas = bindRes.font_loaded;
-                    if (bindRes.ok && !hasExplicitFont && !cpuProbe.texts.empty()) {
+                    if (bindRes.ok && !hasUiAtlas && !hasExplicitFont && !cpuProbe.texts.empty()) {
                         bool slot0Used = false;
                         for (const auto& ut : manifestLoad.manifest.ui_textures) {
                             if (ut.slot == 0u) { slot0Used = true; break; }
@@ -3342,7 +3354,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                     }
 #else
                     bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
-                        manifestLoad.manifest, renderer, fontArg, cpuProbe.texts, nullptr);
+                        manifestLoad.manifest, renderer, effectiveFontArg, cpuProbe.texts, nullptr);
 #endif
                     if (!bindRes.ok) {
                         assetsReady = false;
@@ -3379,7 +3391,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                     }
 #if defined(AE_CLI_HAS_RUNTIME)
                     if (!cpuProbe.texts.empty()) {
-                        if (!fontArg.empty()) {
+                        if (!effectiveFontArg.empty()) {
                             std::vector<uint32_t> cps;
                             for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
                             for (const auto& s : cpuProbe.texts) {
@@ -3391,10 +3403,10 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                             fcfg.atlas_width = 512u; fcfg.atlas_height = 512u;
                             fcfg.em_size_px = 28.0f; fcfg.sdf_px_range = 3.0f;
                             fcfg.gutter_px = 1u; fcfg.format = ae::ui::AtlasFormat::MSDF_RGB8;
-                            if (!uiAtlas.build_from_ttf_file(fontArg, cps, fcfg)) {
+                            if (!uiAtlas.build_from_ttf_file(effectiveFontArg, cps, fcfg)) {
                                 assetsReady = false;
                                 emitMetalStrictError("MANIFEST_ERROR", "SCENE_MANIFEST_FONT_LOAD_FAILED",
-                                                     "Failed loading explicit --font TTF file: " + fontArg, nullptr);
+                                                     "Failed loading explicit --font TTF file: " + effectiveFontArg, nullptr);
                                 renderer.shutdown();
                             } else {
                                 renderer.upload_ui_font_atlas_rgb8(
@@ -3412,7 +3424,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                         }
                     }
 #else
-                    (void)fontArg;
+                    (void)effectiveFontArg;
 #endif
                 }
 
@@ -4524,6 +4536,31 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     window.size(ptW, ptH, pxW, pxH);
     const float dpi = window.dpiScale();
 
+    // Immutable sidecar table anchored to a shared PluginV3 handle so sidecar entrypoints
+    // (ae_dynamic_mesh_v1_entry, ae_rig_pose_v1_entry) never dangle across hotReload / dlclose.
+    struct PluginSidecarTable {
+        std::shared_ptr<ae::session::PluginV3> plugin;
+        DynamicMeshV1Fn                        dyn_mesh_fn = nullptr;
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
+        ae::verify::ProbedRigPoseV1            probed_rig{};
+#endif
+
+        static std::shared_ptr<const PluginSidecarTable> resolve(
+            const std::shared_ptr<ae::session::PluginV3>& plug) {
+            auto tbl = std::make_shared<PluginSidecarTable>();
+            tbl->plugin = plug;
+            if (plug) {
+                tbl->dyn_mesh_fn = reinterpret_cast<DynamicMeshV1Fn>(
+                    plug->lookupSymbol("ae_dynamic_mesh_v1_entry"));
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
+                tbl->probed_rig = ae::verify::probeRigPoseV1FromSymbol(
+                    plug->lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+#endif
+            }
+            return tbl;
+        }
+    };
+
     // Unified per-frame render sink: binds `--assets` onto T1Renderer when GPU is available,
     // otherwise executes explicit CPU/UI path on every frame (ZERO post-stop single-dump stub).
     struct PlayRenderSink {
@@ -4547,7 +4584,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         bool        hasManifestData  = false;
         bool        hasLastCamera    = false;
         AeFrameCameraV3 lastCamera{};
-        DynamicMeshV1Fn dynMeshFn    = nullptr;
+        std::shared_ptr<const PluginSidecarTable> sidecars;
         uint64_t    lastDynMeshHash  = 0ULL;
         uint32_t    lastDynMeshId    = 0xFFFFFFFFu;
         uint32_t    pluginTickHz     = 60u;
@@ -4564,7 +4601,6 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         BuiltinAsciiSdfAtlas                builtinAsciiAtlas;
         ae::verify::SceneManifestBindResult bindRes{};
         ae::verify::SkinnedMeshSlotPool     slotPool{};
-        ae::verify::ProbedRigPoseV1         probedRig{};
         bool                                hasUiAtlas          = false;
         bool                                useBuiltinAsciiFont = false;
         bool                                hasAtmosphere       = false;
@@ -4578,7 +4614,6 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         BuiltinAsciiSdfAtlas                builtinAsciiAtlas;
         ae::verify::SceneManifestBindResult bindRes{};
         ae::verify::SkinnedMeshSlotPool     slotPool{};
-        ae::verify::ProbedRigPoseV1         probedRig{};
         bool                                hasUiAtlas          = false;
         bool                                useBuiltinAsciiFont = false;
         bool                                hasAtmosphere       = false;
@@ -4586,6 +4621,14 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         ae::gfx::SubmissionLedger           lastLedger{};
 #endif
         ~PlayRenderSink() { shutdown(); }
+
+        std::shared_ptr<const PluginSidecarTable> resolveSidecars(
+            const std::shared_ptr<ae::session::PluginV3>& framePlugin) {
+            if (framePlugin && (!sidecars || sidecars->plugin != framePlugin)) {
+                sidecars = PluginSidecarTable::resolve(framePlugin);
+            }
+            return sidecars;
+        }
 
         bool resize(uint32_t w, uint32_t h, std::string* outErr = nullptr) {
             if (w == 0u || h == 0u || (w == renderW && h == renderH)) return true;
@@ -4701,7 +4744,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                                 const std::string& exeArgv0,
                                 ae::platform::Window& win,
                                 const std::vector<std::string>& initialTexts,
-                                void* rigPoseSym,
+                                const std::shared_ptr<ae::session::PluginV3>& initPlugin,
                                 uint32_t tickHzIn,
                                 std::string& outErrCode,
                                 std::string& outErrMsg) {
@@ -4709,8 +4752,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             noGpuRequested  = noGpu;
             pluginTickHz    = (tickHzIn > 0u) ? tickHzIn : 60u;
             if (hasManifestFlag) manifestSha256 = mLoad.manifest.manifest_sha256;
+            sidecars = PluginSidecarTable::resolve(initPlugin);
 #if defined(AE_CLI_HAS_GFX_INSPECT)
-            probedRig = ae::verify::probeRigPoseV1FromSymbol(rigPoseSym);
+            const std::string effectiveFontPath = resolveExplicitFontArg(fontPathArg);
             if (!hasManifestFlag || noGpu) {
                 assetBinding = "UI_ONLY";
                 renderSource = "UI_ONLY";
@@ -4788,11 +4832,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return true;
             }
 
-            const bool hasExplicitFont = !fontPathArg.empty() || mLoad.manifest.has_font;
+            const bool hasExplicitFont = !effectiveFontPath.empty() ||
+                (mLoad.manifest.has_font && !mLoad.manifest.font.resolved_path.empty());
             const std::vector<std::string> manifestTexts =
                 hasExplicitFont ? initialTexts : std::vector<std::string>{};
             bindRes = ae::verify::bindSceneManifestToT1Renderer(
-                mLoad.manifest, renderer, fontPathArg, manifestTexts, &uiAtlas);
+                mLoad.manifest, renderer, effectiveFontPath, manifestTexts, &uiAtlas);
             if (!bindRes.ok) {
                 renderer.shutdown();
                 vkDev.shutdown();
@@ -4805,8 +4850,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             gpuHardware         = vkDev.is_hardware_gpu();
             hasUiAtlas          = bindRes.font_loaded;
             useBuiltinAsciiFont = false;
-            fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : fontPathArg;
-            if (!hasExplicitFont) {
+            fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : effectiveFontPath;
+            if (!hasUiAtlas && !hasExplicitFont) {
                 bool slot0Used = false;
                 for (const auto& ut : mLoad.manifest.ui_textures) {
                     if (ut.slot == 0u) { slot0Used = true; break; }
@@ -4839,7 +4884,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             return true;
 #elif defined(AE_CLI_HAS_METAL_GFX)
             (void)wantValidation; (void)tier; (void)shaderDirArg; (void)exeArgv0;
-            probedRig = ae::verify::probeRigPoseV1FromSymbol(rigPoseSym);
+            const std::string effectiveFontPath = resolveExplicitFontArg(fontPathArg);
             if (noGpu || (!hasManifestFlag && isHeadless)) {
                 assetBinding = "UI_ONLY";
                 renderSource = "UI_ONLY";
@@ -4883,11 +4928,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
 
             if (hasManifestFlag) {
-                const bool hasExplicitFont = !fontPathArg.empty() || mLoad.manifest.has_font;
+                const bool hasExplicitFont = !effectiveFontPath.empty() ||
+                    (mLoad.manifest.has_font && !mLoad.manifest.font.resolved_path.empty());
                 const std::vector<std::string> manifestTexts =
                     hasExplicitFont ? initialTexts : std::vector<std::string>{};
                 bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
-                    mLoad.manifest, metalRenderer, fontPathArg, manifestTexts, &uiAtlas);
+                    mLoad.manifest, metalRenderer, effectiveFontPath, manifestTexts, &uiAtlas);
                 if (!bindRes.ok) {
                     metalRenderer.shutdown();
                     outErrCode = bindRes.error_code.empty() ? "SCENE_MANIFEST_BIND_FAILED" : bindRes.error_code;
@@ -4896,8 +4942,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 }
                 hasUiAtlas          = bindRes.font_loaded;
                 useBuiltinAsciiFont = false;
-                fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : fontPathArg;
-                if (!hasExplicitFont) {
+                fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : effectiveFontPath;
+                if (!hasUiAtlas && !hasExplicitFont) {
                     bool slot0Used = false;
                     for (const auto& ut : mLoad.manifest.ui_textures) {
                         if (ut.slot == 0u) { slot0Used = true; break; }
@@ -4938,7 +4984,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 mat.pbr_factors[0] = 0.05f; mat.pbr_factors[1] = 0.55f;
                 (void)metalRenderer.register_material(mat);
 
-                fontFilePath = fontPathArg;
+                fontFilePath = effectiveFontPath;
                 seedInitialCodepoints(initialTexts);
                 if (!fontFilePath.empty()) {
                     std::vector<uint32_t> allCps(bakedCodepoints.begin(), bakedCodepoints.end());
@@ -4981,7 +5027,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 #else
             (void)mLoad; (void)noGpu; (void)isHeadless; (void)wantValidation;
             (void)tier; (void)shaderDirArg; (void)fontPathArg; (void)maxInstances;
-            (void)exeArgv0; (void)win; (void)initialTexts; (void)rigPoseSym;
+            (void)exeArgv0; (void)win; (void)initialTexts;
             (void)outErrCode; (void)outErrMsg;
             assetBinding = "UI_ONLY";
             renderSource = "UI_ONLY";
@@ -4991,7 +5037,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
         void renderFrame(const std::function<int(double, const AeFrameRecorderV3*, void*)>& invokeBuildFrame,
                          double alpha, uint64_t tick, bool captureFinalHash,
-                         const void* currState = nullptr, const void* prevState = nullptr) {
+                         const void* currState = nullptr, const void* prevState = nullptr,
+                         const std::shared_ptr<ae::session::PluginV3>& framePlugin = nullptr) {
+            const std::shared_ptr<const PluginSidecarTable> activeSidecars = resolveSidecars(framePlugin);
+            const DynamicMeshV1Fn activeDynMeshFn = activeSidecars ? activeSidecars->dyn_mesh_fn : nullptr;
             if (gpuActive) {
 #if defined(AE_CLI_HAS_GFX_INSPECT)
                 ae::gfx::T1FrameRecorder frec;
@@ -5034,13 +5083,13 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 runBuildIntoRecorder();
                 lastCamera    = frec.camera();
                 hasLastCamera = true;
-                if (dynMeshFn && currState) {
+                if (activeDynMeshFn && currState) {
                     uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
                     uint64_t dVerHash = 0ULL;
                     const void* dVerts = nullptr;
                     const uint32_t* dIdx = nullptr;
-                    if (dynMeshFn(currState, &dMeshId, &dVerHash,
-                                  &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                    if (activeDynMeshFn(currState, &dMeshId, &dVerHash,
+                                        &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
                         dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u &&
                         (dMeshId != lastDynMeshId || dVerHash != lastDynMeshHash)) {
                         std::string dmErr;
@@ -5054,10 +5103,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     }
                 }
 
-                if (assetBinding == "MANIFEST_VERIFIED" && (probedRig.present || !bindRes.skinned_actors.empty())) {
+                const ae::verify::ProbedRigPoseV1 activeRig =
+                    activeSidecars ? activeSidecars->probed_rig : ae::verify::ProbedRigPoseV1{};
+                if (assetBinding == "MANIFEST_VERIFIED" && (activeRig.present || !bindRes.skinned_actors.empty())) {
                     const auto rrep = ae::verify::applyUnifiedRigPosesToVulkanRecorder(
                         bindRes, renderer, slotPool, frec,
-                        probedRig.present ? &probedRig : nullptr,
+                        activeRig.present ? &activeRig : nullptr,
                         currState, prevState, alpha, tick, pluginTickHz,
                         "", false, 0.0f, nullptr, false);
                     if (!rrep.ok) {
@@ -5142,13 +5193,13 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 runBuildIntoRecorder();
                 lastCamera    = frec.camera();
                 hasLastCamera = true;
-                if (dynMeshFn && currState) {
+                if (activeDynMeshFn && currState) {
                     uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
                     uint64_t dVerHash = 0ULL;
                     const void* dVerts = nullptr;
                     const uint32_t* dIdx = nullptr;
-                    if (dynMeshFn(currState, &dMeshId, &dVerHash,
-                                  &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                    if (activeDynMeshFn(currState, &dMeshId, &dVerHash,
+                                        &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
                         dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u &&
                         (dMeshId != lastDynMeshId || dVerHash != lastDynMeshHash)) {
                         std::string dmErr;
@@ -5162,10 +5213,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     }
                 }
 
-                if (assetBinding == "MANIFEST_VERIFIED" && (probedRig.present || !bindRes.skinned_actors.empty())) {
+                const ae::verify::ProbedRigPoseV1 activeRig =
+                    activeSidecars ? activeSidecars->probed_rig : ae::verify::ProbedRigPoseV1{};
+                if (assetBinding == "MANIFEST_VERIFIED" && (activeRig.present || !bindRes.skinned_actors.empty())) {
                     const auto rrep = ae::verify::applyUnifiedRigPosesToMetalRecorder(
                         bindRes, metalRenderer, slotPool, frec,
-                        probedRig.present ? &probedRig : nullptr,
+                        activeRig.present ? &activeRig : nullptr,
                         currState, prevState, alpha, tick, pluginTickHz,
                         "", false, 0.0f, nullptr, false);
                     if (!rrep.ok) {
@@ -5215,7 +5268,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return;
             }
 
-            (void)tick; (void)currState; (void)prevState;
+            (void)tick; (void)currState; (void)prevState; (void)activeDynMeshFn;
             frameBridge.reset(renderW, renderH, dpiScale, nullptr);
             AeFrameRecorderV3 v3rec = frameBridge.makeV3Recorder();
             const int brc = invokeBuildFrame(alpha, &v3rec, &frameBridge);
@@ -5285,11 +5338,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     };
 
     PlayRenderSink renderSink;
-    renderSink.renderW   = static_cast<uint32_t>(std::max(1, pxW));
-    renderSink.renderH   = static_cast<uint32_t>(std::max(1, pxH));
-    renderSink.dpiScale  = dpi;
-    renderSink.dynMeshFn = reinterpret_cast<DynamicMeshV1Fn>(
-        plugin->lookupSymbol("ae_dynamic_mesh_v1_entry"));
+    renderSink.renderW  = static_cast<uint32_t>(std::max(1, pxW));
+    renderSink.renderH  = static_cast<uint32_t>(std::max(1, pxH));
+    renderSink.dpiScale = dpi;
+    renderSink.sidecars = PluginSidecarTable::resolve(plugin);
 
     auto collectInitialTexts = [&](auto&& buildInitial) -> std::vector<std::string> {
         ae::ui::UiFrameRecorderBridge probe;
@@ -5418,7 +5470,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         std::string gErrCode, gErrMsg;
         if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                            tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                           initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                           initTexts, plugin,
                                            plugin->tickHz(), gErrCode, gErrMsg)) {
             return emitPlayError(gErrCode, gErrMsg, 1, "MANIFEST_ERROR");
         }
@@ -5655,7 +5707,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         std::string gErrCode, gErrMsg;
         if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                            tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                           initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                           initTexts, plugin,
                                            plugin->tickHz(), gErrCode, gErrMsg)) {
             const char* ab = (gErrCode.find("MANIFEST") != std::string::npos || gErrCode.find("SCENE_MANIFEST") != std::string::npos)
                 ? "MANIFEST_ERROR" : "GPU_INIT_FAILED";
@@ -5827,10 +5879,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             {
                 auto snap = stepper.acquireCommittedSnapshot();
                 const uint64_t snapTick = snap ? snap->committed_tick : baseTick;
+                const auto& snapPlugin = (snap && snap->plugin) ? snap->plugin : plugin;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
-                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
-                }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+                    if (!snapPlugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return snapPlugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr,
+                   snapPlugin);
             }
         } else {
             for (uint64_t t = 0u; t < totalTicks; ++t) {
@@ -5888,16 +5942,23 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 const bool isLast = (t + 1u == totalTicks);
                 auto snap = stepper.acquireCommittedSnapshot();
                 const uint64_t snapTick = snap ? snap->committed_tick : cs.summary.tick;
+                const auto& snapPlugin = (snap && snap->plugin) ? snap->plugin : plugin;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
-                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
-                }, 1.0, snapTick, isLast, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+                    if (!snapPlugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return snapPlugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, 1.0, snapTick, isLast, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr,
+                   snapPlugin);
                 if (renderSink.hasLastCamera) {
                     updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
                 }
             }
         }
         fakeDev.close();
+
+        // Persist --save-out atomically BEFORE exporting --record so tape I/O failure never loses save state.
+        if (!saveOutPath.empty()) {
+            writeSaveV3Atomic(stepper.save(), saveOutPath);
+        }
 
         if (!recordPath.empty()) {
             if (baseTick > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -5924,10 +5985,6 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             tape.write(recordPath);
         }
 
-        if (!saveOutPath.empty()) {
-            writeSaveV3Atomic(stepper.save(), saveOutPath);
-        }
-
         renderSink.shutdown();
 
         auto scb = stateChain.finalBytes();
@@ -5940,14 +5997,15 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["mode"]                   = headless ? "headless_realtime" : "realtime";
         rep["input_source"]           = "platform_window_injected";
         rep["window_mode"]            = headless ? "headless_dummy" : (quietWin ? "os_window_quiet" : "os_window");
-    rep["quiet_window"]           = quietWin;
+        rep["quiet_window"]           = quietWin;
         rep["audio_backend"]          = ringOpened ? "headless_ring" : "none";
         rep["audio_device_mode"]      = ringOpened ? "headless_ring" : "none";
         rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());
         rep["audio_frames_consumed"]  = static_cast<int64_t>(audioPipe.ring().consumedFrames());
         rep["visual_quality"]         = "not_measured";
         rep["game_id"]                = plugin->gameId();
-        if (!recordPath.empty()) rep["record_path"] = recordPath;
+        if (!recordPath.empty())  rep["record_path"]   = recordPath;
+        if (!saveOutPath.empty()) rep["save_out_path"] = saveOutPath;
         rep["injected_keys"]          = injectedLog;
         rep["ticks_committed"]        = static_cast<int64_t>(ticksCommitted);
         rep["advanced_ticks"]         = static_cast<int64_t>(ticksCommitted);
@@ -6008,7 +6066,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     std::string gErrCode, gErrMsg;
     if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                        tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                       initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                       initTexts, plugin,
                                        plugin->tickHz(), gErrCode, gErrMsg)) {
         const char* ab = (gErrCode.find("MANIFEST") != std::string::npos || gErrCode.find("SCENE_MANIFEST") != std::string::npos)
             ? "MANIFEST_ERROR" : "GPU_INIT_FAILED";
@@ -6047,10 +6105,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         // renders 1 frame from the initial committed snapshot and terminates immediately (no infinite wait!).
         auto snap = session->acquireCommittedSnapshot();
         const uint64_t snapTick = snap ? snap->committed_tick : rtBaseTick;
+        const auto& snapPlugin = (snap && snap->plugin) ? snap->plugin : plugin;
         renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-            if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
-            return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
-        }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+            if (!snapPlugin->api()->build_frame || !snap) return AE_V3_OK;
+            return snapPlugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+        }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr,
+           snapPlugin);
         lastRenderedGen = snap ? snap->generation : 0u;
     } else {
         session->start();
@@ -6126,10 +6186,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 }
                 auto snap = session->acquireCommittedSnapshot();
                 const uint64_t snapTick = snap ? snap->committed_tick : lastAudioTick;
+                const auto& snapPlugin = (snap && snap->plugin) ? snap->plugin : plugin;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
-                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
-                }, interpAlpha, snapTick, false, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+                    if (!snapPlugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return snapPlugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, interpAlpha, snapTick, false, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr,
+                   snapPlugin);
                 if (renderSink.hasLastCamera) {
                     updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
                 }
@@ -6163,18 +6225,20 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         auto finalSnap = session->acquireCommittedSnapshot();
         const uint64_t finalGen = finalSnap ? finalSnap->generation : session->committedSnapshotGeneration();
         const uint64_t finalTick = finalSnap ? finalSnap->committed_tick : lastAudioTick;
+        const auto& finalPlugin = (finalSnap && finalSnap->plugin) ? finalSnap->plugin : plugin;
         if (finalGen != lastRenderedGen || renderSink.framesRendered == 0u ||
             (renderSink.gpuActive && !renderSink.swapchainActive && !renderSink.gpuPixelsObserved)) {
             renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                if (!plugin->api()->build_frame || !finalSnap) return AE_V3_OK;
-                return plugin->api()->build_frame(finalSnap->curr_state, finalSnap->prev_state, alpha, rec, ctx);
-            }, 1.0, finalTick, true, finalSnap ? finalSnap->curr_state : nullptr, finalSnap ? finalSnap->prev_state : nullptr);
+                if (!finalPlugin->api()->build_frame || !finalSnap) return AE_V3_OK;
+                return finalPlugin->api()->build_frame(finalSnap->curr_state, finalSnap->prev_state, alpha, rec, ctx);
+            }, 1.0, finalTick, true, finalSnap ? finalSnap->curr_state : nullptr, finalSnap ? finalSnap->prev_state : nullptr,
+               finalPlugin);
             lastRenderedGen = finalGen;
         } else {
             renderSink.frameBridge.reset(renderSink.renderW, renderSink.renderH, dpi, nullptr);
             AeFrameRecorderV3 uiTbl = renderSink.frameBridge.makeV3Recorder();
-            if (plugin->api()->build_frame && finalSnap) {
-                const int urc = plugin->api()->build_frame(
+            if (finalPlugin->api()->build_frame && finalSnap) {
+                const int urc = finalPlugin->api()->build_frame(
                     finalSnap->curr_state, finalSnap->prev_state, 1.0, &uiTbl, &renderSink.frameBridge);
                 if (urc != AE_V3_OK) {
                     throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(urc));
@@ -6182,8 +6246,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
             CanonicalBuildFrameHasher h;
             AeFrameRecorderV3 hTbl = h.table();
-            if (plugin->api()->build_frame && finalSnap) {
-                const int hrc = plugin->api()->build_frame(
+            if (finalPlugin->api()->build_frame && finalSnap) {
+                const int hrc = finalPlugin->api()->build_frame(
                     finalSnap->curr_state, finalSnap->prev_state, 1.0, &hTbl, &h);
                 if (hrc != AE_V3_OK) {
                     throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(hrc));
@@ -6203,23 +6267,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
     const bool sessionFailed = (session->phase() == ae::session::Phase::Failed);
     const ae::session::SessionDigestV3 dig = session->digest();
-    const uint64_t advancedTicks =
-        (dig.ticksCommitted >= rtBaseTick) ? (dig.ticksCommitted - rtBaseTick) : 0ULL;
 
     if (!sessionFailed) {
-        if (!recordPath.empty()) {
-            session->writeTape(recordPath);
-            if (rtBaseTick > 0ULL &&
-                rtBaseTick <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-                ae::session::TapeV3 normTape = ae::session::TapeV3::read(recordPath);
-                for (auto& ev : normTape.events) {
-                    ev.tick = (ev.tick >= rtBaseTick) ? (ev.tick - rtBaseTick) : 0ULL;
-                }
-                normTape.header.tick_count = static_cast<uint32_t>(advancedTicks);
-                normTape.header._pad0      = static_cast<uint32_t>(rtBaseTick);
-                normTape.write(recordPath);
-            }
-        }
+        // Persist --save-out atomically BEFORE exporting --record so tape export errors never lose save state.
         if (!saveOutPath.empty()) {
             const fs::path dst(saveOutPath);
             if (dst.has_parent_path()) {
@@ -6245,11 +6295,21 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 throw;
             }
         }
+        if (!recordPath.empty()) {
+            if (session->baseTick() > 0ULL) {
+                session->writeWalTail(recordPath);
+            } else {
+                session->writeTape(recordPath);
+            }
+        }
     }
 
     const bool finalPaused = headlessPausedNoResume || (session->currentSpeed().speed_num == 0u) ||
                              (session->phase() == ae::session::Phase::Paused);
     renderSink.shutdown();
+
+    const uint64_t rtFinalTick     = dig.ticksCommitted;
+    const uint64_t rtAdvancedTicks = (rtFinalTick >= rtBaseTick) ? (rtFinalTick - rtBaseTick) : 0ULL;
 
     Json rep = Json::object();
     rep["protocol"]               = "reify-play/v1";
@@ -6259,16 +6319,17 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["quiet_window"]           = quietWin;
     rep["relative_mouse"]         = window.relativeMouseMode();
     rep["base_tick"]              = static_cast<int64_t>(rtBaseTick);
-    rep["final_tick"]             = static_cast<int64_t>(rtBaseTick + advancedTicks);
+    rep["final_tick"]             = static_cast<int64_t>(rtFinalTick);
     rep["audio_backend"]          = audioBackend;
     rep["audio_device_mode"]      = audioBackend;
     rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());
     rep["audio_frames_consumed"]  = static_cast<int64_t>(audioPipe.ring().consumedFrames());
     rep["visual_quality"]         = "not_measured";
     rep["game_id"]                = plugin->gameId();
-    if (!recordPath.empty()) rep["record_path"] = recordPath;
-    rep["ticks_committed"]        = static_cast<int64_t>(advancedTicks);
-    rep["advanced_ticks"]         = static_cast<int64_t>(advancedTicks);
+    if (!recordPath.empty())  rep["record_path"]   = recordPath;
+    if (!saveOutPath.empty()) rep["save_out_path"] = saveOutPath;
+    rep["ticks_committed"]        = static_cast<int64_t>(rtAdvancedTicks);
+    rep["advanced_ticks"]         = static_cast<int64_t>(rtAdvancedTicks);
     rep["paused"]                 = finalPaused;
     rep["amended_frames"]         = static_cast<int64_t>(dig.amendedFrames);
     rep["final_state_hash_64"]    = hexU64(dig.finalStateHash);

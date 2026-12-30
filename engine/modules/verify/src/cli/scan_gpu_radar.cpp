@@ -6,6 +6,7 @@
 #include "scan_gpu_radar.hpp"
 #include "ae/verify/scene_manifest.hpp"
 #include "ae/verify/scene_manifest_gfx.hpp"
+#include "ae/core/det_math.hpp"
 #include "ae/core/hash.hpp"
 
 #if defined(AE_CLI_HAS_GFX_INSPECT)
@@ -929,7 +930,7 @@ bool runTemporalScanGpuMicrobursts(const GamePlugin& plugin,
                                     const float dx = sv[vi + 1u].pos[0] - sv[vi].pos[0];
                                     const float dy = sv[vi + 1u].pos[1] - sv[vi].pos[1];
                                     const float dz = sv[vi + 1u].pos[2] - sv[vi].pos[2];
-                                    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                    const float len = ae::core::det_sqrt(dx * dx + dy * dy + dz * dz);
                                     if (len > 1e-3f && std::isfinite(len)) {
                                         float f0 = 0.0f, f1 = 0.0f;
                                         const uint32_t v0 = vi, v1 = vi + 1u;

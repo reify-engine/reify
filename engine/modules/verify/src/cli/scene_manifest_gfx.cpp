@@ -53,7 +53,7 @@ SceneManifestBindResult bindFail(const std::string& code, const std::string& msg
 }
 
 void norm3f(float v[3], float fx, float fy, float fz) {
-    const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    const float len = ae::core::det_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (len > 1e-8f && std::isfinite(len)) {
         v[0] /= len;
         v[1] /= len;
@@ -977,12 +977,17 @@ SceneManifestBindResult bindSceneManifestImpl(
         ++res.ui_textures_uploaded;
     }
 
-    // 5. Font (explicit path fail-closed; otherwise bundled NanumGothic.ttf when font/text needed)
+    // 5. Font (explicit --font / REIFY_FONT_PATH / manifest.font.path fail-closed;
+    //    otherwise deterministic zero-file built-in fallback atlas when UI text is present)
 #if defined(AE_CLI_HAS_RUNTIME) || defined(AE_HAS_UI)
     {
+        const char* env_font_c = std::getenv("REIFY_FONT_PATH");
+        const std::string env_font = (env_font_c && env_font_c[0] != '\0') ? std::string(env_font_c) : std::string{};
         const std::string explicit_font = !font_override_path.empty()
             ? font_override_path
-            : (manifest.has_font ? manifest.font.resolved_path : std::string{});
+            : (!env_font.empty()
+                   ? env_font
+                   : (manifest.has_font ? manifest.font.resolved_path : std::string{}));
         const bool need_font = !explicit_font.empty() || manifest.has_font || !ui_texts.empty();
         if (need_font) {
             for (const auto& ut : manifest.ui_textures) {
@@ -990,13 +995,6 @@ SceneManifestBindResult bindSceneManifestImpl(
                     return bindFail("SCENE_MANIFEST_SLOT_CONFLICT",
                                     "UI texture slot 0 collides with font atlas slot");
                 }
-            }
-            const std::string fpath = !explicit_font.empty()
-                ? explicit_font
-                : ae::ui::FontAtlas::default_sdk_font_path();
-            if (fpath.empty()) {
-                return bindFail("SCENE_MANIFEST_FONT_LOAD_FAILED",
-                                "No TTF font path specified and bundled NanumGothic.ttf was not found");
             }
             std::vector<uint32_t> cps;
             for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
@@ -1017,21 +1015,26 @@ SceneManifestBindResult bindSceneManifestImpl(
 
             ae::ui::FontAtlas local_atlas;
             ae::ui::FontAtlas* target_atlas = out_font_atlas ? out_font_atlas : &local_atlas;
-            if (!target_atlas->build_from_ttf_file(fpath, cps, fcfg)) {
-                const std::string detail = target_atlas->stats().source_error.empty()
-                    ? fpath
-                    : (fpath + " (" + target_atlas->stats().source_error + ")");
-                return bindFail("SCENE_MANIFEST_FONT_LOAD_FAILED",
-                                "Failed loading TTF font file (fail-closed, no fallback): " + detail);
+            if (!explicit_font.empty()) {
+                if (!target_atlas->build_from_ttf_file(explicit_font, cps, fcfg)) {
+                    const std::string detail = target_atlas->stats().source_error.empty()
+                        ? explicit_font
+                        : (explicit_font + " (" + target_atlas->stats().source_error + ")");
+                    return bindFail("SCENE_MANIFEST_FONT_LOAD_FAILED",
+                                    "Failed loading TTF font file (fail-closed, no fallback): " + detail);
+                }
+            } else {
+                target_atlas->build_fallback_only(cps, fcfg);
             }
             if (!renderer.upload_ui_font_atlas_rgb8(
                     0u, target_atlas->pixels().data(),
-                    target_atlas->width(), target_atlas->height(), "manifest_font_msdf")) {
+                    target_atlas->width(), target_atlas->height(),
+                    explicit_font.empty() ? "manifest_builtin_fallback_sdf" : "manifest_font_msdf")) {
                 return bindFail("SCENE_MANIFEST_FONT_LOAD_FAILED",
                                 "Failed uploading font atlas to UI texture slot 0");
             }
             res.font_loaded        = true;
-            res.resolved_font_path = fpath;
+            res.resolved_font_path = explicit_font;
         }
     }
 #else
