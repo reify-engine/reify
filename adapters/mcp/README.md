@@ -1,5 +1,7 @@
 # `reify-mcp` — Optional External MCP Stdio Adapter for Reify v0.3.0
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-reify-engine-reify-af284455/badge.svg)](https://www.tensorblock.co/mcp/servers/github-reify-engine-reify-af284455)
+
 `reify-mcp` is an **optional, external, zero-dependency Python 3.10+ Model Context Protocol (MCP) stdio adapter** that exposes all **29 `reify` v0.3.0 CLI subcommands** 1:1 to MCP-compatible AI coding agents (Claude Desktop, Claude Code, Cursor, Codex, Windsurf, and others).
 
 > **Engine Purity Boundary:** The Reify C++23 engine core (`engine/`) is 100% AI-neutral and contains zero LLM, prompt, or MCP code. `reify-mcp` lives strictly outside the C++ core under `adapters/mcp/` and talks to the compiled `reify` binary exclusively over subprocess invocations (`shell=False`) and JSON stdout.
