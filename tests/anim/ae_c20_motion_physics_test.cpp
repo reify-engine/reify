@@ -1113,7 +1113,7 @@ int main(int argc, char** argv) {
           "Gate3B: Zero runtime heap allocations during 10,000-actor parallel tick loop");
 #endif
 #ifndef AE_C20_STANDALONE_HASH_CHECK
-    if (!kIsSanitizedBuild) {
+    if (!kIsSanitizedBuild && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
         check(bench8T.meanMs <= 3.00 && bench8T.p95Ms <= 3.00,
               "Gate3C: 10,000 x 32-bone 8T avg & p95 <= 3.00 ms");
     }

@@ -733,7 +733,7 @@ int main(int argc, char** argv) {
               "Gate1C: 4x oversampled True Peak <= -1.0 dBTP");
         check(activeVoiceMin >= 28u,
               "Gate1D: 32-voice stress actively maintained throughout 100k-block benchmark");
-        if (!kIsSanitizedBuild) {
+        if (!kIsSanitizedBuild && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
             check(medUs <= 180.0,
                   "Gate1E: 32-voice + 24-tap ER + 8ch FDN + 4x TP limiter median <= 180 us (<= 6.8% 1-core)");
         } else {

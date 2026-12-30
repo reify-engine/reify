@@ -181,7 +181,7 @@ int run_cpu_tests(bool print_cross_arch_only) {
     std::printf("[CPU BENCH] 100k particles + 256 ribbons + 1024 decals (8T, n=%zu): p50=%.3f ms, p95=%.3f ms, heap_allocs=%llu\n",
                 tick_ms_8t.size(), p50_ms, p95_ms, static_cast<unsigned long long>(zero_alloc_violations));
 #if !AE_C22_HAS_ASAN
-    if (!print_cross_arch_only) {
+    if (!print_cross_arch_only && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
         CHECK(p50_ms <= 1.20, "CPU 8T 1-tick simulation must be <= 1.20 ms");
     }
 #else

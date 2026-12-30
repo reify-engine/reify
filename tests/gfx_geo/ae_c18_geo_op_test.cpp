@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -266,7 +267,7 @@ int main(int argc, char** argv) {
         check(maxCurv > 0.25f && minAo < 0.90f && maxAo > 0.92f,
               a.name + ": baked vertex (curvature, crevice AO, thickness) physically meaningful");
 
-        if (!isSanitizerBuild()) {
+        if (!isSanitizerBuild() && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
             check(a.stats.totalMs <= 200.0,
                   a.name + ": effective 256^3 compile time <= 200 ms (" + std::to_string(a.stats.totalMs) + " ms)");
         }

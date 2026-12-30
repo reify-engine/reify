@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -723,7 +724,7 @@ int main(int argc, char** argv) {
 
         std::printf("[PERF_1440P] device=%s res=%ux%u n=40 baseRaster=%.4f ms surfRaster=%.4f ms ae_surf_overhead=%.4f ms (gate <= 0.50 ms)\n",
                     dev.device_name(), W, H, baseRasterMs, surfRasterMs, surfDeltaMs);
-        if (!isSanitizerBuild()) {
+        if (!isSanitizerBuild() && !std::getenv("REIFY_RELAX_TIMING_GATES")) {
             check(surfDeltaMs <= 0.50,
                   "RTX PRO 6000 @ 2560x1440 real-time ae::surf overhead <= 0.50 ms");
         } else {

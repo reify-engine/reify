@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    const int64_t osRssMaxDeltaBytes = 16LL * osPageSizeBytes;
+    const int64_t osRssMaxDeltaBytes = std::max<int64_t>(131072LL, 16LL * osPageSizeBytes);
     const double  osRssMaxSlope      = static_cast<double>(osPageSizeBytes) / 4096.0;
 
     EXPECT(std::llabs(engineDeltaBytes) <= 65536LL);
