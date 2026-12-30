@@ -19,6 +19,7 @@
 #include "ae/sim/v3_branch_pool.hpp"
 #include "ae/sim/world_view.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,10 +28,16 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -1015,6 +1022,1133 @@ void testSessionAndRecovery() {
     fs::remove_all(tmpRoot, ec);
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+std::string findCoreIncludeDir(const char* argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto checkRoot = [&](const fs::path& root) -> std::string {
+        fs::path cand = root / "engine" / "modules" / "core" / "include";
+        if (fs::exists(cand / "ae" / "abi_v3.h", ec)) {
+            return cand.string();
+        }
+        return {};
+    };
+    auto checkCache = [&](const fs::path& buildDir) -> std::string {
+        std::ifstream ifs(buildDir / "CMakeCache.txt");
+        if (!ifs) return {};
+        std::string line;
+        const std::string key = "CMAKE_HOME_DIRECTORY:INTERNAL=";
+        while (std::getline(ifs, line)) {
+            if (line.rfind(key, 0) == 0) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const std::string found = checkRoot(fs::path(line.substr(key.size())));
+                if (!found.empty()) return found;
+            }
+        }
+        return {};
+    };
+    std::vector<fs::path> starts = {fs::path(__FILE__), fs::current_path(ec)};
+    if (argv0 && *argv0) {
+        starts.push_back(fs::absolute(fs::path(argv0), ec).parent_path());
+    }
+    for (fs::path cur : starts) {
+        for (int i = 0; i < 8; ++i) {
+            if (const auto s = checkRoot(cur); !s.empty()) return s;
+            if (const auto s = checkRoot(cur / "src"); !s.empty()) return s;
+            if (const auto s = checkCache(cur); !s.empty()) return s;
+            if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+            cur = cur.parent_path();
+        }
+    }
+    return {};
+}
+
+bool runCompilerCmd(const std::vector<std::string>& args, std::string& outLog) {
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) return false;
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1u);
+        for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+        argv.push_back(nullptr);
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    ::close(pipefd[1]);
+    char buf[2048];
+    ssize_t n = 0;
+    while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+        outLog.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+bool compileTempPluginSo(const std::filesystem::path& srcPath,
+                         const std::filesystem::path& soPath,
+                         const std::string& coreIncludeDir,
+                         std::string& errLog) {
+    std::vector<std::string> compilers;
+#if defined(__clang__)
+    compilers = {"clang++-18", "clang++", "c++"};
+#else
+    compilers = {"g++-13", "g++", "c++"};
+#endif
+    for (const auto& cxx : compilers) {
+        std::vector<std::string> cmd = {
+            cxx, "-std=c++23", "-shared", "-fPIC", "-O2",
+            "-I" + coreIncludeDir,
+            srcPath.string(),
+            "-o", soPath.string()
+        };
+#if defined(__SANITIZE_THREAD__)
+        cmd.push_back("-fsanitize=thread");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        cmd.push_back("-fsanitize=thread");
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+        cmd.push_back("-fsanitize=address");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+        cmd.push_back("-fsanitize=address");
+#endif
+#endif
+        std::string log;
+        if (runCompilerCmd(cmd, log)) {
+            return true;
+        }
+        errLog += "[" + cxx + "] " + log + "\n";
+    }
+    return false;
+}
+#endif
+
+// Fault-injectable & finishable in-process ABI v3 plugin for fencing, queue, and replay planner tests
+struct alignas(64) FenceTestState {
+    uint64_t tick       = 0u;
+    uint64_t seed       = 0u;
+    int32_t  score      = 0;
+    uint32_t cmd_count  = 0u;
+    uint8_t  finished   = 0u;
+    uint8_t  _pad[3]{};
+};
+
+void ftGetSpec(AeGameSpecV3* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->abi_version          = AE_ABI_VERSION_3;
+    out->struct_size          = sizeof(AeGameSpecV3);
+    out->layout_hash          = ae_abi_v3_compute_layout_hash();
+    out->state_schema_version = 2u;
+    out->default_seed         = 1u;
+    out->state_bytes          = sizeof(FenceTestState);
+    out->state_align          = alignof(FenceTestState);
+    out->max_entities         = 4u;
+    out->max_hud_slots        = 8u;
+    out->max_events_per_tick  = 8u;
+    out->render_width         = 320u;
+    out->render_height        = 240u;
+    out->l3_required_cells    = 1u;
+    out->hash_algorithm       = AE_HASH_ALGO_XXH3_64;
+    out->endianness           = AE_ENDIAN_LITTLE;
+    out->coords               = ae_coord_contract_default();
+    out->clock                = ae_clock_init_60hz_48khz(0ULL);
+    std::snprintf(out->game_id, sizeof(out->game_id), "fence_planner_test");
+    std::snprintf(out->version, sizeof(out->version), "1.0");
+}
+
+int ftCreate(uint64_t seed, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* buf) {
+    auto* s = static_cast<FenceTestState*>(buf);
+    *s = FenceTestState{};
+    s->seed = seed;
+    return AE_V3_OK;
+}
+
+void ftDestroy(void*) {}
+
+int ftStep(void* state, const AeInputEventV3* evs, uint32_t evCnt,
+           const uint8_t* payload, uint32_t payloadLen,
+           const AeHostSpeedV3* spd, AeStepSummaryV3* outSum,
+           AeCommandResultV3* outRes, uint32_t* ioResCnt) {
+    auto* s = static_cast<FenceTestState*>(state);
+    // Simulate a plugin that mutates state BEFORE failing on action 99!
+    for (uint32_t i = 0u; i < evCnt; ++i) {
+        if (evs[i].action == 99u) {
+            s->tick  += 1u;
+            s->score  = 777777;
+            return AE_V3_ERR_CORRUPT_STATE;
+        }
+    }
+    s->tick += 1u;
+    bool hitFinish = false;
+    for (uint32_t i = 0u; i < evCnt; ++i) {
+        s->score += evs[i].v[0];
+        s->cmd_count += 1u;
+        if (evs[i].payload_len > 0u && payload &&
+            evs[i].payload_offset <= payloadLen &&
+            evs[i].payload_len <= payloadLen - evs[i].payload_offset) {
+            s->score += static_cast<int32_t>(payload[evs[i].payload_offset]);
+        }
+        if (evs[i].action == 88u) {
+            s->finished = 1u;
+            hitFinish = true;
+        }
+        if (outRes && ioResCnt && i < *ioResCnt) {
+            std::memset(&outRes[i], 0, sizeof(outRes[i]));
+            outRes[i].command_id = evs[i].command_id;
+            outRes[i].status     = AE_CMD_ACCEPTED;
+        }
+    }
+    if (ioResCnt) *ioResCnt = evCnt;
+    if (outSum) {
+        std::memset(outSum, 0, sizeof(*outSum));
+        outSum->tick                 = s->tick;
+        outSum->elapsed_ms           = static_cast<int32_t>(s->tick * 16u);
+        outSum->state_schema_version = 2u;
+        outSum->exec_state           = (hitFinish || s->finished) ? AE_EXEC_FINISHED : AE_EXEC_RUNNING;
+        outSum->outcome_id           = (hitFinish || s->finished) ? 1u : 0u;
+        outSum->speed_num            = spd ? spd->speed_num : 1u;
+        outSum->speed_den            = (spd && spd->speed_den) ? spd->speed_den : 1u;
+        outSum->command_result_count = ioResCnt ? *ioResCnt : 0u;
+        outSum->state_hash_64        = ae::core::xxh3_64(s, sizeof(*s), 0ULL);
+    }
+    return AE_V3_OK;
+}
+
+int ftSave(const void* state, uint8_t* dst, uint32_t cap, uint32_t* outLen) {
+    if (!outLen) return AE_V3_ERR_INVALID_ARG;
+    *outLen = sizeof(FenceTestState);
+    if (!dst || cap < sizeof(FenceTestState)) return AE_V3_ERR_BUFFER_TOO_SMALL;
+    std::memcpy(dst, state, sizeof(FenceTestState));
+    return AE_V3_OK;
+}
+
+int ftLoad(void* state, const uint8_t* src, uint32_t len) {
+    if (!state || !src || len != sizeof(FenceTestState)) return AE_V3_ERR_CORRUPT_STATE;
+    std::memcpy(state, src, sizeof(FenceTestState));
+    return AE_V3_OK;
+}
+
+int ftExtractEntities(const void* state, AeEntityObsHeader* hdr,
+                      AeEntityObsRecord* recs, uint32_t cap) {
+    if (!state || !hdr || !recs || cap < 1u) return AE_V3_ERR_INVALID_ARG;
+    const auto* s = static_cast<const FenceTestState*>(state);
+    std::memset(hdr, 0, sizeof(*hdr));
+    hdr->magic           = AE_ENTITY_OBS_MAGIC;
+    hdr->version         = AE_ENTITY_OBS_VERSION;
+    hdr->record_stride   = sizeof(AeEntityObsRecord);
+    hdr->entity_count    = 1u;
+    hdr->entity_capacity = cap;
+    hdr->tick            = s->tick;
+    hdr->state_hash_64   = ae::core::xxh3_64(s, sizeof(*s), 0ULL);
+    std::memset(&recs[0], 0, sizeof(recs[0]));
+    recs[0].entity_id = 1u;
+    recs[0].pos_um[0] = static_cast<int64_t>(s->score) * 1000LL;
+    return AE_V3_OK;
+}
+
+int ftBuildFrame(const void* curr, const void* prev, double,
+                 const AeFrameRecorderV3* rec, void* recCtx) {
+    if (!curr || !prev || !rec || !rec->push_2d_rect) return AE_V3_ERR_INVALID_ARG;
+    const auto* c = static_cast<const FenceTestState*>(curr);
+    const auto* p = static_cast<const FenceTestState*>(prev);
+    AeFrame2DRectV3 r{};
+    r.x = static_cast<float>(c->score);
+    r.y = static_cast<float>(p->score);
+    r.w = static_cast<float>(c->tick);
+    r.h = static_cast<float>(p->tick);
+    return rec->push_2d_rect(recCtx, &r);
+}
+
+int ftExtractStepEvents(const void*,
+                        AeHudSlotV2*, uint32_t* ioHud,
+                        AeContactEventV2*, uint32_t* ioCon,
+                        AeAudioEventV3*, uint32_t* ioAud) {
+    if (ioHud) *ioHud = 0u;
+    if (ioCon) *ioCon = 0u;
+    if (ioAud) *ioAud = 0u;
+    return AE_V3_OK;
+}
+
+int ftSynthAudio(const void*, uint64_t, uint32_t frames, uint32_t, float* outPcm) {
+    if (outPcm && frames > 0u) {
+        std::memset(outPcm, 0, static_cast<size_t>(frames) * 2u * sizeof(float));
+    }
+    return AE_V3_OK;
+}
+
+const char* ftGetOutcomeName(uint32_t id) {
+    return (id == 1u) ? "FINISHED" : "NONE";
+}
+
+AeGameV3 makeFencePluginTable() {
+    AeGameV3 g{};
+    g.abi_version          = AE_ABI_VERSION_3;
+    g.struct_size          = sizeof(AeGameV3);
+    g.layout_hash          = ae_abi_v3_compute_layout_hash();
+    g.state_schema_version = 2u;
+    g.state_bytes          = sizeof(FenceTestState);
+    g.state_align          = alignof(FenceTestState);
+    g.max_entities         = 4u;
+    g.max_events_per_tick  = 8u;
+    g.l3_cell_count        = 1u;
+    g.get_spec             = ftGetSpec;
+    g.create_v3            = ftCreate;
+    g.destroy              = ftDestroy;
+    g.step_v3              = ftStep;
+    g.save_state           = ftSave;
+    g.load_state           = ftLoad;
+    g.extract_entities     = ftExtractEntities;
+    g.extract_step_events  = ftExtractStepEvents;
+    g.synth_audio_block    = ftSynthAudio;
+    g.build_frame          = ftBuildFrame;
+    g.get_outcome_name     = ftGetOutcomeName;
+    g.apply_paused_command = nullptr; // Queues paused commands in host queue
+    return g;
+}
+
+struct CaptureRectCtx {
+    int   count = 0;
+    float lastX = 0.0f;
+    float lastY = 0.0f;
+    float lastW = 0.0f;
+    float lastH = 0.0f;
+};
+
+int capturePushRect(void* ctx, const AeFrame2DRectV3* r) {
+    auto* c = static_cast<CaptureRectCtx*>(ctx);
+    if (!c || !r) return AE_V3_ERR_INVALID_ARG;
+    c->count += 1;
+    c->lastX = r->x;
+    c->lastY = r->y;
+    c->lastW = r->w;
+    c->lastH = r->h;
+    return AE_V3_OK;
+}
+
+void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
+    using namespace ae::session;
+    namespace fs = std::filesystem;
+
+    const fs::path tmpRoot =
+        fs::temp_directory_path() /
+        ("ae_session_v031_reg_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmpRoot, ec);
+
+    AeGameV3 ftTbl = makeFencePluginTable();
+    auto ftPlug = PluginV3::use(&ftTbl, "fence_planner_test");
+    auto replayBytes = [&](const std::vector<uint8_t>& sv,
+                           const std::vector<uint8_t>& wl,
+                           const SaveWalReplayOptions& opts = {},
+                           StepperV3* live = nullptr) -> SaveWalReplayResult {
+        return replaySaveWithWalBytesV3(ftPlug, sv.data(), sv.size(), wl.data(), wl.size(), {}, {}, opts, live);
+    };
+    auto encodeTape = [&](const TapeV3& t, const std::string& name) -> std::vector<uint8_t> {
+        const fs::path p = tmpRoot / name;
+        t.write(p.string());
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        const std::streamsize sz = ifs.tellg();
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        if (sz > 0) ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+        return buf;
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. In-Place Step Failure State Fencing (0-reader poison + 1-reader atomic)
+    // -------------------------------------------------------------------------
+    {
+        StepperV3 st(ftPlug, 101ULL);
+        AeInputEventV3 e0{};
+        e0.tick = 0u; e0.command_id = 1u; e0.v[0] = 10;
+        st.stepCommitted({e0}, {}, ae_host_speed_v3_make(1u, 1u));
+        AeInputEventV3 e1{};
+        e1.tick = 1u; e1.command_id = 2u; e1.v[0] = 20;
+        st.stepCommitted({e1}, {}, ae_host_speed_v3_make(1u, 1u));
+        EXPECT(st.stateCopyCount() == 0u); // Zero-copy headless fast path preserved
+        const SaveV3 goodSave = st.save();
+        const auto goodEncoded = goodSave.encode();
+        EXPECT(goodSave.tick == 2u);
+
+        // Trigger mutating failure in-place (0 active snapshot readers)
+        AeInputEventV3 badEv{};
+        badEv.tick = 2u; badEv.command_id = 3u; badEv.action = 99u;
+        bool stepFailed = false;
+        try {
+            (void)st.stepCommitted({badEv}, {}, ae_host_speed_v3_make(1u, 1u));
+        } catch (const SessionError& e) {
+            stepFailed = (e.code == "RULES_FAILED");
+        }
+        EXPECT(stepFailed);
+        EXPECT(st.isStatePoisoned());
+        EXPECT(!st.statePoisonReason().empty());
+
+        auto expectPoisoned = [&](auto&& fn) {
+            bool caught = false;
+            try {
+                fn();
+            } catch (const SessionError& e) {
+                caught = (e.code == "STATE_POISONED");
+            }
+            EXPECT(caught);
+        };
+        expectPoisoned([&] { (void)st.save(); });
+        expectPoisoned([&] { (void)st.saveFromSnapshot(); });
+        expectPoisoned([&] { (void)st.saveHostCheckpoint(); });
+        expectPoisoned([&] { (void)st.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u)); });
+        expectPoisoned([&] { (void)st.begin({}, {}, ae_host_speed_v3_make(1u, 1u)); });
+        expectPoisoned([&] {
+            AeCommandResultV3 cr{};
+            AeInputEventV3 pe{};
+            pe.command_id = 4u; pe.v[0] = 1;
+            (void)st.applyPausedCommand(pe, nullptr, 0u, cr);
+        });
+        EXPECT(st.acquireCommittedSnapshot() == nullptr);
+        AeFrameRecorderV3 rec{};
+        rec.push_2d_rect = capturePushRect;
+        CaptureRectCtx rctx{};
+        EXPECT(st.buildFrame(0.5, &rec, &rctx) == AE_V3_ERR_CORRUPT_STATE);
+        AeEntityObsHeader eh{};
+        std::vector<AeEntityObsRecord> erecs;
+        EXPECT(st.extractEntities(eh, erecs) == AE_V3_ERR_CORRUPT_STATE);
+        const auto hrPoison = st.hotReload((tmpRoot / "unused.so").string());
+        EXPECT(!hrPoison.ok && hrPoison.error_code == "STATE_POISONED");
+
+        // Atomic recovery from valid save clears poison and restores exact committed state
+        const auto restored = st.loadSaveAtomic(goodEncoded.data(), goodEncoded.size(), "good.lss2");
+        EXPECT(restored.ok);
+        EXPECT(!st.isStatePoisoned());
+        EXPECT(st.lastCommitted().tick == 2u);
+        EXPECT(st.save().state_hash_64 == goodSave.state_hash_64);
+        const auto cAfter = st.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+        EXPECT(cAfter.summary.tick == 3u);
+
+        // With an active snapshot reader, failed step uses candidate slot: prior committed state stays untouched & unpoisoned
+        const auto snapHeld = st.acquireCommittedSnapshot();
+        EXPECT(snapHeld != nullptr);
+        const uint64_t hashBeforeFail = st.save().state_hash_64;
+        bool readerStepFailed = false;
+        try {
+            (void)st.stepCommitted({badEv}, {}, ae_host_speed_v3_make(1u, 1u));
+        } catch (const SessionError& e) {
+            readerStepFailed = (e.code == "RULES_FAILED");
+        }
+        EXPECT(readerStepFailed);
+        EXPECT(!st.isStatePoisoned());
+        EXPECT(st.lastCommitted().tick == 3u);
+        EXPECT(st.save().state_hash_64 == hashBeforeFail);
+        EXPECT(snapHeld->committed_tick == 3u);
+        EXPECT(snapHeld->state_hash_64 == hashBeforeFail);
+        const auto c4 = st.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+        EXPECT(c4.summary.tick == 4u);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Paused Pending Input Queue Save Integrity (Refuse LSS2 + HostCheckpointV3)
+    // -------------------------------------------------------------------------
+    {
+        StepperV3 liveSt(ftPlug, 202ULL);
+        liveSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+        liveSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+
+        AeInputEventV3 pq1{};
+        pq1.tick = 2u; pq1.command_id = 501u; pq1.v[0] = 17;
+        const uint8_t p1Bytes[1] = {5u};
+        AeCommandResultV3 cr1{};
+        EXPECT(!liveSt.applyPausedCommand(pq1, p1Bytes, 1u, cr1)); // false = queued for resume tick
+        EXPECT(cr1.status == AE_CMD_ACCEPTED);
+
+        AeInputEventV3 pq2{};
+        pq2.tick = 2u; pq2.command_id = 502u; pq2.v[0] = 29;
+        const uint8_t p2Bytes[1] = {11u};
+        AeCommandResultV3 cr2{};
+        EXPECT(!liveSt.applyPausedCommand(pq2, p2Bytes, 1u, cr2)); // false = queued for resume tick
+        EXPECT(cr2.status == AE_CMD_ACCEPTED);
+        EXPECT(liveSt.pendingPausedCount() == 2u);
+
+        // Standalone save & saveFromSnapshot MUST refuse with SAVE_PENDING_QUEUE_NONEMPTY
+        bool saveRefused = false;
+        try { (void)liveSt.save(); } catch (const SessionError& e) {
+            saveRefused = (e.code == "SAVE_PENDING_QUEUE_NONEMPTY");
+        }
+        EXPECT(saveRefused);
+        bool snapSaveRefused = false;
+        try { (void)liveSt.saveFromSnapshot(); } catch (const SessionError& e) {
+            snapSaveRefused = (e.code == "SAVE_PENDING_QUEUE_NONEMPTY");
+        }
+        EXPECT(snapSaveRefused);
+
+        // Write companion host checkpoint to disk and resume in a fresh StepperV3
+        const fs::path cpSavePath = tmpRoot / "paused_queue.lss2";
+        const fs::path cpSidecarPath = HostCheckpointV3::defaultCompanionPath(cpSavePath.string());
+        const HostCheckpointV3 cpOut = liveSt.saveHostCheckpoint();
+        EXPECT(cpOut.pending_paused.size() == 2u);
+        cpOut.write(cpSavePath.string());
+        EXPECT(fs::exists(cpSavePath));
+        EXPECT(fs::exists(cpSidecarPath));
+
+        const HostCheckpointV3 cpIn = HostCheckpointV3::read(cpSavePath.string());
+        EXPECT(cpIn.pending_paused.size() == 2u);
+        StepperV3 diskSt(ftPlug, 202ULL);
+        const auto loadCpRes = diskSt.loadHostCheckpointAtomic(cpIn);
+        EXPECT(loadCpRes.ok);
+        EXPECT(diskSt.pendingPausedCount() == 2u);
+
+        // Resume both steppers and verify 0-bit parity across the disk checkpoint boundary
+        const auto liveNext = liveSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+        const auto diskNext = diskSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+        EXPECT(liveNext.summary.tick == 3u && diskNext.summary.tick == 3u);
+        EXPECT(liveNext.summary.state_hash_64 == diskNext.summary.state_hash_64);
+        EXPECT(liveSt.pendingPausedCount() == 0u && diskSt.pendingPausedCount() == 0u);
+        // Verify exact score: (17 + 5) + (29 + 11) = 62
+        AeEntityObsHeader eh{};
+        std::vector<AeEntityObsRecord> er;
+        EXPECT(diskSt.extractEntities(eh, er) == AE_V3_OK && er.size() == 1u);
+        EXPECT(er[0].pos_um[0] == 62000LL);
+
+        // Tampered and truncated companion checkpoint files must fail closed
+        {
+            std::ifstream ifs(cpSidecarPath, std::ios::binary);
+            std::vector<uint8_t> tampered((std::istreambuf_iterator<char>(ifs)),
+                                          std::istreambuf_iterator<char>());
+            EXPECT(!tampered.empty());
+            tampered.back() ^= 0xFFu;
+            std::ofstream ofs(cpSidecarPath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(tampered.data()),
+                      static_cast<std::streamsize>(tampered.size()));
+        }
+        bool tamperedCpThrew = false;
+        try { (void)HostCheckpointV3::read(cpSavePath.string()); } catch (const SessionError& e) {
+            tamperedCpThrew = (e.code == "CHECKPOINT_TAMPERED");
+        }
+        EXPECT(tamperedCpThrew);
+        {
+            std::ofstream badCp(cpSidecarPath, std::ios::binary | std::ios::trunc);
+            badCp << "SHORT_CP";
+        }
+        bool truncCpThrew = false;
+        try { (void)HostCheckpointV3::read(cpSavePath.string()); } catch (const SessionError& e) {
+            truncCpThrew = (e.code == "CHECKPOINT_CUT");
+        }
+        EXPECT(truncCpThrew);
+
+        // Explicit clearPendingPaused() permits standard v0.3.0-compatible LSS2 save
+        EXPECT(!diskSt.applyPausedCommand(pq1, p1Bytes, 1u, cr1)); // queued
+        EXPECT(diskSt.pendingPausedCount() == 1u);
+        diskSt.clearPendingPaused();
+        EXPECT(diskSt.pendingPausedCount() == 0u);
+        const SaveV3 plainSave = diskSt.save();
+        EXPECT(plainSave.tick == 3u);
+        StepperV3 checkPlain(ftPlug, 202ULL, {}, {}, &plainSave);
+        EXPECT(checkPlain.lastCommitted().state_hash_64 == plainSave.state_hash_64);
+
+        // SessionV3 standalone save refuses when paused queue is non-empty, saveHostCheckpoint succeeds
+        {
+            SessionRequestV3 sreq{};
+            sreq.plugin       = ftPlug;
+            sreq.seed         = 202ULL;
+            sreq.initialSpeed = ae_host_speed_v3_make(0u, 1u);
+            sreq.paced        = false;
+            auto sess = SessionV3::open(sreq);
+            sess->start();
+            sess->pushInput(pq1, {5u});
+            bool sessSaveRefused = false;
+            try { sess->save((tmpRoot / "sess_refused.lss2").string()); } catch (const SessionError& e) {
+                sessSaveRefused = (e.code == "SAVE_PENDING_QUEUE_NONEMPTY");
+            }
+            EXPECT(sessSaveRefused);
+            const fs::path sessCpPath = tmpRoot / "sess_cp.lss2";
+            sess->saveHostCheckpoint(sessCpPath.string());
+            const auto sessCpIn = HostCheckpointV3::read(sessCpPath.string());
+            EXPECT(sessCpIn.pending_paused.size() == 1u);
+            sess->stop();
+        }
+
+        // replaySaveWithWalBytesV3 refuses standalone (liveStepper == nullptr) when terminal paused queue is non-empty
+        {
+            StepperV3 bSt(ftPlug, 202ULL);
+            const auto bEnc = bSt.save().encode();
+            TapeV3 wal{};
+            std::memcpy(wal.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+            wal.header.version     = AE_INPUT_TAPE_V3_VERSION;
+            wal.header.tick_hz     = ftPlug->tickHz();
+            wal.header.seed        = 202ULL;
+            wal.header.layout_hash = ae_abi_v3_compute_layout_hash();
+            wal.header.tick_count  = 1u;
+            wal.header.speed_num   = 1u;
+            wal.header.speed_den   = 1u;
+            std::snprintf(wal.header.game_id, sizeof(wal.header.game_id), "fence_planner_test");
+            AeInputEventV3 pauseEv{};
+            pauseEv.tick = 1u; pauseEv.source = kSourceHostControl;
+            pauseEv.action = kHostActionSpeed; pauseEv.v[0] = 0; pauseEv.v[1] = 1;
+            wal.events.push_back(pauseEv);
+            AeInputEventV3 tailP{};
+            tailP.tick = 1u; tailP.command_id = 601u; tailP.flags = kFlagWhilePaused; tailP.v[0] = 33;
+            wal.events.push_back(tailP);
+            const auto walEnc = encodeTape(wal, "wal_paused_tail.aei3");
+
+            const auto standaloneRes = replayBytes(bEnc, walEnc);
+            EXPECT(!standaloneRes.ok);
+            EXPECT(standaloneRes.error_code == "SAVE_PENDING_QUEUE_NONEMPTY");
+            EXPECT(standaloneRes.pending_paused_count == 1u);
+
+            SaveWalReplayOptions allowOpts{};
+            allowOpts.allow_unconsumed_paused_queue = true;
+            const auto allowedRes = replayBytes(bEnc, walEnc, allowOpts, nullptr);
+            EXPECT(allowedRes.ok);
+            EXPECT(allowedRes.pending_paused_count == 1u);
+            EXPECT(allowedRes.pending_paused.size() == 1u);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Unified Canonical Replay Planner, Tail-Tape base_tick, AE_EXEC_FINISHED & writeWalTail
+    // -------------------------------------------------------------------------
+    {
+        // Build continuous 9-tick reference run (ticks 0..8 -> final tick 9)
+        StepperV3 refSt(ftPlug, 303ULL);
+        SaveV3 save3{};
+        SaveV3 save2{};
+        for (uint64_t t = 0u; t < 9u; ++t) {
+            std::vector<AeInputEventV3> evs;
+            if (t == 1u || t == 3u || t == 5u || t == 8u) {
+                AeInputEventV3 ev{};
+                ev.tick       = t;
+                ev.command_id = static_cast<uint32_t>(100u + t);
+                ev.v[0]       = static_cast<int32_t>(t * 10u + 1u);
+                evs.push_back(ev);
+            }
+            refSt.stepCommitted(evs, {}, ae_host_speed_v3_make(1u, 1u));
+            if (t == 1u) save2 = refSt.save(); // tick 2
+            if (t == 2u) save3 = refSt.save(); // tick 3
+        }
+        const uint64_t refHash9 = refSt.lastCommitted().state_hash_64;
+        const auto save3Enc = save3.encode();
+        const auto save2Enc = save2.encode();
+
+        // Build relative tail tape: _pad0 = 3 (base_tick), tick_count = 6 (replays ticks 3..8 -> tick 9)
+        TapeV3 tailTape{};
+        std::memcpy(tailTape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+        tailTape.header.version     = AE_INPUT_TAPE_V3_VERSION;
+        tailTape.header.tick_hz     = ftPlug->tickHz();
+        tailTape.header.seed        = 303ULL;
+        tailTape.header.layout_hash = ae_abi_v3_compute_layout_hash();
+        tailTape.header.tick_count  = 6u;
+        tailTape.header._pad0       = 3u; // Declared base_tick = 3
+        tailTape.header.speed_num   = 1u;
+        tailTape.header.speed_den   = 1u;
+        std::snprintf(tailTape.header.game_id, sizeof(tailTape.header.game_id), "fence_planner_test");
+        for (uint64_t absT : {3ULL, 5ULL, 8ULL}) {
+            AeInputEventV3 ev{};
+            ev.tick       = absT - 3u; // Relative: 0, 2, 5
+            ev.command_id = static_cast<uint32_t>(100u + absT);
+            ev.v[0]       = static_cast<int32_t>(absT * 10u + 1u);
+            tailTape.events.push_back(ev);
+        }
+        const auto tailEnc = encodeTape(tailTape, "tail_b3_n6.aei3");
+        const fs::path tailPath = tmpRoot / "tail_b3_n6.aei3";
+        tailTape = TapeV3::read(tailPath.string());
+
+        // Auto mode MUST honor _pad0 == B == 3 as Relative and reach tick 9 (not 6!)
+        SaveWalReplayOptions autoOpts{};
+        autoOpts.tick_mode = WalTickMode::Auto;
+        const auto autoRes = replayBytes(save3Enc, tailEnc, autoOpts);
+        EXPECT(autoRes.ok);
+        EXPECT(autoRes.final_tick == 9u);
+        EXPECT(autoRes.replayed_ticks == 6u);
+        EXPECT(autoRes.final_state_hash == refHash9);
+
+        // Relative mode matches identically
+        SaveWalReplayOptions relOpts{};
+        relOpts.tick_mode = WalTickMode::Relative;
+        const auto relRes = replayBytes(save3Enc, tailEnc, relOpts);
+        EXPECT(relRes.ok && relRes.final_tick == 9u && relRes.final_state_hash == refHash9);
+
+        // Absolute mode MUST fail closed with TAPE_BASE_TICK_MISMATCH
+        SaveWalReplayOptions absOpts{};
+        absOpts.tick_mode = WalTickMode::Absolute;
+        const auto absRes = replayBytes(save3Enc, tailEnc, absOpts);
+        EXPECT(!absRes.ok && absRes.error_code == "TAPE_BASE_TICK_MISMATCH");
+
+        // Wrong save base tick (B = 2 != _pad0 = 3) MUST fail closed with TAPE_BASE_TICK_MISMATCH
+        const auto badBaseRes = replayBytes(save2Enc, tailEnc, autoOpts);
+        EXPECT(!badBaseRes.ok && badBaseRes.error_code == "TAPE_BASE_TICK_MISMATCH");
+
+        // Tail tape WITHOUT a resume save MUST fail closed across planReplay, CanonicalTapeStepperV3,
+        // replayTapeV3, and replayTapeFileStreamingV3
+        {
+            ae::core::ReplayPlanRequest req{};
+            req.header          = tailTape.header;
+            req.events          = tailTape.events.data();
+            req.event_count     = tailTape.events.size();
+            req.has_resume_save = false;
+            ae::core::ReplayPlan plan{};
+            const auto planErr = ae::core::planReplay(req, plan);
+            EXPECT(!planErr.ok && planErr.code == "TAPE_BASE_TICK_MISMATCH");
+
+            ae::core::CanonicalTapeStepperV3 cs;
+            ae::core::CanonicalTapeViewV3 tv{};
+            tv.header        = tailTape.header;
+            tv.events        = tailTape.events.data();
+            tv.event_count   = tailTape.events.size();
+            tv.payload_bytes = tailTape.payload_bytes.data();
+            tv.payload_size  = tailTape.payload_bytes.size();
+            const auto csErr = cs.init(ftPlug->api(), ftPlug->spec(), tv, nullptr, 0u, nullptr, 0u);
+            EXPECT(!csErr.ok && csErr.code == "TAPE_BASE_TICK_MISMATCH");
+
+            bool replayMemThrew = false;
+            try {
+                (void)replayTapeV3(ftPlug, tailTape);
+            } catch (const SessionError& e) {
+                replayMemThrew = (e.code == "TAPE_BASE_TICK_MISMATCH");
+            }
+            EXPECT(replayMemThrew);
+
+            bool replayStreamThrew = false;
+            try {
+                (void)replayTapeFileStreamingV3(ftPlug, tailPath.string());
+            } catch (const SessionError& e) {
+                replayStreamThrew = (e.code == "TAPE_BASE_TICK_MISMATCH");
+            }
+            EXPECT(replayStreamThrew);
+        }
+
+        // Empty tail tape (_pad0 = 3, tick_count = 0) on save3 succeeds at tick 3
+        {
+            TapeV3 emptyTail = tailTape;
+            emptyTail.header.tick_count = 0u;
+            emptyTail.events.clear();
+            const auto emptyRes = replayBytes(save3Enc, encodeTape(emptyTail, "empty_tail.aei3"), autoOpts);
+            EXPECT(emptyRes.ok && emptyRes.final_tick == 3u && emptyRes.replayed_ticks == 0u);
+            EXPECT(emptyRes.final_state_hash == save3.state_hash_64);
+        }
+
+        // AE_EXEC_FINISHED enforcement in save.cpp:
+        // Case A: finishes at tick 2 (after 3 steps -> tick 3) with zero executable inputs after -> ok & finished
+        {
+            StepperV3 bSt(ftPlug, 404ULL);
+            const auto bEnc = bSt.save().encode();
+            TapeV3 finTape{};
+            std::memcpy(finTape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+            finTape.header.version     = AE_INPUT_TAPE_V3_VERSION;
+            finTape.header.tick_hz     = ftPlug->tickHz();
+            finTape.header.seed        = 404ULL;
+            finTape.header.layout_hash = ae_abi_v3_compute_layout_hash();
+            finTape.header.tick_count  = 6u;
+            finTape.header.speed_num   = 1u;
+            finTape.header.speed_den   = 1u;
+            std::snprintf(finTape.header.game_id, sizeof(finTape.header.game_id), "fence_planner_test");
+            AeInputEventV3 finEv{};
+            finEv.tick = 2u; finEv.command_id = 701u; finEv.action = 88u; finEv.v[0] = 5;
+            finTape.events.push_back(finEv);
+
+            const auto okFin = replayBytes(bEnc, encodeTape(finTape, "fin_ok.aei3"));
+            EXPECT(okFin.ok);
+            EXPECT(okFin.finished);
+            EXPECT(okFin.stopped_reason == "finished");
+            EXPECT(okFin.final_tick == 3u);
+            EXPECT(okFin.replayed_ticks == 3u);
+
+            // Case B: executable input remains after finished tick -> fails closed with INPUT_AFTER_FINISH
+            AeInputEventV3 lateEv{};
+            lateEv.tick = 4u; lateEv.command_id = 702u; lateEv.v[0] = 9;
+            finTape.events.push_back(lateEv);
+            const auto badFin = replayBytes(bEnc, encodeTape(finTape, "fin_bad.aei3"));
+            EXPECT(!badFin.ok);
+            EXPECT(badFin.error_code == "INPUT_AFTER_FINISH");
+            EXPECT(badFin.finished);
+            EXPECT(badFin.final_tick == 3u);
+        }
+
+        // SessionV3::writeWalTail (both in-memory and streaming tapeStreamPath) while preserving writeTape full-from-0 invariant
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool streaming = (mode == 1);
+            const fs::path streamFile = tmpRoot / "resumed_stream.aei3";
+            const fs::path outTailFile = tmpRoot / (streaming ? "sess_tail_stream.aei3" : "sess_tail_mem.aei3");
+            const fs::path save3File = tmpRoot / "save3_base.lss2";
+            save3.write(save3File.string());
+
+            SessionRequestV3 sreq{};
+            sreq.plugin         = ftPlug;
+            sreq.seed           = save3.seed;
+            sreq.resumeSave     = &save3;
+            sreq.paced          = false;
+            sreq.maxSteps       = 4u;
+            if (streaming) sreq.tapeStreamPath = streamFile.string();
+
+            auto sess = SessionV3::open(sreq);
+            EXPECT(sess->baseTick() == 3u);
+            AeInputEventV3 pushEv{};
+            pushEv.command_id = 801u;
+            pushEv.v[0]       = 42;
+            sess->pushInput(pushEv);
+            sess->start();
+            EXPECT(sess->wait(5000.0));
+            EXPECT(sess->advancedTicks() == 4u);
+            const uint64_t sessFinalHash = sess->digest().finalStateHash;
+
+            // writeTape MUST still reject resumed session with TAPE_INCOMPLETE
+            bool writeTapeRejected = false;
+            try {
+                sess->writeTape((tmpRoot / "must_not_exist.aei3").string());
+            } catch (const SessionError& e) {
+                writeTapeRejected = (e.code == "TAPE_INCOMPLETE");
+            }
+            EXPECT(writeTapeRejected);
+
+            // writeWalTail exports valid relative tail tape with _pad0 == 3, tick_count == 4
+            sess->writeWalTail(outTailFile.string());
+            const TapeV3 exported = TapeV3::read(outTailFile.string());
+            EXPECT(exported.header._pad0 == 3u);
+            EXPECT(exported.header.tick_count == 4u);
+            const auto replayTailRes = replaySaveWithWalFilesV3(
+                ftPlug, save3File.string(), outTailFile.string(), {}, {}, autoOpts);
+            EXPECT(replayTailRes.ok);
+            EXPECT(replayTailRes.final_tick == 7u);
+            EXPECT(replayTailRes.final_state_hash == sessFinalHash);
+            sess->stop();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. hotReload Clock/Layout Validation, Immutable Snapshot Preservation,
+    //    Sub-Tick Clock Metadata & Concurrent TSan Stress
+    // -------------------------------------------------------------------------
+#if defined(__linux__) || defined(__APPLE__)
+    {
+        const std::string coreInc = findCoreIncludeDir(argv0);
+        EXPECT(!coreInc.empty());
+        if (!coreInc.empty()) {
+            auto writePluginSrc = [&](const fs::path& p, int tickHz, int extraStateBytes, int reloadBonus) {
+                std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+                ofs << "#include \"ae/abi_v3.h\"\n"
+                    << "#include <cstdint>\n"
+                    << "#include <cstdio>\n"
+                    << "#include <cstring>\n"
+                    << "struct alignas(64) HrState {\n"
+                    << "    uint64_t tick;\n"
+                    << "    int32_t  score;\n"
+                    << "    uint32_t reload_gen;\n"
+                    << (extraStateBytes > 0 ? ("    uint8_t extra[" + std::to_string(extraStateBytes) + "];\n") : "")
+                    << "};\n"
+                    << "static uint64_t fnv64(const void* data, size_t n) {\n"
+                    << "    const auto* b = static_cast<const uint8_t*>(data);\n"
+                    << "    uint64_t h = 1469598103934665603ULL;\n"
+                    << "    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }\n"
+                    << "    return h;\n"
+                    << "}\n"
+                    << "static void get_spec(AeGameSpecV3* out) {\n"
+                    << "    std::memset(out, 0, sizeof(*out));\n"
+                    << "    out->abi_version          = AE_ABI_VERSION_3;\n"
+                    << "    out->struct_size          = sizeof(AeGameSpecV3);\n"
+                    << "    out->layout_hash          = ae_abi_v3_compute_layout_hash();\n"
+                    << "    out->state_schema_version = 2u;\n"
+                    << "    out->default_seed         = 1u;\n"
+                    << "    out->state_bytes          = sizeof(HrState);\n"
+                    << "    out->state_align          = alignof(HrState);\n"
+                    << "    out->max_entities         = 4u;\n"
+                    << "    out->max_hud_slots        = 4u;\n"
+                    << "    out->max_events_per_tick  = 4u;\n"
+                    << "    out->render_width         = 320u;\n"
+                    << "    out->render_height        = 240u;\n"
+                    << "    out->hash_algorithm       = AE_HASH_ALGO_XXH3_64;\n"
+                    << "    out->endianness           = AE_ENDIAN_LITTLE;\n"
+                    << "    out->coords               = ae_coord_contract_default();\n"
+                    << "    out->clock                = ae_clock_init_60hz_48khz(0ULL);\n"
+                    << "    out->clock.tick_num       = 1u;\n"
+                    << "    out->clock.tick_den       = " << tickHz << "u;\n"
+                    << "    std::snprintf(out->game_id, sizeof(out->game_id), \"hr_immutable_test\");\n"
+                    << "    std::snprintf(out->version, sizeof(out->version), \"1.0\");\n"
+                    << "}\n"
+                    << "static int create_v3(uint64_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* buf) {\n"
+                    << "    std::memset(buf, 0, sizeof(HrState));\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static void destroy_v3(void*) {}\n"
+                    << "static int step_v3(void* state, const AeInputEventV3* evs, uint32_t evCnt,\n"
+                    << "                   const uint8_t*, uint32_t, const AeHostSpeedV3* spd,\n"
+                    << "                   AeStepSummaryV3* outSum, AeCommandResultV3* outRes, uint32_t* ioResCnt) {\n"
+                    << "    auto* s = static_cast<HrState*>(state);\n"
+                    << "    s->tick += 1u;\n"
+                    << "    for (uint32_t i = 0u; i < evCnt; ++i) {\n"
+                    << "        if (outRes && ioResCnt && i < *ioResCnt) {\n"
+                    << "            std::memset(&outRes[i], 0, sizeof(outRes[i]));\n"
+                    << "            outRes[i].command_id = evs[i].command_id;\n"
+                    << "            outRes[i].status     = AE_CMD_ACCEPTED;\n"
+                    << "        }\n"
+                    << "    }\n"
+                    << "    if (ioResCnt) *ioResCnt = evCnt;\n"
+                    << "    if (outSum) {\n"
+                    << "        std::memset(outSum, 0, sizeof(*outSum));\n"
+                    << "        outSum->tick                 = s->tick;\n"
+                    << "        outSum->elapsed_ms           = static_cast<int32_t>(s->tick * 16u);\n"
+                    << "        outSum->state_schema_version = 2u;\n"
+                    << "        outSum->speed_num            = spd ? spd->speed_num : 1u;\n"
+                    << "        outSum->speed_den            = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
+                    << "        outSum->command_result_count = ioResCnt ? *ioResCnt : 0u;\n"
+                    << "        outSum->state_hash_64        = fnv64(s, sizeof(*s));\n"
+                    << "    }\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int save_state(const void* st, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
+                    << "    if (!outLen) return AE_V3_ERR_INVALID_ARG;\n"
+                    << "    *outLen = sizeof(HrState);\n"
+                    << "    if (!dst || cap < sizeof(HrState)) return AE_V3_ERR_BUFFER_TOO_SMALL;\n"
+                    << "    std::memcpy(dst, st, sizeof(HrState));\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int load_state(void* st, const uint8_t* src, uint32_t len) {\n"
+                    << "    if (!st || !src || len != sizeof(HrState)) return AE_V3_ERR_CORRUPT_STATE;\n"
+                    << "    std::memcpy(st, src, sizeof(HrState));\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int extract_entities(const void* st, AeEntityObsHeader* hdr,\n"
+                    << "                            AeEntityObsRecord* recs, uint32_t cap) {\n"
+                    << "    if (!st || !hdr || !recs || cap < 1u) return AE_V3_ERR_INVALID_ARG;\n"
+                    << "    const auto* s = static_cast<const HrState*>(st);\n"
+                    << "    std::memset(hdr, 0, sizeof(*hdr));\n"
+                    << "    hdr->magic           = AE_ENTITY_OBS_MAGIC;\n"
+                    << "    hdr->version         = AE_ENTITY_OBS_VERSION;\n"
+                    << "    hdr->record_stride   = sizeof(AeEntityObsRecord);\n"
+                    << "    hdr->entity_count    = 1u;\n"
+                    << "    hdr->entity_capacity = cap;\n"
+                    << "    hdr->tick            = s->tick;\n"
+                    << "    hdr->state_hash_64   = fnv64(s, sizeof(*s));\n"
+                    << "    std::memset(&recs[0], 0, sizeof(recs[0]));\n"
+                    << "    recs[0].entity_id = 1u;\n"
+                    << "    recs[0].pos_um[0] = static_cast<int64_t>(s->score) * 1000LL;\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int extract_step_events(const void*, AeHudSlotV2*, uint32_t* ioHud,\n"
+                    << "                               AeContactEventV2*, uint32_t* ioCon,\n"
+                    << "                               AeAudioEventV3*, uint32_t* ioAud) {\n"
+                    << "    if (ioHud) *ioHud = 0u;\n"
+                    << "    if (ioCon) *ioCon = 0u;\n"
+                    << "    if (ioAud) *ioAud = 0u;\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int synth_audio_block(const void*, uint64_t, uint32_t frames, uint32_t, float* outPcm) {\n"
+                    << "    if (outPcm && frames > 0u) std::memset(outPcm, 0, static_cast<size_t>(frames) * 2u * sizeof(float));\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n"
+                    << "static int build_frame(const void* curr, const void* prev, double,\n"
+                    << "                       const AeFrameRecorderV3* rec, void* recCtx) {\n"
+                    << "    const auto* c = static_cast<const HrState*>(curr);\n"
+                    << "    const auto* p = static_cast<const HrState*>(prev);\n"
+                    << "    AeFrame2DRectV3 r{};\n"
+                    << "    r.x = static_cast<float>(c->score);\n"
+                    << "    r.y = static_cast<float>(p->score);\n"
+                    << "    r.w = static_cast<float>(c->tick);\n"
+                    << "    r.h = static_cast<float>(c->reload_gen);\n"
+                    << "    return rec->push_2d_rect(recCtx, &r);\n"
+                    << "}\n"
+                    << "static const char* get_outcome_name(uint32_t) { return \"NONE\"; }\n"
+                    << "static AeGameV3 g_api{};\n"
+                    << "extern \"C\" const AeGameV3* ae_game_v3_entry(void) {\n"
+                    << "    if (g_api.abi_version == 0u) {\n"
+                    << "        g_api.abi_version          = AE_ABI_VERSION_3;\n"
+                    << "        g_api.struct_size          = sizeof(AeGameV3);\n"
+                    << "        g_api.layout_hash          = ae_abi_v3_compute_layout_hash();\n"
+                    << "        g_api.state_schema_version = 2u;\n"
+                    << "        g_api.state_bytes          = sizeof(HrState);\n"
+                    << "        g_api.state_align          = alignof(HrState);\n"
+                    << "        g_api.max_entities         = 4u;\n"
+                    << "        g_api.max_events_per_tick  = 4u;\n"
+                    << "        g_api.get_spec             = get_spec;\n"
+                    << "        g_api.create_v3            = create_v3;\n"
+                    << "        g_api.destroy              = destroy_v3;\n"
+                    << "        g_api.step_v3              = step_v3;\n"
+                    << "        g_api.save_state           = save_state;\n"
+                    << "        g_api.load_state           = load_state;\n"
+                    << "        g_api.extract_entities     = extract_entities;\n"
+                    << "        g_api.extract_step_events  = extract_step_events;\n"
+                    << "        g_api.synth_audio_block    = synth_audio_block;\n"
+                    << "        g_api.build_frame          = build_frame;\n"
+                    << "        g_api.get_outcome_name     = get_outcome_name;\n"
+                    << "    }\n"
+                    << "    return &g_api;\n"
+                    << "}\n"
+                    << "extern \"C\" int ae_game_v3_on_hot_reload(void* st, const uint8_t*, uint32_t, const uint8_t*, uint32_t) {\n"
+                    << "    auto* s = static_cast<HrState*>(st);\n"
+                    << "    s->score += " << reloadBonus << ";\n"
+                    << "    s->reload_gen += 1u;\n"
+                    << "    return AE_V3_OK;\n"
+                    << "}\n";
+            };
+
+            const fs::path baseSrc      = tmpRoot / "hr_base.cpp";
+            const fs::path v2Src        = tmpRoot / "hr_v2.cpp";
+            const fs::path bad30Src     = tmpRoot / "hr_bad30.cpp";
+            const fs::path badLayoutSrc = tmpRoot / "hr_badlayout.cpp";
+            const fs::path baseSo       = tmpRoot / "libhr_base.so";
+            const fs::path v2So         = tmpRoot / "libhr_v2.so";
+            const fs::path bad30So      = tmpRoot / "libhr_bad30.so";
+            const fs::path badLayoutSo  = tmpRoot / "libhr_badlayout.so";
+
+            writePluginSrc(baseSrc,      60,  0, 2000);
+            writePluginSrc(v2Src,        60,  0, 2000);
+            writePluginSrc(bad30Src,     30,  0, 2000);
+            writePluginSrc(badLayoutSrc, 60, 64, 2000);
+
+            std::string compLog;
+            const bool cOk =
+                compileTempPluginSo(baseSrc,      baseSo,      coreInc, compLog) &&
+                compileTempPluginSo(v2Src,        v2So,        coreInc, compLog) &&
+                compileTempPluginSo(bad30Src,     bad30So,     coreInc, compLog) &&
+                compileTempPluginSo(badLayoutSrc, badLayoutSo, coreInc, compLog);
+            if (!cOk) {
+                std::cerr << "[FAIL] temp plugin compile failed:\n" << compLog << "\n";
+            }
+            EXPECT(cOk);
+
+            if (cOk) {
+                auto basePlug = PluginV3::load(baseSo.string());
+
+                // Verify late-attached reader sees prev_is_rebased == true after headless steps,
+                // false on consecutive step with reader attached, and true after loadSaveAtomic
+                {
+                    StepperV3 headlessSt(basePlug, 77ULL);
+                    headlessSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    headlessSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const auto lateSnap = headlessSt.acquireCommittedSnapshot();
+                    EXPECT(lateSnap != nullptr);
+                    EXPECT(lateSnap->prev_is_rebased);
+                    EXPECT(lateSnap->commit_wall_ns > 0);
+                    EXPECT(lateSnap->tick_period_ns == 16666666);
+
+                    headlessSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const auto consecSnap = headlessSt.acquireCommittedSnapshot();
+                    EXPECT(consecSnap != nullptr);
+                    EXPECT(!consecSnap->prev_is_rebased);
+                    EXPECT(consecSnap->prev_state != consecSnap->curr_state);
+                    EXPECT(consecSnap->commit_wall_ns >= lateSnap->commit_wall_ns);
+
+                    const auto svEnc = headlessSt.save().encode();
+                    EXPECT(headlessSt.loadSaveAtomic(svEnc.data(), svEnc.size(), "rebased.lss2").ok);
+                    const auto postLoadSnap = headlessSt.acquireCommittedSnapshot();
+                    EXPECT(postLoadSnap != nullptr && postLoadSnap->prev_is_rebased);
+                }
+
+                // Clock / layout validation & immutable snapshot preservation across hotReload
+                StepperV3 hrSt(basePlug, 88ULL);
+                const auto snap0 = hrSt.acquireCommittedSnapshot();
+                EXPECT(snap0 != nullptr && snap0->prev_is_rebased && snap0->commit_wall_ns > 0);
+                hrSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                hrSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                const auto snapBefore = hrSt.acquireCommittedSnapshot();
+                EXPECT(snapBefore != nullptr && !snapBefore->prev_is_rebased);
+                const uint64_t hashBefore = snapBefore->state_hash_64;
+                const auto saveBefore = hrSt.save();
+
+                // Reject 30Hz clock change
+                const auto badClk = hrSt.hotReload(bad30So.string());
+                EXPECT(!badClk.ok && badClk.error_code == "CLOCK_INVALID");
+                EXPECT(hrSt.lastCommitted().state_hash_64 == hashBefore);
+
+                // Reject same-schema state layout change
+                const auto badLay = hrSt.hotReload(badLayoutSo.string());
+                EXPECT(!badLay.ok && badLay.error_code == "STATE_LAYOUT_MISMATCH");
+                EXPECT(hrSt.lastCommitted().state_hash_64 == hashBefore);
+
+                // Valid hotReload: held snapBefore MUST remain 100% immutable (old score 0, old hash),
+                // while new snapshot & save() reflect new score 2000 & recomputed hash & prev_is_rebased = true
+                const auto okHr = hrSt.hotReload(v2So.string());
+                EXPECT(okHr.ok);
+                EXPECT(okHr.zero_copy_handoff);
+                const auto snapAfter = hrSt.acquireCommittedSnapshot();
+                EXPECT(snapAfter != nullptr);
+                EXPECT(snapAfter->prev_is_rebased);
+                EXPECT(snapAfter->curr_state != snapBefore->curr_state);
+                EXPECT(snapAfter->state_hash_64 != hashBefore);
+                EXPECT(snapAfter->commit_wall_ns >= snapBefore->commit_wall_ns);
+                EXPECT(hrSt.save().state_hash_64 == snapAfter->state_hash_64);
+                EXPECT(hrSt.saveFromSnapshot().state_hash_64 == snapAfter->state_hash_64);
+
+                // Verify old held snapshot buffer was NOT mutated in place
+                AeFrameRecorderV3 rec{};
+                rec.push_2d_rect = capturePushRect;
+                CaptureRectCtx oldCtx{};
+                EXPECT(snapBefore->plugin->api()->build_frame(
+                           snapBefore->curr_state, snapBefore->prev_state, 0.5, &rec, &oldCtx) == AE_V3_OK);
+                EXPECT(oldCtx.lastX == 0.0f);
+                EXPECT(snapBefore->state_hash_64 == saveBefore.state_hash_64);
+
+                CaptureRectCtx newCtx{};
+                EXPECT(hrSt.buildFrame(0.5, &rec, &newCtx) == AE_V3_OK);
+                EXPECT(newCtx.lastX == 2000.0f);
+                EXPECT(newCtx.lastY == 2000.0f); // prev == curr after hotReload rebase
+
+                // Concurrent TSan stress: 2 reader threads calling buildFrame + saveFromSnapshot
+                // while main thread alternates stepCommitted and hotReload
+                std::atomic<bool> stopReaders{false};
+                std::atomic<int>  readerErrors{0};
+                std::atomic<uint64_t> framesRead{0u};
+                auto readerFn = [&]() {
+                    AeFrameRecorderV3 r{};
+                    r.push_2d_rect = capturePushRect;
+                    while (!stopReaders.load(std::memory_order_acquire)) {
+                        CaptureRectCtx c{};
+                        const int rc = hrSt.buildFrame(0.5, &r, &c);
+                        if (rc != AE_V3_OK || c.count != 1) {
+                            readerErrors.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        const int scoreInt = static_cast<int>(c.lastX);
+                        if (scoreInt < 2000 || (scoreInt % 2000) != 0) {
+                            readerErrors.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        try {
+                            const auto sv = hrSt.saveFromSnapshot();
+                            if (sv.payload.empty()) {
+                                readerErrors.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        } catch (...) {
+                            readerErrors.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                        framesRead.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                };
+                std::thread t1(readerFn);
+                std::thread t2(readerFn);
+                for (int r = 0; r < 12; ++r) {
+                    hrSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const auto res = hrSt.hotReload((r % 2 == 0) ? baseSo.string() : v2So.string());
+                    if (!res.ok) {
+                        std::cerr << "[FAIL] concurrent hotReload #" << r << ": " << res.error_message << "\n";
+                    }
+                    EXPECT(res.ok);
+                }
+                stopReaders.store(true, std::memory_order_release);
+                t1.join();
+                t2.join();
+                EXPECT(readerErrors.load() == 0);
+                EXPECT(framesRead.load() > 0u);
+            }
+        }
+    }
+#endif
+
+    fs::remove_all(tmpRoot, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1033,6 +2167,7 @@ int main(int argc, char** argv) {
     testStateExplorer();
     testCoreAndAdapters(toySo);
     testSessionAndRecovery();
+    testSessionFencingQueueReloadAndPlanner(argc > 0 ? argv[0] : nullptr);
 
     if (g_failures != 0) {
         std::cerr << "[FAIL] ae_purity_lane1_test: " << g_failures << " assertion(s) failed\n";

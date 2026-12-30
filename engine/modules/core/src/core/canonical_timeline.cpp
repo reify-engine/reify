@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace ae::core {
 
@@ -328,6 +329,167 @@ CanonicalError validateTapeHeaderV3(const AeGameSpecV3& spec,
 }
 
 // =============================================================================
+// 2B. Unified Canonical Replay Planner (base_tick / Auto / Absolute / Relative)
+// =============================================================================
+CanonicalError planReplay(const ReplayPlanRequest& req, ReplayPlan& outPlan) {
+    outPlan = ReplayPlan{};
+    const std::string label(req.tape_label.empty() ? "tape" : req.tape_label);
+
+    if (req.event_count > 0u && req.events == nullptr) {
+        return CanonicalError::fail("TAPE_DAMAGED", label + " has non-zero event_count with null events pointer");
+    }
+
+    AeHostSpeedV3 initSpeed{};
+    if (req.is_legacy_v1 && req.header.speed_den == 0u) {
+        initSpeed = ae_host_speed_v3_make(1u, 1u);
+    } else {
+        const auto serr = validateHostSpeedV3(req.header.speed_num, req.header.speed_den, &initSpeed);
+        if (!serr.ok) return serr;
+    }
+
+    const uint64_t tapeBase = req.is_legacy_v1 ? 0ULL : static_cast<uint64_t>(req.header._pad0);
+    const uint64_t tapeN    = static_cast<uint64_t>(req.header.tick_count);
+    const uint64_t baseTick = req.has_resume_save ? req.resume_base_tick : 0ULL;
+
+    ReplayAddressMode resolved = req.address_mode;
+    uint64_t deltaTicks        = 0ULL;
+    uint64_t declaredEnd       = 0ULL;
+    uint64_t eventOffset       = 0ULL;
+
+    if (tapeBase > 0ULL) {
+        // Explicit tail tape recorded from non-zero base_tick: MUST be paired with exact matching resume save.
+        if (!req.has_resume_save) {
+            return CanonicalError::fail(
+                "TAPE_BASE_TICK_MISMATCH",
+                label + " is a tail tape recorded from base_tick=" + std::to_string(tapeBase) +
+                    " and requires a matching resume save at tick " + std::to_string(tapeBase));
+        }
+        if (baseTick != tapeBase) {
+            return CanonicalError::fail(
+                "TAPE_BASE_TICK_MISMATCH",
+                label + " was recorded from base_tick=" + std::to_string(tapeBase) +
+                    " but resume save is at tick=" + std::to_string(baseTick));
+        }
+        if (req.address_mode == ReplayAddressMode::Absolute) {
+            return CanonicalError::fail(
+                "TAPE_BASE_TICK_MISMATCH",
+                label + " has relative tail base_tick=" + std::to_string(tapeBase) +
+                    " which conflicts with Absolute address mode");
+        }
+        if (tapeN > std::numeric_limits<uint64_t>::max() - baseTick) {
+            return CanonicalError::fail("TAPE_OVERFLOW", label + " base_tick + tick_count overflows uint64");
+        }
+        resolved    = ReplayAddressMode::Relative;
+        deltaTicks  = tapeN;
+        declaredEnd = baseTick + tapeN;
+        eventOffset = baseTick;
+    } else if (!req.has_resume_save || baseTick == 0ULL) {
+        resolved    = (req.address_mode == ReplayAddressMode::Relative)
+                          ? ReplayAddressMode::Relative
+                          : ReplayAddressMode::Absolute;
+        deltaTicks  = tapeN;
+        declaredEnd = tapeN;
+        eventOffset = 0ULL;
+    } else {
+        // Untagged tape (_pad0 == 0) paired with resume save at baseTick > 0.
+        if (resolved == ReplayAddressMode::Auto) {
+            bool anyBeforeBase    = false;
+            bool anyAtOrAfterBase = false;
+            for (size_t i = 0; i < req.event_count; ++i) {
+                if (req.events[i].tick < baseTick) anyBeforeBase = true;
+                else anyAtOrAfterBase = true;
+            }
+            if (tapeN >= baseTick && !anyBeforeBase && anyAtOrAfterBase) {
+                resolved = ReplayAddressMode::Absolute;
+            } else if (tapeN < baseTick && !anyAtOrAfterBase) {
+                resolved = ReplayAddressMode::Relative;
+            } else {
+                return CanonicalError::fail(
+                    "TAPE_BASE_TICK_MISMATCH",
+                    label + " has base_tick=0 (tick_count=" + std::to_string(tapeN) +
+                        ") which does not match resume save tick=" + std::to_string(baseTick));
+            }
+        }
+
+        if (resolved == ReplayAddressMode::Absolute) {
+            if (tapeN < baseTick) {
+                return CanonicalError::fail(
+                    "WAL_TICK_MISMATCH",
+                    label + " absolute tick_count (" + std::to_string(tapeN) +
+                        ") < baseline save tick (" + std::to_string(baseTick) + ")");
+            }
+            deltaTicks  = tapeN - baseTick;
+            declaredEnd = tapeN;
+            eventOffset = 0ULL;
+        } else {
+            if (tapeN > std::numeric_limits<uint64_t>::max() - baseTick) {
+                return CanonicalError::fail("TAPE_OVERFLOW", label + " base_tick + tick_count overflows uint64");
+            }
+            deltaTicks  = tapeN;
+            declaredEnd = baseTick + tapeN;
+            eventOffset = baseTick;
+        }
+    }
+
+    uint64_t plannedTicks = deltaTicks;
+    if (req.has_tick_limit) {
+        plannedTicks = req.has_resume_save ? std::min(req.tick_limit, deltaTicks) : req.tick_limit;
+    }
+    if (plannedTicks > std::numeric_limits<uint64_t>::max() - baseTick) {
+        return CanonicalError::fail("TAPE_OVERFLOW", label + " base_tick + planned_ticks overflows uint64");
+    }
+    const uint64_t limitEnd = baseTick + plannedTicks;
+
+    // Validate event tick bounds & terminal boundary BEFORE any state allocation or stepping.
+    if (req.events && req.event_count > 0u) {
+        const uint64_t maxRelAllowed = std::max(deltaTicks, plannedTicks);
+        const uint64_t maxAbsAllowed = std::max(declaredEnd, limitEnd);
+        for (size_t i = 0; i < req.event_count; ++i) {
+            const AeInputEventV3& ev = req.events[i];
+            const bool isHostSpeed   = (ev.source == kTapeSourceHostControl && ev.action == kTapeHostActionSpeed);
+            const bool isPausedCmd   = ((ev.flags & kTapeFlagWhilePaused) != 0u);
+            if (resolved == ReplayAddressMode::Relative) {
+                if (ev.tick > maxRelAllowed) {
+                    return CanonicalError::fail(
+                        req.has_resume_save ? "WAL_TICK_OUT_OF_RANGE" : "TAPE_DAMAGED",
+                        "Relative event tick (" + std::to_string(ev.tick) +
+                            ") exceeds tape tick_count (" + std::to_string(maxRelAllowed) + ")");
+                }
+                if (ev.tick == deltaTicks && plannedTicks <= deltaTicks && !isHostSpeed && !isPausedCmd) {
+                    return CanonicalError::fail(
+                        "TAPE_DAMAGED",
+                        "Ordinary input event at terminal tick " + std::to_string(ev.tick) +
+                            " is outside executable ticks");
+                }
+            } else {
+                if (ev.tick > maxAbsAllowed) {
+                    return CanonicalError::fail(
+                        req.has_resume_save ? "WAL_TICK_OUT_OF_RANGE" : "TAPE_DAMAGED",
+                        "Absolute event tick (" + std::to_string(ev.tick) +
+                            ") exceeds tape end tick (" + std::to_string(maxAbsAllowed) + ")");
+                }
+                if (ev.tick == declaredEnd && limitEnd <= declaredEnd && !isHostSpeed && !isPausedCmd) {
+                    return CanonicalError::fail(
+                        "TAPE_DAMAGED",
+                        "Ordinary input event at terminal tick " + std::to_string(ev.tick) +
+                            " is outside executable ticks");
+                }
+            }
+        }
+    }
+
+    outPlan.base_tick     = baseTick;
+    outPlan.declared_end  = declaredEnd;
+    outPlan.limit_end     = limitEnd;
+    outPlan.delta_ticks   = deltaTicks;
+    outPlan.planned_ticks = plannedTicks;
+    outPlan.event_offset  = eventOffset;
+    outPlan.resolved_mode = resolved;
+    outPlan.initial_speed = initSpeed;
+    return CanonicalError::success();
+}
+
+// =============================================================================
 // 3. CanonicalTapeStepperV3 Implementation
 // =============================================================================
 struct CanonicalTapeStepperV3::Impl {
@@ -505,12 +667,21 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
         if (!cerr.ok) return cerr;
     }
 
-    AeHostSpeedV3 initSpeed{};
-    if (hopts.is_legacy_v1 && tape.header.speed_den == 0u) {
-        initSpeed = ae_host_speed_v3_make(1u, 1u);
-    } else {
-        const auto serr = validateHostSpeedV3(tape.header.speed_num, tape.header.speed_den, &initSpeed);
-        if (!serr.ok) return serr;
+    ReplayPlanRequest planReq{};
+    planReq.header           = tape.header;
+    planReq.events           = tape.events;
+    planReq.event_count      = tape.event_count;
+    planReq.has_resume_save  = false;
+    planReq.resume_base_tick = 0ULL;
+    planReq.address_mode     = ReplayAddressMode::Auto;
+    planReq.has_tick_limit   = opts.has_tick_limit;
+    planReq.tick_limit       = opts.tick_limit;
+    planReq.is_legacy_v1     = hopts.is_legacy_v1;
+    planReq.tape_label       = hopts.tape_label;
+
+    ReplayPlan plan{};
+    if (const auto perr = planReplay(planReq, plan); !perr.ok) {
+        return perr;
     }
 
     impl_->api          = api;
@@ -521,14 +692,14 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     impl_->seed         = opts.has_seed_override ? opts.seed_override : tape.header.seed;
     impl_->configHash   = cfgHash;
     impl_->dataPackHash = dpHash;
-    impl_->tapeTicks    = tape.header.tick_count;
-    impl_->plannedTicks = opts.has_tick_limit ? opts.tick_limit : tape.header.tick_count;
+    impl_->tapeTicks    = static_cast<uint32_t>(plan.delta_ticks);
+    impl_->plannedTicks = static_cast<uint32_t>(plan.planned_ticks);
     impl_->nextTick     = 0u;
     impl_->trailingDone = false;
     impl_->haltedPaused = false;
     impl_->payloadBytes = tape.payload_bytes;
     impl_->payloadSize  = tape.payload_size;
-    impl_->curSpeed     = initSpeed;
+    impl_->curSpeed     = plan.initial_speed;
     impl_->pausedQueue.clear();
     impl_->stateChain.reset();
     impl_->cmdChain.reset();
@@ -537,24 +708,7 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     impl_->acceptedCommands = 0u;
     impl_->rejectedCommands = 0u;
 
-    // Validate event ticks & terminal boundary before allocating state buffers (A102, A104).
     const uint32_t maxBucket = std::max(impl_->tapeTicks, impl_->plannedTicks);
-    for (size_t i = 0; i < tape.event_count; ++i) {
-        const AeInputEventV3& ev = tape.events[i];
-        if (ev.tick > maxBucket) {
-            return CanonicalError::fail(
-                "TAPE_DAMAGED",
-                "Event tick " + std::to_string(ev.tick) + " exceeds tape tick boundary " + std::to_string(maxBucket));
-        }
-        const bool isHostSpeed = (ev.source == kTapeSourceHostControl && ev.action == kTapeHostActionSpeed);
-        const bool isPausedCmd = ((ev.flags & kTapeFlagWhilePaused) != 0u);
-        if (ev.tick == impl_->tapeTicks && impl_->plannedTicks <= impl_->tapeTicks &&
-            !isHostSpeed && !isPausedCmd) {
-            return CanonicalError::fail(
-                "TAPE_DAMAGED",
-                "Ordinary input event at terminal tick " + std::to_string(ev.tick) + " is outside executable ticks");
-        }
-    }
 
     // Allocate or bind aligned non-overlapping state buffers (A103)
     if (opts.external_state) {
