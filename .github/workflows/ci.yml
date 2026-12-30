@@ -1597,6 +1597,9 @@ jobs:
           # merge_group event: exact baseCommit->headCommit chain + creator-pinned
           # two-pass linearizable GraphQL status verification
           # ------------------------------------------------------------------
+          if not HEX40_RE.match(mg_base_sha):
+              fail(f"merge_group event missing valid 40-hex MG_BASE_SHA: '{mg_base_sha}'")
+
           ref_match = re.match(r"^refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)(?:-|$)", git_ref)
           ref_pr_num = int(ref_match.group(1)) if ref_match else None
 
@@ -1663,8 +1666,6 @@ jobs:
                   fail(f"mergeQueue entry at position {cur['position']} missing valid baseCommit.oid")
               base_oid_l = base_oid.lower()
 
-              if mg_base_sha and base_oid_l == mg_base_sha:
-                  break
               if base_oid_l in by_head:
                   if base_oid_l in visited:
                       fail(f"Cycle detected in mergeQueue baseCommit chain at {base_oid_l[:12]}")
@@ -1672,12 +1673,15 @@ jobs:
               else:
                   break
 
-          oldest = chain[-1]
-          oldest_base_oid = ((oldest.get("baseCommit") or {}).get("oid") or "").lower()
-          if mg_base_sha and oldest_base_oid != mg_base_sha:
+          chain_base_oids = {
+              ((n.get("baseCommit") or {}).get("oid") or "").lower()
+              for n in chain
+          }
+          if mg_base_sha not in chain_base_oids:
               fail(
-                  f"mergeQueue chain for {commit_sha[:12]} did not terminate at "
-                  f"MG_BASE_SHA {mg_base_sha[:12]} (oldest baseCommit={oldest_base_oid[:12]})"
+                  f"MG_BASE_SHA {mg_base_sha[:12]} does not match any baseCommit.oid in "
+                  f"traced mergeQueue chain for {commit_sha[:12]} "
+                  f"(chain_bases={sorted(b[:12] for b in chain_base_oids)})"
               )
 
           batch_nodes = list(reversed(chain))
