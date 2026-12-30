@@ -76,6 +76,40 @@ struct TapeHeaderValidationOptions {
                                                   const TapeHeaderValidationOptions& opts = {},
                                                   RationalClockInfo* outClock = nullptr);
 
+enum class ReplayAddressMode : uint8_t {
+    Auto     = 0,
+    Absolute = 1,
+    Relative = 2,
+};
+
+struct ReplayPlanRequest {
+    AeInputTapeHeaderV3   header{};
+    const AeInputEventV3* events           = nullptr;
+    size_t                event_count      = 0;
+    bool                  has_resume_save  = false;
+    uint64_t              resume_base_tick = 0;
+    ReplayAddressMode     address_mode     = ReplayAddressMode::Auto;
+    bool                  has_tick_limit   = false;
+    uint64_t              tick_limit       = 0;
+    bool                  is_legacy_v1     = false;
+    std::string_view      tape_label       = "tape";
+};
+
+struct ReplayPlan {
+    uint64_t          base_tick     = 0; // Absolute starting tick B
+    uint64_t          declared_end  = 0; // Exclusive absolute end tick declared by tape
+    uint64_t          limit_end     = 0; // Exclusive absolute end tick after optional tick_limit
+    uint64_t          delta_ticks   = 0; // declared_end - base_tick
+    uint64_t          planned_ticks = 0; // limit_end - base_tick
+    uint64_t          event_offset  = 0; // abs_tick = raw_tick + event_offset
+    ReplayAddressMode resolved_mode = ReplayAddressMode::Absolute;
+    AeHostSpeedV3     initial_speed = ae_host_speed_v3_make(1u, 1u);
+};
+
+// Single canonical replay planner shared across core timeline, session WAL recovery, and streaming replay.
+// Enforces tail-tape base_tick (`header._pad0 > 0`) invariants before any state allocation or stepping.
+[[nodiscard]] CanonicalError planReplay(const ReplayPlanRequest& req, ReplayPlan& outPlan);
+
 struct CanonicalTapeViewV3 {
     AeInputTapeHeaderV3   header{};
     const AeInputEventV3* events        = nullptr;

@@ -140,6 +140,184 @@ void SaveV3::write(const std::string& file) const {
 }
 
 // =============================================================================
+// HostCheckpointV3 ("AEHC" v1 companion host pending-queue container)
+// =============================================================================
+namespace {
+
+inline constexpr uint32_t kHostCheckpointMagic    = 0x43484541u; // "AEHC"
+inline constexpr uint32_t kHostCheckpointVersion  = 1u;
+inline constexpr size_t   kHostCheckpointHeader   = 40u;
+inline constexpr uint64_t kHostCheckpointHashSeed = 0x414548435631ULL;
+
+void putLeU32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void putLeU64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    }
+}
+
+uint32_t getLeU32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t getLeU64(const uint8_t* p) noexcept {
+    uint64_t v = 0u;
+    for (int i = 0; i < 8; ++i) {
+        v |= (static_cast<uint64_t>(p[i]) << (i * 8));
+    }
+    return v;
+}
+
+} // namespace
+
+std::string HostCheckpointV3::defaultCompanionPath(const std::string& lss2Path) {
+    return lss2Path + ".hostcp";
+}
+
+std::vector<uint8_t> HostCheckpointV3::encodePendingQueue() const {
+    constexpr size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    if (pending_paused.size() > kMaxU32) {
+        throw SessionError("CHECKPOINT_OVERFLOW", "HostCheckpointV3 pending_paused count exceeds uint32 wire limit");
+    }
+
+    std::vector<uint8_t> body;
+    for (const auto& item : pending_paused) {
+        if (item.payload.size() > kMaxU32) {
+            throw SessionError("CHECKPOINT_OVERFLOW", "HostCheckpointV3 command payload exceeds uint32 wire limit");
+        }
+        AeInputEventV3 clean = item.event;
+        clean.payload_offset = 0u;
+        clean.payload_len    = static_cast<uint32_t>(item.payload.size());
+        const auto* rawEv    = reinterpret_cast<const uint8_t*>(&clean);
+        body.insert(body.end(), rawEv, rawEv + sizeof(AeInputEventV3));
+        putLeU32(body, static_cast<uint32_t>(item.payload.size()));
+        body.insert(body.end(), item.payload.begin(), item.payload.end());
+    }
+
+    std::vector<uint8_t> hdrPrefix;
+    hdrPrefix.reserve(32u);
+    putLeU32(hdrPrefix, kHostCheckpointMagic);
+    putLeU32(hdrPrefix, kHostCheckpointVersion);
+    putLeU64(hdrPrefix, save.tick);
+    putLeU64(hdrPrefix, save.state_hash_64);
+    putLeU32(hdrPrefix, static_cast<uint32_t>(pending_paused.size()));
+    putLeU32(hdrPrefix, 0u);
+
+    std::vector<uint8_t> hashInput;
+    hashInput.reserve(hdrPrefix.size() + body.size());
+    hashInput.insert(hashInput.end(), hdrPrefix.begin(), hdrPrefix.end());
+    hashInput.insert(hashInput.end(), body.begin(), body.end());
+    const uint64_t digest = ae::core::xxh3_64(hashInput.data(), hashInput.size(), kHostCheckpointHashSeed);
+
+    std::vector<uint8_t> out;
+    out.reserve(kHostCheckpointHeader + body.size());
+    out.insert(out.end(), hdrPrefix.begin(), hdrPrefix.end());
+    putLeU64(out, digest);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::vector<PendingPausedCommandV3> HostCheckpointV3::parsePendingQueue(const uint8_t* data,
+                                                                        size_t len,
+                                                                        uint64_t expectedTick,
+                                                                        uint64_t expectedStateHash,
+                                                                        const std::string& label) {
+    if (!data || len < kHostCheckpointHeader) {
+        throw SessionError("CHECKPOINT_CUT", "Truncated host checkpoint companion: " + label, label);
+    }
+    const uint32_t magic = getLeU32(data);
+    if (magic != kHostCheckpointMagic) {
+        throw SessionError("CHECKPOINT_NOT", "Invalid host checkpoint companion magic: " + label, label);
+    }
+    const uint32_t version = getLeU32(data + 4u);
+    if (version != kHostCheckpointVersion) {
+        throw SessionError("CHECKPOINT_VERSION", "Unsupported host checkpoint companion version: " + label, label);
+    }
+    const uint64_t tick      = getLeU64(data + 8u);
+    const uint64_t stateHash = getLeU64(data + 16u);
+    const uint32_t cmdCount  = getLeU32(data + 24u);
+    const uint32_t reserved  = getLeU32(data + 28u);
+    const uint64_t wantHash  = getLeU64(data + 32u);
+    if (reserved != 0u) {
+        throw SessionError("CHECKPOINT_DAMAGED", "Non-zero reserved field in host checkpoint: " + label, label);
+    }
+
+    std::vector<uint8_t> hashInput;
+    hashInput.reserve(32u + (len - kHostCheckpointHeader));
+    hashInput.insert(hashInput.end(), data, data + 32u);
+    hashInput.insert(hashInput.end(), data + kHostCheckpointHeader, data + len);
+    const uint64_t gotHash = ae::core::xxh3_64(hashInput.data(), hashInput.size(), kHostCheckpointHashSeed);
+    if (gotHash != wantHash) {
+        throw SessionError("CHECKPOINT_TAMPERED", "Host checkpoint companion XXH3-64 mismatch: " + label, label);
+    }
+    if (tick != expectedTick || stateHash != expectedStateHash) {
+        throw SessionError("CHECKPOINT_MISMATCH",
+                           "Host checkpoint companion tick/state_hash does not match LSS2 save: " + label, label);
+    }
+
+    std::vector<PendingPausedCommandV3> out;
+    out.reserve(cmdCount);
+    size_t pos = kHostCheckpointHeader;
+    for (uint32_t i = 0u; i < cmdCount; ++i) {
+        if (len - pos < sizeof(AeInputEventV3) + 4u) {
+            throw SessionError("CHECKPOINT_CUT", "Truncated command entry in host checkpoint: " + label, label);
+        }
+        PendingPausedCommandV3 item{};
+        std::memcpy(&item.event, data + pos, sizeof(AeInputEventV3));
+        pos += sizeof(AeInputEventV3);
+        const uint32_t plLen = getLeU32(data + pos);
+        pos += 4u;
+        if (static_cast<size_t>(plLen) > len - pos) {
+            throw SessionError("CHECKPOINT_CUT", "Truncated command payload in host checkpoint: " + label, label);
+        }
+        item.payload.assign(data + pos, data + pos + plLen);
+        pos += plLen;
+        item.event.payload_offset = 0u;
+        item.event.payload_len    = plLen;
+        out.push_back(std::move(item));
+    }
+    if (pos != len) {
+        throw SessionError("CHECKPOINT_DAMAGED", "Trailing bytes in host checkpoint companion: " + label, label);
+    }
+    return out;
+}
+
+void HostCheckpointV3::write(const std::string& lss2Path, const std::string& companionPath) const {
+    save.write(lss2Path);
+    const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
+    if (!pending_paused.empty()) {
+        const auto raw = encodePendingQueue();
+        writeFileAtomic(cpPath, raw.data(), raw.size());
+    } else {
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(cpPath), ec);
+    }
+}
+
+HostCheckpointV3 HostCheckpointV3::read(const std::string& lss2Path, const std::string& companionPath) {
+    HostCheckpointV3 cp;
+    cp.save = SaveV3::read(lss2Path);
+    const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(std::filesystem::path(cpPath), ec);
+    if (!companionPath.empty() || exists) {
+        const auto raw = readFileBytes(cpPath);
+        cp.pending_paused = parsePendingQueue(
+            raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath);
+    }
+    return cp;
+}
+
+// =============================================================================
 // TapeV3 (.aei3 binary compatible with ae_verify writeInputTapeV3 / readInputTapeV3)
 // =============================================================================
 void TapeV3::write(const std::string& path) const {
@@ -466,6 +644,132 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
     }
 }
 
+void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplate,
+                                        uint64_t baseTick,
+                                        const std::string& outPath) {
+    flush();
+
+    constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    if (baseTick > kMaxU32 || eventCount_ > kMaxU32 || payloadBytes_ > kMaxU32) {
+        throw SessionError("TAPE_OVERFLOW", "StreamingTapeWriterV3::writeTailTo: counts/baseTick exceed uint32 wire limit", outPath);
+    }
+
+    AeInputTapeHeaderV3 hdr = headerTemplate;
+    std::memcpy(hdr.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+    hdr.version       = AE_INPUT_TAPE_V3_VERSION;
+    hdr.layout_hash   = ae_abi_v3_compute_layout_hash();
+    hdr.event_count   = static_cast<uint32_t>(eventCount_);
+    hdr.payload_bytes = static_cast<uint32_t>(payloadBytes_);
+    hdr._pad0         = static_cast<uint32_t>(baseTick);
+    if (hdr.speed_num == 0u && hdr.speed_den == 0u) {
+        hdr.speed_num = 1u;
+        hdr.speed_den = 1u;
+    }
+    const auto spErr = ae::core::validateHostSpeedV3(hdr.speed_num, hdr.speed_den);
+    if (!spErr.ok) {
+        throw SessionError("TAPE_DAMAGED", "StreamingTapeWriterV3::writeTailTo: invalid header speed: " + spErr.message, outPath);
+    }
+
+    const size_t evChunkCap = std::max<size_t>(1u, kChunkBufferBytes / sizeof(AeInputEventV3));
+    std::vector<AeInputEventV3> evChunk(evChunkCap);
+    std::vector<uint8_t>        plBuf(kChunkBufferBytes);
+
+    // Pass 1: Compute SHA-256 over rebased events (tick -= baseTick) + raw payloads
+    detail::Sha256 sha;
+    std::rewind(evFile_);
+    uint64_t remEv = eventCount_;
+    while (remEv > 0u) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(evChunkCap, remEv));
+        if (std::fread(evChunk.data(), sizeof(AeInputEventV3), take, evFile_) != take) {
+            throw SessionError("READ_FAILED", "Short read from event staging file: " + evTmpPath_, evTmpPath_);
+        }
+        for (size_t i = 0u; i < take; ++i) {
+            if (evChunk[i].tick < baseTick) {
+                throw SessionError("TAPE_DAMAGED", "StreamingTapeWriterV3::writeTailTo: event tick < baseTick", outPath);
+            }
+            evChunk[i].tick -= baseTick;
+        }
+        sha.update(evChunk.data(), take * sizeof(AeInputEventV3));
+        remEv -= take;
+    }
+    std::rewind(plFile_);
+    uint64_t remPl = payloadBytes_;
+    while (remPl > 0u) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(plBuf.size(), remPl));
+        if (std::fread(plBuf.data(), 1u, take, plFile_) != take) {
+            throw SessionError("READ_FAILED", "Short read from payload staging file: " + plTmpPath_, plTmpPath_);
+        }
+        sha.update(plBuf.data(), take);
+        remPl -= take;
+    }
+    const auto dig = sha.finalBytes();
+    std::memcpy(hdr.events_sha256, dig.data(), 32u);
+
+    // Pass 2: Atomic write [Header | Rebased Events | Payloads]
+    std::filesystem::path dst(outPath);
+    if (dst.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    const std::string partPath = outPath + ".part";
+    FILE* outF = std::fopen(partPath.c_str(), "wb");
+    if (!outF) {
+        throw SessionError("WRITE_FAILED", "Cannot open temporary tail tape file: " + partPath, outPath);
+    }
+    auto closeOut = [&]() {
+        if (outF) {
+            std::fclose(outF);
+            outF = nullptr;
+        }
+    };
+    if (std::fwrite(&hdr, 1u, sizeof(hdr), outF) != sizeof(hdr)) {
+        closeOut();
+        throw SessionError("WRITE_FAILED", "Failed writing AEI3 tail header: " + partPath, outPath);
+    }
+    std::rewind(evFile_);
+    remEv = eventCount_;
+    while (remEv > 0u) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(evChunkCap, remEv));
+        if (std::fread(evChunk.data(), sizeof(AeInputEventV3), take, evFile_) != take) {
+            closeOut();
+            throw SessionError("READ_FAILED", "Short read from event staging file: " + evTmpPath_, outPath);
+        }
+        for (size_t i = 0u; i < take; ++i) {
+            evChunk[i].tick -= baseTick;
+        }
+        if (std::fwrite(evChunk.data(), sizeof(AeInputEventV3), take, outF) != take) {
+            closeOut();
+            throw SessionError("WRITE_FAILED", "Failed writing rebased events: " + partPath, outPath);
+        }
+        remEv -= take;
+    }
+    std::rewind(plFile_);
+    remPl = payloadBytes_;
+    while (remPl > 0u) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(plBuf.size(), remPl));
+        if (std::fread(plBuf.data(), 1u, take, plFile_) != take ||
+            std::fwrite(plBuf.data(), 1u, take, outF) != take) {
+            closeOut();
+            throw SessionError("WRITE_FAILED", "Failed streaming payload to tail tape: " + partPath, outPath);
+        }
+        remPl -= take;
+    }
+    if (std::fflush(outF) != 0) {
+        closeOut();
+        throw SessionError("WRITE_FAILED", "Failed flushing temporary tail tape file: " + partPath, outPath);
+    }
+    closeOut();
+
+    std::fseek(evFile_, 0, SEEK_END);
+    std::fseek(plFile_, 0, SEEK_END);
+
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path(partPath), dst, ec);
+    if (ec) {
+        throw SessionError("WRITE_FAILED", "Atomic rename failed for tail tape: " + ec.message(), outPath);
+    }
+}
+
 // =============================================================================
 // Atomic LSS2 Save Snapshot + .aei3 WAL Tape Tail Recovery
 // =============================================================================
@@ -560,56 +864,41 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     out.to_schema_version   = slr.to_schema_version;
     out.base_tick           = baseTick;
 
-    // 3. Resolve WAL tick addressing mode (Absolute [baseTick..endTick] vs Relative [0..deltaTicks]).
-    WalTickMode mode = opts.tick_mode;
-    if (mode == WalTickMode::Auto) {
-        bool anyBeforeBase = false;
-        bool anyAtOrAfterBase = false;
-        for (const auto& ev : walTape.events) {
-            if (ev.tick < baseTick) anyBeforeBase = true;
-            else anyAtOrAfterBase = true;
-        }
-        if (walTape.header.tick_count >= baseTick && (!anyBeforeBase || anyAtOrAfterBase)) {
-            mode = WalTickMode::Absolute;
-        } else {
-            mode = WalTickMode::Relative;
-        }
+    // 3. Resolve WAL replay plan via the single canonical planner (`ae::core::planReplay`).
+    ae::core::ReplayPlanRequest planReq{};
+    planReq.header           = walTape.header;
+    planReq.events           = walTape.events.empty() ? nullptr : walTape.events.data();
+    planReq.event_count      = walTape.events.size();
+    planReq.has_resume_save  = true;
+    planReq.resume_base_tick = baseTick;
+    switch (opts.tick_mode) {
+        case WalTickMode::Auto:     planReq.address_mode = ae::core::ReplayAddressMode::Auto; break;
+        case WalTickMode::Absolute: planReq.address_mode = ae::core::ReplayAddressMode::Absolute; break;
+        case WalTickMode::Relative: planReq.address_mode = ae::core::ReplayAddressMode::Relative; break;
+    }
+    planReq.has_tick_limit = opts.has_tick_limit;
+    planReq.tick_limit     = opts.tick_limit;
+    planReq.is_legacy_v1   = false;
+    planReq.tape_label     = walLabel;
+
+    ae::core::ReplayPlan plan{};
+    const auto planErr = ae::core::planReplay(planReq, plan);
+    if (!planErr.ok) {
+        return fail(planErr.code, planErr.message);
     }
 
-    uint64_t deltaTicks = 0u;
-    if (mode == WalTickMode::Absolute) {
-        if (static_cast<uint64_t>(walTape.header.tick_count) < baseTick) {
-            return fail("WAL_TICK_MISMATCH",
-                        "WAL absolute tick_count (" + std::to_string(walTape.header.tick_count) +
-                            ") < baseline save tick (" + std::to_string(baseTick) + ")");
-        }
-        deltaTicks = static_cast<uint64_t>(walTape.header.tick_count) - baseTick;
-    } else {
-        deltaTicks = static_cast<uint64_t>(walTape.header.tick_count);
-    }
-    const uint64_t endTick = baseTick + deltaTicks;
-
-    // Bucket normalized events by absolute tick in [baseTick .. endTick].
+    // Bucket normalized events by absolute tick in [baseTick .. plan.declared_end].
     struct RawEv {
         AeInputEventV3       ev{};
         std::vector<uint8_t> payload;
     };
     std::map<uint64_t, std::vector<RawEv>> byTick;
-    const auto initSpErr = ae::core::validateHostSpeedV3(walTape.header.speed_num, walTape.header.speed_den);
-    if (!initSpErr.ok) {
-        return fail(initSpErr.code, initSpErr.message);
-    }
-    AeHostSpeedV3 curSpeed = ae_host_speed_v3_make(walTape.header.speed_num, walTape.header.speed_den);
+    AeHostSpeedV3 curSpeed = plan.initial_speed;
 
     for (const auto& srcEv : walTape.events) {
         uint64_t absTick = srcEv.tick;
-        if (mode == WalTickMode::Relative) {
-            if (srcEv.tick > deltaTicks) {
-                return fail("WAL_TICK_OUT_OF_RANGE",
-                            "Relative WAL event tick (" + std::to_string(srcEv.tick) +
-                                ") exceeds WAL tick_count (" + std::to_string(deltaTicks) + ")");
-            }
-            absTick = baseTick + srcEv.tick;
+        if (plan.resolved_mode == ae::core::ReplayAddressMode::Relative) {
+            absTick = plan.event_offset + srcEv.tick;
         } else {
             if (srcEv.tick < baseTick) {
                 // Prefix events prior to baseline save tick: still track host speed changes up to baseTick.
@@ -618,11 +907,6 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                     if (!decErr.ok) return fail(decErr.code, decErr.message);
                 }
                 continue;
-            }
-            if (srcEv.tick > endTick) {
-                return fail("WAL_TICK_OUT_OF_RANGE",
-                            "Absolute WAL event tick (" + std::to_string(srcEv.tick) +
-                                ") exceeds WAL end tick (" + std::to_string(endTick) + ")");
             }
         }
         RawEv re{};
@@ -635,7 +919,7 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
         byTick[absTick].push_back(std::move(re));
     }
 
-    // 4. Canonical replay of WAL ticks [baseTick .. endTick) on the isolated staging stepper.
+    // 4. Canonical replay of WAL ticks [baseTick .. plan.limit_end) on the isolated staging stepper.
     detail::Sha256 stateChain;
     detail::Sha256 cmdChain;
     detail::Sha256 audioChain;
@@ -651,14 +935,15 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
         out.command_results.push_back(r);
     };
 
-    out.summaries.reserve(static_cast<size_t>(deltaTicks));
+    out.summaries.reserve(static_cast<size_t>(plan.planned_ticks));
     if (opts.capture_observables) {
-        out.audio_events_per_tick.reserve(static_cast<size_t>(deltaTicks));
+        out.audio_events_per_tick.reserve(static_cast<size_t>(plan.planned_ticks));
     }
 
+    bool haltedWhilePaused = false;
+    bool haltedFinished    = false;
     try {
-        bool haltedWhilePaused = false;
-        for (uint64_t absTick = baseTick; absTick < endTick; ++absTick) {
+        for (uint64_t absTick = baseTick; absTick < plan.limit_end; ++absTick) {
             std::vector<AeInputEventV3> tickEvents;
             std::vector<uint8_t>        tickPayload;
             auto it = byTick.find(absTick);
@@ -717,11 +1002,35 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
             if (opts.capture_observables) {
                 out.audio_events_per_tick.push_back(std::move(committed.audioEvents));
             }
+
+            // Enforce AE_EXEC_FINISHED boundary identically to SessionV3: no further transitions allowed,
+            // and any remaining executable inputs after the finished tick fail closed with INPUT_AFTER_FINISH.
+            if (committed.summary.exec_state == AE_EXEC_FINISHED) {
+                for (auto itRem = byTick.upper_bound(absTick); itRem != byTick.end(); ++itRem) {
+                    for (const auto& rem : itRem->second) {
+                        const bool isHostSpeed =
+                            (rem.ev.source == kSourceHostControl && rem.ev.action == kHostActionSpeed);
+                        if (!isHostSpeed) {
+                            out.finished       = true;
+                            out.stopped_reason = "finished";
+                            out.replayed_ticks = executed;
+                            out.final_tick     = committed.summary.tick;
+                            out.final_state_hash = committed.summary.state_hash_64;
+                            return fail("INPUT_AFTER_FINISH",
+                                        "Executable input at tick " + std::to_string(itRem->first) +
+                                            " remains after simulation reached AE_EXEC_FINISHED at tick " +
+                                            std::to_string(committed.summary.tick));
+                        }
+                    }
+                }
+                haltedFinished = true;
+                break;
+            }
         }
 
-        // Trailing boundary events at exact endTick (e.g. pause/paused commands recorded right after final tick).
-        if (!haltedWhilePaused) {
-            auto itEnd = byTick.find(endTick);
+        // Trailing boundary events at exact plan.declared_end (applied only when full declared tail completed).
+        if (!haltedWhilePaused && !haltedFinished && plan.limit_end == plan.declared_end) {
+            auto itEnd = byTick.find(plan.declared_end);
             if (itEnd != byTick.end()) {
                 for (const auto& re : itEnd->second) {
                     if (re.ev.source == kSourceHostControl && re.ev.action == kHostActionSpeed) {
@@ -744,7 +1053,7 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                     } else {
                         return fail("TAPE_DAMAGED",
                                     "Ordinary input event at terminal WAL boundary tick " +
-                                        std::to_string(endTick) + " cannot execute");
+                                        std::to_string(plan.declared_end) + " cannot execute");
                     }
                 }
             }
@@ -755,17 +1064,24 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
         return fail("WAL_REPLAY_FAILED", e.what());
     }
 
-    // 5. Capture final staged save and atomically commit into optional `liveStepper` ONLY on 100% success.
-    SaveV3 finalSave = staging->save();
+    // 5. Capture final staged host checkpoint and atomically commit into optional `liveStepper` ONLY on 100% success.
+    // Refuse standalone SaveV3 output when unconsumed paused commands remain unless caller captures HostCheckpointV3
+    // or commits directly into a liveStepper.
+    HostCheckpointV3 finalCp = staging->saveHostCheckpoint();
+    if (!finalCp.pending_paused.empty() && liveStepper == nullptr && !opts.allow_unconsumed_paused_queue) {
+        out.pending_paused_count = finalCp.pending_paused.size();
+        out.pending_paused       = finalCp.pending_paused;
+        return fail("SAVE_PENDING_QUEUE_NONEMPTY",
+                    "WAL replay ended with " + std::to_string(finalCp.pending_paused.size()) +
+                        " unconsumed paused command(s) that cannot be represented in a standalone LSS2 save; "
+                        "provide liveStepper or enable allow_unconsumed_paused_queue to capture HostCheckpointV3");
+    }
     if (liveStepper != nullptr) {
-        const std::vector<uint8_t> finalEncoded = finalSave.encode();
-        const SaveLoadResult commitRes = liveStepper->loadSaveAtomic(
-            finalEncoded.data(), finalEncoded.size(), "<wal_staged_commit>", opts.save_opts);
+        const SaveLoadResult commitRes = liveStepper->loadHostCheckpointAtomic(finalCp, opts.save_opts);
         if (!commitRes.ok) {
             return fail(saveLoadErrorCodeName(commitRes.error_code),
                         "Atomic commit into live stepper failed: " + commitRes.message);
         }
-        liveStepper->adoptPendingPausedFrom(*staging);
     }
 
     out.ok                     = true;
@@ -774,14 +1090,26 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     out.replayed_ticks         = executed;
     out.final_tick             = staging->lastCommitted().tick;
     out.final_state_hash       = staging->lastCommitted().state_hash_64;
-    out.paused                 = (curSpeed.speed_num == 0u);
+    out.paused                 = haltedWhilePaused || (curSpeed.speed_num == 0u);
+    out.finished               = haltedFinished;
+    if (haltedFinished) {
+        out.stopped_reason = "finished";
+    } else if (out.paused) {
+        out.stopped_reason = "paused";
+    } else if (plan.limit_end < plan.declared_end) {
+        out.stopped_reason = "tick_limit";
+    } else {
+        out.stopped_reason = "completed";
+    }
     out.state_chain_sha256     = stateChain.hexDigest();
     out.command_results_sha256 = cmdChain.hexDigest();
     out.audio_events_sha256    = audioChain.hexDigest();
     out.reference_pcm_sha256   = pcmChain.hexDigest();
     out.accepted_commands      = accepted;
     out.rejected_commands      = rejected;
-    out.final_save             = std::move(finalSave);
+    out.pending_paused_count   = finalCp.pending_paused.size();
+    out.pending_paused         = std::move(finalCp.pending_paused);
+    out.final_save             = std::move(finalCp.save);
     return out;
 }
 

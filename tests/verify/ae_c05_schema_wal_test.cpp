@@ -987,7 +987,7 @@ int main(int argc, char** argv) {
             if (mod == 0u)      { ev.action = 1u; ev.v[0] = 1; }
             else if (mod == 5u) { ev.action = 2u; ev.v[0] = -1; }
             else if (mod == 9u) { ev.action = 3u; ev.v[1] = 2; }
-            else if (mod == 13u){ ev.action = 4u; ev.v[0] = 1; ev.v[1] = 1; }
+            else if (mod == 13u){ ev.action = 5u; ev.v[0] = 1; ev.v[1] = 1; }
             else                { ev.action = 0u; }
             return ev;
         };

@@ -258,6 +258,25 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
         }
     }
 
+    // Enforce canonical replay plan (including rejecting base_tick > 0 tail tapes without a resume save).
+    ae::core::ReplayPlanRequest planReq{};
+    planReq.header           = hdr;
+    planReq.events           = nullptr;
+    planReq.event_count      = 0u;
+    planReq.has_resume_save  = false;
+    planReq.resume_base_tick = 0u;
+    planReq.address_mode     = ae::core::ReplayAddressMode::Auto;
+    planReq.has_tick_limit   = opts.hasTickLimit;
+    planReq.tick_limit       = opts.tickLimit;
+    planReq.is_legacy_v1     = false;
+    planReq.tape_label       = tapePath;
+
+    ae::core::ReplayPlan plan{};
+    const auto planErr = ae::core::planReplay(planReq, plan);
+    if (!planErr.ok) {
+        throw SessionError(planErr.code, planErr.message, tapePath);
+    }
+
     // Strict aggregate sliding-window allocation budget (never silently floored above caller request)
     constexpr size_t kMinReplayWindowBytes = 4u * 1024u;
     if (opts.maxWindowBytes < kMinReplayWindowBytes) {
@@ -277,11 +296,6 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
                            tapePath);
     }
 
-    const auto initSpeedErr = ae::core::validateHostSpeedV3(hdr.speed_num, hdr.speed_den);
-    if (!initSpeedErr.ok) {
-        throw SessionError("TAPE_DAMAGED", "Invalid AEI3 header speed: " + initSpeedErr.message, tapePath);
-    }
-
     std::vector<AeInputEventV3> eventBuf(evBufCap);
     std::vector<uint8_t>        payloadBuf(plBufCap);
 
@@ -289,8 +303,8 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
     sstats.configuredWindowBytes    = maxWindowBytes;
     sstats.eventsAreMonotonicByTick = true;
 
-    const uint32_t plannedTicks = opts.hasTickLimit ? opts.tickLimit : hdr.tick_count;
-    const uint64_t maxAllowedTick = static_cast<uint64_t>(std::max<uint32_t>(hdr.tick_count, plannedTicks));
+    const uint32_t plannedTicks   = static_cast<uint32_t>(plan.planned_ticks);
+    const uint64_t maxAllowedTick = std::max<uint64_t>(plan.declared_end, plan.limit_end);
 
     // Pass 1: Stream SHA-256 verification + monotonicity & tick-range check in bounded fixed chunks
     {
@@ -308,16 +322,26 @@ StreamingReplayResultV3 replayTapeFileStreamingV3(std::shared_ptr<PluginV3> plug
                 sha.update(eventBuf.data(), take * sizeof(AeInputEventV3));
             }
             for (size_t i = 0u; i < take; ++i) {
-                if (eventBuf[i].tick > maxAllowedTick) {
+                const AeInputEventV3& ev = eventBuf[i];
+                if (ev.tick > maxAllowedTick) {
                     throw SessionError("TAPE_DAMAGED",
-                                       "AEI3 event tick (" + std::to_string(eventBuf[i].tick) +
+                                       "AEI3 event tick (" + std::to_string(ev.tick) +
                                            ") exceeds tape tick_count (" + std::to_string(maxAllowedTick) + ")",
                                        tapePath);
                 }
-                if (hasPrevTick && eventBuf[i].tick < prevTick) {
+                const bool isHostSpeed = (ev.source == kSourceHostControl && ev.action == kHostActionSpeed);
+                const bool isPausedCmd = ((ev.flags & kFlagWhilePaused) != 0u);
+                if (ev.tick == plan.declared_end && plan.limit_end <= plan.declared_end &&
+                    !isHostSpeed && !isPausedCmd) {
+                    throw SessionError("TAPE_DAMAGED",
+                                       "Ordinary input event at terminal tick boundary " +
+                                           std::to_string(ev.tick) + " cannot execute",
+                                       tapePath);
+                }
+                if (hasPrevTick && ev.tick < prevTick) {
                     sstats.eventsAreMonotonicByTick = false;
                 }
-                prevTick = eventBuf[i].tick;
+                prevTick = ev.tick;
                 hasPrevTick = true;
             }
             remEv -= take;
@@ -1295,11 +1319,13 @@ RecoveredV3 recoverV3(const std::string& dir,
     // Replay trailing post-step (or pre-first-step) paused mutations at the final boundary tick.
     replayPausedAtTick(endTick);
 
-    out.save = stepper.save();
+    HostCheckpointV3 cp = stepper.saveHostCheckpoint();
+    out.save            = std::move(cp.save);
+    out.pendingPaused   = std::move(cp.pending_paused);
     auto pendIt = inputsByTick.find(out.save.tick);
     out.pendingInputsCount =
         (pendIt != inputsByTick.end() ? pendIt->second.evs.size() : 0u) +
-        stepper.pendingPausedCount();
+        out.pendingPaused.size();
     return out;
 }
 

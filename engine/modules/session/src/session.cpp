@@ -556,6 +556,139 @@ void SessionV3::writeTape(const std::string& path) const {
     t.write(path);
 }
 
+uint64_t SessionV3::baseTick() const {
+    std::lock_guard<std::mutex> g(m_);
+    return initialTick_;
+}
+
+uint64_t SessionV3::advancedTicks() const {
+    std::lock_guard<std::mutex> g(m_);
+    return (ticksCommitted_ >= initialTick_) ? (ticksCommitted_ - initialTick_) : 0u;
+}
+
+TapeV3 SessionV3::buildWalTail() const {
+    std::lock_guard<std::mutex> g(m_);
+    if (tapeStream_) {
+        throw SessionError("TAPE_STREAMING",
+                           "SessionV3 is streaming tape directly to disk; use writeWalTail(path) instead of buildWalTail()");
+    }
+    if (!req_.retainTapeInMemory || droppedInMemoryTapeEvents_ > 0u) {
+        throw SessionError("TAPE_INCOMPLETE",
+                           "Cannot export complete WAL tail tape: in-memory retention disabled or dropped " +
+                               std::to_string(droppedInMemoryTapeEvents_) + " events (first lost event #" +
+                               std::to_string(firstDroppedTapeEventIdx_) + ")");
+    }
+    if (ticksCommitted_ < initialTick_) {
+        throw SessionError("TAPE_DAMAGED", "Committed tick precedes initial base tick");
+    }
+    const uint64_t deltaTicks = ticksCommitted_ - initialTick_;
+    constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    if (initialTick_ > kMaxU32 || deltaTicks > kMaxU32 ||
+        tapeEvents_.size() > kMaxU32 || tapePayload_.size() > kMaxU32) {
+        throw SessionError("TAPE_OVERFLOW", "WAL tail tape base_tick/tick/event/payload counts exceed uint32 wire limits");
+    }
+    TapeV3 t;
+    std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+    t.header.version           = AE_INPUT_TAPE_V3_VERSION;
+    t.header.tick_hz           = req_.plugin->tickHz();
+    t.header.seed              = stepper_->seed();
+    t.header.layout_hash       = ae_abi_v3_compute_layout_hash();
+    t.header.config_xxh3_64    = stepper_->configHash();
+    t.header.data_pack_xxh3_64 = stepper_->dataPackHash();
+    t.header.tick_count        = static_cast<uint32_t>(deltaTicks);
+    t.header.event_count       = static_cast<uint32_t>(tapeEvents_.size());
+    t.header.payload_bytes     = static_cast<uint32_t>(tapePayload_.size());
+    t.header.speed_num         = req_.initialSpeed.speed_num;
+    t.header.speed_den         = req_.initialSpeed.speed_den;
+    t.header._pad0             = static_cast<uint32_t>(initialTick_);
+    const std::string gid      = req_.plugin->gameId();
+    std::memset(t.header.game_id, 0, sizeof(t.header.game_id));
+    std::memcpy(t.header.game_id, gid.data(), gid.size());
+    t.events.reserve(tapeEvents_.size());
+    for (const auto& srcEv : tapeEvents_) {
+        if (srcEv.tick < initialTick_) {
+            throw SessionError("TAPE_DAMAGED", "Recorded WAL tail event tick precedes session base_tick");
+        }
+        AeInputEventV3 relEv = srcEv;
+        relEv.tick           = srcEv.tick - initialTick_;
+        t.events.push_back(relEv);
+    }
+    t.payload_bytes = tapePayload_;
+    return t;
+}
+
+void SessionV3::writeWalTail(const std::string& path) const {
+    std::lock_guard<std::mutex> g(m_);
+    if (ticksCommitted_ < initialTick_) {
+        throw SessionError("TAPE_DAMAGED", "Committed tick precedes initial base tick");
+    }
+    const uint64_t deltaTicks  = ticksCommitted_ - initialTick_;
+    constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    if (initialTick_ > kMaxU32 || deltaTicks > kMaxU32) {
+        throw SessionError("TAPE_OVERFLOW", "WAL tail tape base_tick or tick_count exceeds uint32 wire limit");
+    }
+    const std::string gid = req_.plugin->gameId();
+    if (tapeStream_) {
+        if (tapeStream_->eventCount() > kMaxU32 || tapeStream_->payloadBytes() > kMaxU32) {
+            throw SessionError("TAPE_OVERFLOW", "Streaming WAL tail tape counts exceed uint32 wire limits");
+        }
+        AeInputTapeHeaderV3 hdr{};
+        std::memcpy(hdr.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+        hdr.version           = AE_INPUT_TAPE_V3_VERSION;
+        hdr.tick_hz           = req_.plugin->tickHz();
+        hdr.seed              = stepper_->seed();
+        hdr.layout_hash       = ae_abi_v3_compute_layout_hash();
+        hdr.config_xxh3_64    = stepper_->configHash();
+        hdr.data_pack_xxh3_64 = stepper_->dataPackHash();
+        hdr.tick_count        = static_cast<uint32_t>(deltaTicks);
+        hdr.event_count       = static_cast<uint32_t>(tapeStream_->eventCount());
+        hdr.payload_bytes     = static_cast<uint32_t>(tapeStream_->payloadBytes());
+        hdr.speed_num         = req_.initialSpeed.speed_num;
+        hdr.speed_den         = req_.initialSpeed.speed_den;
+        hdr._pad0             = static_cast<uint32_t>(initialTick_);
+        std::memset(hdr.game_id, 0, sizeof(hdr.game_id));
+        std::memcpy(hdr.game_id, gid.data(), gid.size());
+        tapeStream_->writeTailTo(hdr, initialTick_, path);
+        return;
+    }
+    if (!req_.retainTapeInMemory || droppedInMemoryTapeEvents_ > 0u) {
+        throw SessionError("TAPE_INCOMPLETE",
+                           "Cannot export complete WAL tail tape: in-memory retention disabled or dropped " +
+                               std::to_string(droppedInMemoryTapeEvents_) + " events (first lost event #" +
+                               std::to_string(firstDroppedTapeEventIdx_) + ")");
+    }
+    if (tapeEvents_.size() > kMaxU32 || tapePayload_.size() > kMaxU32) {
+        throw SessionError("TAPE_OVERFLOW", "WAL tail tape event/payload counts exceed uint32 wire limits");
+    }
+    TapeV3 t;
+    std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+    t.header.version           = AE_INPUT_TAPE_V3_VERSION;
+    t.header.tick_hz           = req_.plugin->tickHz();
+    t.header.seed              = stepper_->seed();
+    t.header.layout_hash       = ae_abi_v3_compute_layout_hash();
+    t.header.config_xxh3_64    = stepper_->configHash();
+    t.header.data_pack_xxh3_64 = stepper_->dataPackHash();
+    t.header.tick_count        = static_cast<uint32_t>(deltaTicks);
+    t.header.event_count       = static_cast<uint32_t>(tapeEvents_.size());
+    t.header.payload_bytes     = static_cast<uint32_t>(tapePayload_.size());
+    t.header.speed_num         = req_.initialSpeed.speed_num;
+    t.header.speed_den         = req_.initialSpeed.speed_den;
+    t.header._pad0             = static_cast<uint32_t>(initialTick_);
+    std::memset(t.header.game_id, 0, sizeof(t.header.game_id));
+    std::memcpy(t.header.game_id, gid.data(), gid.size());
+    t.events.reserve(tapeEvents_.size());
+    for (const auto& srcEv : tapeEvents_) {
+        if (srcEv.tick < initialTick_) {
+            throw SessionError("TAPE_DAMAGED", "Recorded WAL tail event tick precedes session base_tick");
+        }
+        AeInputEventV3 relEv = srcEv;
+        relEv.tick           = srcEv.tick - initialTick_;
+        t.events.push_back(relEv);
+    }
+    t.payload_bytes = tapePayload_;
+    t.write(path);
+}
+
 void SessionV3::save(const std::string& path) const {
     if (stepper_) {
         stepper_->saveFromSnapshot().write(path);
@@ -567,6 +700,24 @@ void SessionV3::save(const std::string& path) const {
         s = latestSave_;
     }
     s.write(path);
+}
+
+HostCheckpointV3 SessionV3::buildHostCheckpoint() const {
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] {
+        return !stepInProgress_ || stopping_ ||
+               phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
+    });
+    if (stepper_) {
+        return stepper_->saveHostCheckpoint();
+    }
+    HostCheckpointV3 cp;
+    cp.save = latestSave_;
+    return cp;
+}
+
+void SessionV3::saveHostCheckpoint(const std::string& lss2Path, const std::string& companionPath) const {
+    buildHostCheckpoint().write(lss2Path, companionPath);
 }
 
 HotReloadResultV3 SessionV3::hotReload(const std::string& newLibraryPath) {
