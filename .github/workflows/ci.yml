@@ -1458,127 +1458,108 @@ jobs:
               else:
                   break
 
+          if not merge_queue_present or not queue_nodes:
+              fail("GraphQL mergeQueue returned null/empty for merge_group run; failing closed")
+
           selected_prs = []
-          if merge_queue_present and queue_nodes:
-              matched_nodes = []
-              for node in queue_nodes:
-                  if not isinstance(node, dict):
-                      fail("Malformed GraphQL mergeQueue entry node")
-                  pos = node.get("position")
-                  if not isinstance(pos, int) or isinstance(pos, bool) or pos < 1:
-                      fail(f"Invalid mergeQueue entry position: {pos!r}")
-                  hc = node.get("headCommit")
-                  if isinstance(hc, dict) and hc.get("oid") == commit_sha:
-                      matched_nodes.append(node)
+          matched_nodes = []
+          for node in queue_nodes:
+              if not isinstance(node, dict):
+                  fail("Malformed GraphQL mergeQueue entry node")
+              pos = node.get("position")
+              if not isinstance(pos, int) or isinstance(pos, bool) or pos < 1:
+                  fail(f"Invalid mergeQueue entry position: {pos!r}")
+              hc = node.get("headCommit")
+              if isinstance(hc, dict) and hc.get("oid") == commit_sha:
+                  matched_nodes.append(node)
 
-              if not matched_nodes:
-                  fail(
-                      f"GITHUB_SHA {commit_sha[:12]} not found in active mergeQueue entries "
-                      f"(count={len(queue_nodes)})"
-                  )
-              if len(matched_nodes) > 1:
-                  fail(f"Multiple mergeQueue entries matched GITHUB_SHA {commit_sha[:12]}")
-
-              matched = matched_nodes[0]
-              my_pos = matched["position"]
-
-              by_head = {}
-              for node in queue_nodes:
-                  if node["position"] > my_pos:
-                      continue
-                  hc = node.get("headCommit")
-                  if hc is None:
-                      continue
-                  if not isinstance(hc, dict):
-                      fail(f"Malformed headCommit on mergeQueue entry at position {node['position']}")
-                  head_oid = hc.get("oid")
-                  if not head_oid:
-                      continue
-                  if not isinstance(head_oid, str):
-                      fail(f"Invalid headCommit.oid on mergeQueue entry at position {node['position']}")
-                  if head_oid in by_head:
-                      fail(f"Duplicate headCommit.oid {head_oid[:12]} in mergeQueue entries")
-                  by_head[head_oid] = node
-
-              chain = []
-              visited = set()
-              cur = matched
-              while True:
-                  cur_head = (cur.get("headCommit") or {}).get("oid")
-                  if not isinstance(cur_head, str) or not cur_head:
-                      fail(f"mergeQueue entry at position {cur['position']} missing headCommit.oid")
-                  visited.add(cur_head)
-                  chain.append(cur)
-
-                  bc = cur.get("baseCommit")
-                  base_oid = bc.get("oid") if isinstance(bc, dict) else None
-                  if not isinstance(base_oid, str) or len(base_oid) < 7:
-                      fail(f"mergeQueue entry at position {cur['position']} missing valid baseCommit.oid")
-
-                  if mg_base_sha and base_oid == mg_base_sha:
-                      break
-                  if base_oid in by_head:
-                      if base_oid in visited:
-                          fail(f"Cycle detected in mergeQueue baseCommit chain at {base_oid[:12]}")
-                      cur = by_head[base_oid]
-                  else:
-                      break
-
-              oldest = chain[-1]
-              oldest_base_oid = (oldest.get("baseCommit") or {}).get("oid")
-              if mg_base_sha and oldest_base_oid != mg_base_sha:
-                  fail(
-                      f"mergeQueue chain for {commit_sha[:12]} did not terminate at "
-                      f"MG_BASE_SHA {mg_base_sha[:12]} (oldest baseCommit={str(oldest_base_oid)[:12]})"
-                  )
-
-              batch_nodes = list(reversed(chain))
-              if not batch_nodes:
-                  fail("Selected mergeQueue batch is empty")
-
-              seen = set()
-              for node in batch_nodes:
-                  pr = node.get("pullRequest")
-                  if not isinstance(pr, dict):
-                      fail(f"mergeQueue entry at position {node['position']} missing pullRequest")
-                  pr_num = pr.get("number")
-                  head_sha = pr.get("headRefOid")
-                  if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
-                      fail(f"mergeQueue entry at position {node['position']} has invalid PR number: {pr_num!r}")
-                  if not isinstance(head_sha, str) or len(head_sha) < 7:
-                      fail(f"PR #{pr_num} in mergeQueue has invalid headRefOid: {head_sha!r}")
-                  key = (pr_num, head_sha)
-                  if key not in seen:
-                      seen.add(key)
-                      selected_prs.append(key)
-
-              selected_nums = {num for num, _ in selected_prs}
-              if ref_pr_num is not None and ref_pr_num not in selected_nums:
-                  fail(
-                      f"GITHUB_REF PR #{ref_pr_num} is not in traced mergeQueue chain "
-                      f"{sorted(selected_nums)} for {commit_sha[:12]}"
-                  )
-          else:
-              if ref_pr_num is None:
-                  fail(
-                      f"GraphQL mergeQueue returned null/empty and GITHUB_REF '{git_ref}' "
-                      "does not match refs/heads/gh-readonly-queue/main/pr-<N>-..."
-                  )
-              pr_url = (
-                  f"{api_base}/repos/{urllib.parse.quote(owner, safe='')}/"
-                  f"{urllib.parse.quote(repo, safe='')}/pulls/{ref_pr_num}"
+          if not matched_nodes:
+              fail(
+                  f"GITHUB_SHA {commit_sha[:12]} not found in active mergeQueue entries "
+                  f"(count={len(queue_nodes)})"
               )
-              pr_doc, _ = http_json(pr_url)
-              if not isinstance(pr_doc, dict):
-                  fail(f"REST PR #{ref_pr_num} response is not a JSON object")
-              head_sha = (pr_doc.get("head") or {}).get("sha")
+          if len(matched_nodes) > 1:
+              fail(f"Multiple mergeQueue entries matched GITHUB_SHA {commit_sha[:12]}")
+
+          matched = matched_nodes[0]
+          my_pos = matched["position"]
+
+          by_head = {}
+          for node in queue_nodes:
+              if node["position"] > my_pos:
+                  continue
+              hc = node.get("headCommit")
+              if hc is None:
+                  continue
+              if not isinstance(hc, dict):
+                  fail(f"Malformed headCommit on mergeQueue entry at position {node['position']}")
+              head_oid = hc.get("oid")
+              if not head_oid:
+                  continue
+              if not isinstance(head_oid, str):
+                  fail(f"Invalid headCommit.oid on mergeQueue entry at position {node['position']}")
+              if head_oid in by_head:
+                  fail(f"Duplicate headCommit.oid {head_oid[:12]} in mergeQueue entries")
+              by_head[head_oid] = node
+
+          chain = []
+          visited = set()
+          cur = matched
+          while True:
+              cur_head = (cur.get("headCommit") or {}).get("oid")
+              if not isinstance(cur_head, str) or not cur_head:
+                  fail(f"mergeQueue entry at position {cur['position']} missing headCommit.oid")
+              visited.add(cur_head)
+              chain.append(cur)
+
+              bc = cur.get("baseCommit")
+              base_oid = bc.get("oid") if isinstance(bc, dict) else None
+              if not isinstance(base_oid, str) or len(base_oid) < 7:
+                  fail(f"mergeQueue entry at position {cur['position']} missing valid baseCommit.oid")
+
+              if mg_base_sha and base_oid == mg_base_sha:
+                  break
+              if base_oid in by_head:
+                  if base_oid in visited:
+                      fail(f"Cycle detected in mergeQueue baseCommit chain at {base_oid[:12]}")
+                  cur = by_head[base_oid]
+              else:
+                  break
+
+          oldest = chain[-1]
+          oldest_base_oid = (oldest.get("baseCommit") or {}).get("oid")
+          if mg_base_sha and oldest_base_oid != mg_base_sha:
+              fail(
+                  f"mergeQueue chain for {commit_sha[:12]} did not terminate at "
+                  f"MG_BASE_SHA {mg_base_sha[:12]} (oldest baseCommit={str(oldest_base_oid)[:12]})"
+              )
+
+          batch_nodes = list(reversed(chain))
+          if not batch_nodes:
+              fail("Selected mergeQueue batch is empty")
+
+          seen = set()
+          for node in batch_nodes:
+              pr = node.get("pullRequest")
+              if not isinstance(pr, dict):
+                  fail(f"mergeQueue entry at position {node['position']} missing pullRequest")
+              pr_num = pr.get("number")
+              head_sha = pr.get("headRefOid")
+              if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
+                  fail(f"mergeQueue entry at position {node['position']} has invalid PR number: {pr_num!r}")
               if not isinstance(head_sha, str) or len(head_sha) < 7:
-                  fail(f"REST PR #{ref_pr_num} missing valid head.sha: {head_sha!r}")
-              print(
-                  f"[gate/merge] INFO: GraphQL mergeQueue returned null/empty; "
-                  f"falling back to PR #{ref_pr_num} ({head_sha[:12]}) parsed from GITHUB_REF"
+                  fail(f"PR #{pr_num} in mergeQueue has invalid headRefOid: {head_sha!r}")
+              key = (pr_num, head_sha)
+              if key not in seen:
+                  seen.add(key)
+                  selected_prs.append(key)
+
+          selected_nums = {num for num, _ in selected_prs}
+          if ref_pr_num is not None and ref_pr_num not in selected_nums:
+              fail(
+                  f"GITHUB_REF PR #{ref_pr_num} is not in traced mergeQueue chain "
+                  f"{sorted(selected_nums)} for {commit_sha[:12]}"
               )
-              selected_prs.append((ref_pr_num, head_sha))
 
           if not selected_prs:
               fail("No queued PRs resolved for merge_group verification")
