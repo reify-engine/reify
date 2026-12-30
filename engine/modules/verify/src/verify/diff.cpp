@@ -401,6 +401,11 @@ ForkSnapshotData loadForkSnapshotFile(const std::string& path) {
         throw std::runtime_error(std::string("Invalid snapshot container (") +
                                  ae::core::saveParseErrorCode(pr.error) + "): " + pr.message);
     }
+    if (pr.data.host_checkpoint_binding_hash != 0ULL) {
+        throw std::runtime_error(
+            "CHECKPOINT_REQUIRED: snapshot '" + path +
+            "' is bound to a companion host checkpoint (.hostcp); standalone LSS2 loading would drop queued paused commands");
+    }
     ForkSnapshotData out{};
     out.container_kind    = (pr.data.container_format == ae::core::SaveContainerFormat::Lss2) ? "LSS2" : "LSS1";
     out.game_identity     = pr.data.game_identity;
@@ -411,6 +416,7 @@ ForkSnapshotData loadForkSnapshotFile(const std::string& path) {
     out.state_hash_64     = pr.data.state_hash_64;
     out.config_xxh3_64    = pr.data.config_xxh3_64;
     out.data_pack_xxh3_64 = pr.data.data_pack_xxh3_64;
+    out.exec_state        = pr.data.exec_state;
     out.payload           = pr.data.payload;
     return out;
 }
@@ -1275,6 +1281,33 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                 AeAudioEventV3 aud_buf[AE_ABI_MAX_AUDIO_EVENTS]{};
                 AeHostSpeedV3 cur_speed = b_speed;
                 out.paused = (cur_speed.speed_num == 0u);
+                bool finished = (snap.exec_state == AE_EXEC_FINISHED);
+
+                auto checkNoInputsAfterFinish = [&](uint32_t from_w, uint64_t fin_tick) {
+                    if (!has_t) return;
+                    auto isExecutable = [](const AeInputEventV3& ev) -> bool {
+                        return !(ev.source == ae::core::kTapeSourceHostControl &&
+                                 ev.action == ae::core::kTapeHostActionSpeed);
+                    };
+                    for (uint32_t w2 = from_w; w2 < win_ticks; ++w2) {
+                        for (const auto& ev : b_buckets[w2]) {
+                            if (isExecutable(ev)) {
+                                throw std::runtime_error(
+                                    "INPUT_AFTER_FINISH: fork-diff executable input at tick " +
+                                    std::to_string(start_tick + w2) +
+                                    " after AE_EXEC_FINISHED at tick " + std::to_string(fin_tick));
+                            }
+                        }
+                    }
+                    for (const auto& ev : b_trailing) {
+                        if (isExecutable(ev)) {
+                            throw std::runtime_error(
+                                "INPUT_AFTER_FINISH: fork-diff executable input at trailing tick " +
+                                std::to_string(start_tick + win_ticks) +
+                                " after AE_EXEC_FINISHED at tick " + std::to_string(fin_tick));
+                        }
+                    }
+                };
 
                 struct QueuedPausedEv {
                     AeInputEventV3       ev{};
@@ -1360,7 +1393,10 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                             out.snapshot_rig_snap = captureRigPoseSnapshot(b_rig, state.data(), prev.data(), 1.0);
                         }
                     }
-                    for (uint32_t w = 0; w < win_ticks; ++w) {
+                    if (finished) {
+                        checkNoInputsAfterFinish(0u, start_tick);
+                    }
+                    for (uint32_t w = 0; !finished && w < win_ticks; ++w) {
                         const uint64_t abs_t = start_tick + w;
                         std::memcpy(prev.data(), state.data(), plugin.stateBytes());
 
@@ -1500,10 +1536,16 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                             }
                             pcm_sha.update(tr.pcm.data(), tr.pcm.size() * sizeof(float));
                         }
+
+                        if (tr.summary.exec_state == AE_EXEC_FINISHED) {
+                            finished = true;
+                            checkNoInputsAfterFinish(w + 1u, tr.summary.tick);
+                            break;
+                        }
                     }
 
                     // Trailing boundary host controls and paused commands at tick == start_tick + win_ticks
-                    if (has_t && !b_trailing.empty()) {
+                    if (!finished && !out.paused && has_t && !b_trailing.empty()) {
                         for (const auto& ev : b_trailing) {
                             dispatchPausedOrControl(ev, out.trailing_cmds, nullptr);
                         }

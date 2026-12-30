@@ -446,6 +446,40 @@ bool validateSaveMetadataForPlugin(const PluginV3& plugin,
     return true;
 }
 
+void captureSaveBytesForPlugin(const AeGameV3* api,
+                               size_t stateBytes,
+                               const void* statePtr,
+                               std::vector<uint8_t>& outBytes) {
+    if (!api || !api->save_state || !statePtr) {
+        throw SessionError("SAVE_FAILED", "Plugin save_state callback is null");
+    }
+    constexpr uint32_t kMaxSaveBytes = 256u * 1024u * 1024u;
+    uint32_t cap = std::max<uint32_t>(static_cast<uint32_t>(stateBytes) * 2u, 4096u);
+    uint32_t probeLen = 0u;
+    if (api->save_state(statePtr, nullptr, 0u, &probeLen) == AE_V3_OK && probeLen > cap) {
+        if (probeLen > kMaxSaveBytes) {
+            throw SessionError("SAVE_FAILED", "Plugin save_state probe length exceeds safety bound");
+        }
+        cap = probeLen;
+    }
+    outBytes.resize(cap);
+    uint32_t outLen = 0u;
+    int rc = api->save_state(statePtr, outBytes.data(), cap, &outLen);
+    if (rc == AE_V3_ERR_BUFFER_TOO_SMALL && outLen > cap) {
+        if (outLen > kMaxSaveBytes) {
+            throw SessionError("SAVE_FAILED", "Plugin save_state required length exceeds safety bound");
+        }
+        cap = outLen;
+        outBytes.resize(cap);
+        outLen = 0u;
+        rc = api->save_state(statePtr, outBytes.data(), cap, &outLen);
+    }
+    if (rc != AE_V3_OK || outLen > cap) {
+        throw SessionError("SAVE_FAILED", "Plugin save_state failed rc=" + std::to_string(rc));
+    }
+    outBytes.resize(outLen);
+}
+
 uint64_t computeCanonicalStateHash(const AeGameV3* api,
                                    const void* statePtr,
                                    const std::vector<uint8_t>& savedBytes,
@@ -669,25 +703,30 @@ std::vector<PendingPausedCommandV3> StepperV3::pendingPausedCommands() const {
 }
 
 void StepperV3::clearPendingPaused() noexcept {
-    pausedQueue_.clear();
-    if (!isOpen_) {
-        openDrainedPaused_.clear();
+    bool doneHeadless = false;
+    if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> ig(inPlaceMu_);
+        if (!snapshotConsumerActive_.load(std::memory_order_relaxed)) {
+            pausedQueue_.clear();
+            if (!isOpen_) {
+                openDrainedPaused_.clear();
+            }
+            pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
+            doneHeadless = true;
+        }
     }
-    pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
-    if (snapshotConsumerActive_.load(std::memory_order_acquire)) {
+    if (!doneHeadless) {
+        pausedQueue_.clear();
+        if (!isOpen_) {
+            openDrainedPaused_.clear();
+        }
         publishCommittedSnapshot();
+        pendingPausedAtomic_.store(openDrainedPaused_.size(), std::memory_order_release);
     }
 }
 
 void StepperV3::captureSaveBytes(const void* statePtr, std::vector<uint8_t>& outBytes) const {
-    const uint32_t cap = std::max<uint32_t>(static_cast<uint32_t>(stateBytes_) * 2u, 4096u);
-    outBytes.resize(cap);
-    uint32_t outLen = 0u;
-    const int rc = plugin_->api()->save_state(statePtr, outBytes.data(), cap, &outLen);
-    if (rc != AE_V3_OK || outLen > cap) {
-        throw SessionError("SAVE_FAILED", "Plugin save_state failed rc=" + std::to_string(rc));
-    }
-    outBytes.resize(outLen);
+    captureSaveBytesForPlugin(plugin_->api(), stateBytes_, statePtr, outBytes);
 }
 
 bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
@@ -734,7 +773,20 @@ bool StepperV3::applyPausedCommand(const AeInputEventV3& ev,
         if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> ig(inPlaceMu_);
             if (!snapshotConsumerActive_.load(std::memory_order_relaxed)) {
-                applyTo(baseSlot_->data);
+                // Capture preimage before mutating baseSlot_ so a save_state failure rolls back
+                // identically to the copy-on-write snapshot-observed path.
+                std::vector<uint8_t> preimage(stateBytes_);
+                std::memcpy(preimage.data(), baseSlot_->data, stateBytes_);
+                const AeStepSummaryV3 prevCommittedSummary = committedSummary_;
+                const AeStepSummaryV3 prevOpenSummary      = openSummary_;
+                try {
+                    applyTo(baseSlot_->data);
+                } catch (...) {
+                    std::memcpy(baseSlot_->data, preimage.data(), stateBytes_);
+                    committedSummary_ = prevCommittedSummary;
+                    openSummary_      = prevOpenSummary;
+                    throw;
+                }
                 prevSlot_      = baseSlot_;
                 prevIsRebased_ = true;
                 commitWallNs_  = nowNs();
@@ -1031,8 +1083,44 @@ const AeStepSummaryV3& StepperV3::amend(const std::vector<AeInputEventV3>& moreE
         nextEvents.push_back(ev);
     }
 
-    // Re-execute on staged vectors first so openEvents_/openPayload_/openRevision_ remain intact on failure.
-    runStepIntoLive(openDrainedPaused_, nextEvents, nextPayload, hostSpeed);
+    // Re-execute on staged vectors first so openEvents_/openPayload_/pausedQueue_/openDrainedPaused_
+    // remain intact on failure across all speed transitions (0/1->1/1, 1/1->0/1, 1/1->1/1, 0/1->0/1).
+    static const std::vector<QueuedPaused> kEmptyDrained;
+    std::vector<QueuedPaused> combinedDrained;
+    const std::vector<QueuedPaused>* stagedDrained = &kEmptyDrained;
+    if (hostSpeed.speed_num > 0u) {
+        if (pausedQueue_.empty()) {
+            stagedDrained = &openDrainedPaused_;
+        } else if (openDrainedPaused_.empty()) {
+            stagedDrained = &pausedQueue_;
+        } else {
+            combinedDrained.reserve(openDrainedPaused_.size() + pausedQueue_.size());
+            combinedDrained.insert(combinedDrained.end(), openDrainedPaused_.begin(), openDrainedPaused_.end());
+            combinedDrained.insert(combinedDrained.end(), pausedQueue_.begin(), pausedQueue_.end());
+            stagedDrained = &combinedDrained;
+        }
+    }
+
+    runStepIntoLive(*stagedDrained, nextEvents, nextPayload, hostSpeed);
+    if (hostSpeed.speed_num > 0u) {
+        if (!pausedQueue_.empty()) {
+            if (openDrainedPaused_.empty()) {
+                openDrainedPaused_.swap(pausedQueue_);
+            } else {
+                openDrainedPaused_.insert(openDrainedPaused_.end(),
+                                          std::make_move_iterator(pausedQueue_.begin()),
+                                          std::make_move_iterator(pausedQueue_.end()));
+                pausedQueue_.clear();
+            }
+        }
+    } else if (!openDrainedPaused_.empty()) {
+        openDrainedPaused_.insert(openDrainedPaused_.end(),
+                                  std::make_move_iterator(pausedQueue_.begin()),
+                                  std::make_move_iterator(pausedQueue_.end()));
+        pausedQueue_.swap(openDrainedPaused_);
+        openDrainedPaused_.clear();
+    }
+    pendingPausedAtomic_.store(pausedQueue_.size() + openDrainedPaused_.size(), std::memory_order_release);
     openEvents_  = std::move(nextEvents);
     openPayload_ = std::move(nextPayload);
     ++openRevision_;
@@ -1054,12 +1142,15 @@ void StepperV3::commitInto(CommittedStepV3& out) {
     openEvents_.clear();
     openPayload_.clear();
     openCmdResults_.clear();
-    openDrainedPaused_.clear();
-    pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
 
     // Zero-copy pointer rotation: prevSlot_ <- baseSlot_ <- liveSlot_ (0 bytes memcpy!).
-    // Publish snapshot AFTER clearing openDrainedPaused_ and updating pendingPausedAtomic_ so
-    // snapshot->pending_paused_count always matches live queue state.
+    // Linearizability guarantee for concurrent saveFromSnapshot():
+    //   - Headless: update baseSlot_, clear openDrainedPaused_, and lower pendingPausedAtomic_
+    //     all inside inPlaceMu_ so a racing first acquireCommittedSnapshot() never observes
+    //     {old baseSlot_, pending == 0}.
+    //   - Observed: clear openDrainedPaused_, publish new snapshot with post-step pending count,
+    //     and ONLY THEN lower pendingPausedAtomic_ so saveFromSnapshot() never observes
+    //     {old snapshot, pending == 0}.
     bool rotatedHeadless = false;
     if (!snapshotConsumerActive_.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> ig(inPlaceMu_);
@@ -1070,6 +1161,8 @@ void StepperV3::commitInto(CommittedStepV3& out) {
             committedSummary_ = finalSummary;
             ++committedTicks_;
             commitWallNs_     = nowNs();
+            openDrainedPaused_.clear();
+            pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
             snapshotGeneration_.fetch_add(1u, std::memory_order_release);
             rotatedHeadless = true;
         }
@@ -1081,7 +1174,9 @@ void StepperV3::commitInto(CommittedStepV3& out) {
         committedSummary_ = finalSummary;
         ++committedTicks_;
         commitWallNs_     = nowNs();
+        openDrainedPaused_.clear();
         publishCommittedSnapshot();
+        pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
     }
 }
 
@@ -1227,9 +1322,11 @@ void StepperV3::stepCommittedInto(const std::vector<AeInputEventV3>& events,
     openCmdResults_.clear();
     if (hostSpeed.speed_num > 0u) {
         pausedQueue_.clear();
-        pendingPausedAtomic_.store(0u, std::memory_order_release);
     }
     publishCommittedSnapshot();
+    if (hostSpeed.speed_num > 0u) {
+        pendingPausedAtomic_.store(0u, std::memory_order_release);
+    }
 }
 
 CommittedStepV3 StepperV3::stepCommitted(const std::vector<AeInputEventV3>& events,
@@ -1304,14 +1401,7 @@ SaveV3 StepperV3::saveFromSnapshot() const {
     s.elapsed_ms        = snap->elapsed_ms;
     s.state_hash_64     = snap->state_hash_64;
     s.exec_state        = snap->exec_state;
-    const uint32_t cap  = std::max<uint32_t>(static_cast<uint32_t>(snap->state_bytes) * 2u, 4096u);
-    s.payload.resize(cap);
-    uint32_t outLen = 0u;
-    const int rc = snapPlugin.api()->save_state(snap->curr_state, s.payload.data(), cap, &outLen);
-    if (rc != AE_V3_OK || outLen > cap) {
-        throw SessionError("SAVE_FAILED", "Plugin save_state failed rc=" + std::to_string(rc));
-    }
-    s.payload.resize(outLen);
+    captureSaveBytesForPlugin(snapPlugin.api(), snap->state_bytes, snap->curr_state, s.payload);
     s.payload_xxh3_64   = s.payload.empty()
         ? ae::core::xxh3_64("", 0, ae::core::kSaveLss2PayloadSeed)
         : ae::core::xxh3_64(s.payload.data(), s.payload.size(), ae::core::kSaveLss2PayloadSeed);
@@ -1479,7 +1569,6 @@ SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
                 pausedQueue_.push_back(std::move(q));
             }
         }
-        pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
         prevIsRebased_ = true;
         commitWallNs_  = nowNs();
         poisonReason_.clear();
@@ -1494,6 +1583,7 @@ SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
             prevSlot_ = stagingSlot;
             liveSlot_.reset();
             applyMeta();
+            pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
             snapshotGeneration_.fetch_add(1u, std::memory_order_release);
             swappedHeadless = true;
         }
@@ -1503,7 +1593,13 @@ SaveLoadResult StepperV3::loadSaveAtomicImpl(const uint8_t* rawBytes,
         prevSlot_ = stagingSlot;
         liveSlot_.reset();
         applyMeta();
-        publishCommittedSnapshot();
+        if (!pausedQueue_.empty()) {
+            pendingPausedAtomic_.store(pausedQueue_.size(), std::memory_order_release);
+            publishCommittedSnapshot();
+        } else {
+            publishCommittedSnapshot();
+            pendingPausedAtomic_.store(0u, std::memory_order_release);
+        }
     }
 
     res.ok               = true;
@@ -1693,16 +1789,14 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
         }
         candidate->initialized = true;
 
-        const uint32_t newCap = std::max<uint32_t>(static_cast<uint32_t>(stateBytes_) * 2u, 4096u);
-        std::vector<uint8_t> postSnap(newCap);
-        uint32_t postLen = 0u;
-        const int src = newApi->save_state(candidate->data, postSnap.data(), newCap, &postLen);
-        if (src != AE_V3_OK || postLen > newCap) {
+        std::vector<uint8_t> postSnap;
+        try {
+            captureSaveBytesForPlugin(newApi, stateBytes_, candidate->data, postSnap);
+        } catch (const std::exception& e) {
             res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
             return failReload("SAVE_FAILED",
-                              "Hot-reload post-hook save_state failed rc=" + std::to_string(src));
+                              std::string("Hot-reload post-hook save_state failed: ") + e.what());
         }
-        postSnap.resize(postLen);
         const uint64_t nextHash = computeCanonicalStateHash(newApi, candidate->data, postSnap, 0ULL);
 
         // Atomic commit: old slots retain their immutable oldPlugin until the last snapshot reader releases them.
@@ -1771,15 +1865,14 @@ HotReloadResultV3 StepperV3::hotReload(const std::string& newLibraryPath) {
             return failReload("MIGRATION_FAILED", "Hot-reload load_or_migrate failed rc=" + std::to_string(lrc));
         }
         // Recompute canonical state hash from the shadow state before committing atomically.
-        const uint32_t newCap = std::max<uint32_t>(static_cast<uint32_t>(newBytes) * 2u, 4096u);
-        std::vector<uint8_t> migratedSnap(newCap);
-        uint32_t migratedLen = 0u;
-        const int mrc = newApi->save_state(shadow->data, migratedSnap.data(), newCap, &migratedLen);
-        if (mrc != AE_V3_OK || migratedLen > newCap) {
+        std::vector<uint8_t> migratedSnap;
+        try {
+            captureSaveBytesForPlugin(newApi, newBytes, shadow->data, migratedSnap);
+        } catch (const std::exception& e) {
             res.state_handoff_ms = std::chrono::duration<double, std::milli>(Clock::now() - tHand0).count();
-            return failReload("SAVE_FAILED", "Hot-reload post-migration save_state failed rc=" + std::to_string(mrc));
+            return failReload("SAVE_FAILED",
+                              std::string("Hot-reload post-migration save_state failed: ") + e.what());
         }
-        migratedSnap.resize(migratedLen);
         const bool schemaMigrated = (newApi->state_schema_version != res.old_schema_version);
         const uint64_t nextHash = computeCanonicalStateHash(newApi, shadow->data, migratedSnap, 0ULL);
 

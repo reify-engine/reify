@@ -746,6 +746,13 @@ int opVerifyBundle(const WorkerArgs& args) {
         sm_out["verify_ticks"] = static_cast<int64_t>(verify_ticks);
 
         ae::core::SaveParseResult leg_pr = ae::core::parseSaveContainer(legacy_raw.data(), legacy_raw.size(), "legacy_save");
+        if (leg_pr.ok() && leg_pr.data.host_checkpoint_binding_hash != 0ULL) {
+            leg_pr.error   = ae::core::SaveParseError::UnsupportedFormat;
+            leg_pr.message = "CHECKPOINT_REQUIRED: companion .hostcp required for bound save";
+        } else if (leg_pr.ok() && leg_pr.data.exec_state == AE_EXEC_FINISHED) {
+            leg_pr.error   = ae::core::SaveParseError::UnsupportedFormat;
+            leg_pr.message = "INPUT_AFTER_FINISH: cannot verify post-migrate ticks from a finished save";
+        }
         sm_out["legacy_parse_ok"] = leg_pr.ok();
         if (!leg_pr.ok()) {
             sm_out["legacy_parse_error"] = leg_pr.message;
@@ -792,6 +799,13 @@ int opVerifyBundle(const WorkerArgs& args) {
         bool ref_dp_match  = false;
         if (has_ref) {
             ref_pr = ae::core::parseSaveContainer(ref_raw.data(), ref_raw.size(), "reference_save");
+            if (ref_pr.ok() && ref_pr.data.host_checkpoint_binding_hash != 0ULL) {
+                ref_pr.error   = ae::core::SaveParseError::UnsupportedFormat;
+                ref_pr.message = "CHECKPOINT_REQUIRED: companion .hostcp required for reference save";
+            } else if (ref_pr.ok() && ref_pr.data.exec_state == AE_EXEC_FINISHED) {
+                ref_pr.error   = ae::core::SaveParseError::UnsupportedFormat;
+                ref_pr.message = "INPUT_AFTER_FINISH: reference save is already finished";
+            }
             ref_gid_match = ref_pr.ok() && checkSaveGameIdCompat(ref_pr.data);
             ref_cfg_match = ref_pr.ok() && (ref_pr.data.config_xxh3_64 == cfg_xxh3);
             ref_dp_match  = ref_pr.ok() && (ref_pr.data.data_pack_xxh3_64 == dp_xxh3);
@@ -913,7 +927,7 @@ int opVerifyBundle(const WorkerArgs& args) {
                 auto attemptLoadRaw = [&](const std::vector<uint8_t>& candidate, const char* case_name,
                                           bool& out_rejected, uint64_t& out_mutated) {
                     ae::core::SaveParseResult pr = ae::core::parseSaveContainer(candidate.data(), candidate.size(), case_name);
-                    if (!pr.ok()) {
+                    if (!pr.ok() || pr.data.host_checkpoint_binding_hash != 0ULL) {
                         out_rejected = true;
                     } else if (pr.data.schema_version > cur_schema) {
                         out_rejected = true;

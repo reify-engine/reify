@@ -116,18 +116,18 @@ LIBM_FUNC_SET = set(ALL_LIBM_FUNCS)
 
 FORBIDDEN_LIBM_CALL_RE = re.compile(
     r'(?:'
-    r'(?<![.\w>])::\s*std\s*::\s*'
-    r'|(?<![.\w>])(?<!::)std\s*::\s*'
-    r'|(?<![.\w>])::\s*'
-    r'|(?<![.\w>])(?<!::)'
+    r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
+    r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
+    r'|(?<!->)(?<![.\w])::\s*'
+    r'|(?<!->)(?<![.\w])(?<!::)'
     r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b(?:\s*\))*\s*\(',
     re.MULTILINE,
 )
 FORBIDDEN_LIBM_REF_RE = re.compile(
     r'(?:'
-    r'(?<![.\w>])::\s*std\s*::\s*'
-    r'|(?<![.\w>])(?<!::)std\s*::\s*'
-    r'|(?<![.\w>])::\s*'
+    r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
+    r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
+    r'|(?<!->)(?<![.\w])::\s*'
     r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b',
     re.MULTILINE,
 )

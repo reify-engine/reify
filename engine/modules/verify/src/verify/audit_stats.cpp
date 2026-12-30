@@ -435,6 +435,10 @@ AuditSampleVerdict evaluateAuditSample(const GamePlugin& baseline_plugin,
                 dec.data.seed != sample.seed ||
                 dec.data.tick != sample.save_expected_tick) {
                 v.triggered_rules.push_back("G_SAVE_MIGRATE.corrupt_container");
+            } else if (dec.data.host_checkpoint_binding_hash != 0ULL) {
+                v.triggered_rules.push_back("G_SAVE_MIGRATE.checkpoint_required");
+            } else if (dec.data.exec_state == AE_EXEC_FINISHED) {
+                v.triggered_rules.push_back("G_SAVE_MIGRATE.save_already_finished");
             } else {
                 AlignedStateBuffer mig_state(candidate_plugin.stateBytes(), candidate_plugin.stateAlign());
                 if (candidate_plugin.createV3(

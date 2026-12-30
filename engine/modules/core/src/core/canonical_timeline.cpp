@@ -137,6 +137,16 @@ CanonicalError hashSavedState(const AeGameV3* api, const void* statePtr, size_t 
     if (rc != AE_V3_OK || outLen > cap) {
         return CanonicalError::fail("SAVE_FAILED", "Plugin save_state failed rc=" + std::to_string(rc));
     }
+    if (api->extract_entities) {
+        const uint32_t entCap = std::max<uint32_t>(1u, api->max_entities);
+        std::vector<AeEntityObsRecord> recs(entCap);
+        AeEntityObsHeader hdr{};
+        if (api->extract_entities(statePtr, &hdr, recs.data(), entCap) == AE_V3_OK &&
+            hdr.state_hash_64 != 0ULL) {
+            outHash = hdr.state_hash_64;
+            return CanonicalError::success();
+        }
+    }
     outHash = (outLen == 0u) ? 0ULL : xxh3_64(buf.data(), outLen, 0ULL);
     return CanonicalError::success();
 }
