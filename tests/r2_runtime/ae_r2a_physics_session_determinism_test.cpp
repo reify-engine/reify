@@ -6,6 +6,7 @@
 //   4. StepperV3 repeated hotReload() zero-leak lifecycle & SessionV3 concurrent hotReload() thread safety
 //   5. StateSpaceExplorer worker scratch buffer destroy() hygiene
 
+#include "ae/core/le_codec.hpp"
 #include "ae/physics/physics_world.hpp"
 #include "ae/session/session.hpp"
 #include "ae/sim/state_explorer.hpp"
@@ -225,6 +226,537 @@ void testPhysicsSafetyAndContactSeparation() {
     }
 
     std::printf("[PASS] PhysicsWorld init() bounds, add_character() validation, remove_body() Separate\n");
+}
+
+// =============================================================================
+// 2D. Layer-A vs Layer-B Complete Isolation, Rollback Metadata, Separate Events,
+//     Legacy v4 Compatibility, and Fresh-Process Rollback Determinism
+// =============================================================================
+uint32_t decodeFirstLiveLayerAJoltId(const ae::physics::PhysicsSnapshot& snap) {
+    require(snap.bytes.size() >= 88u, "snapshot smaller than v4 header");
+    ae::core::LeReader hr(snap.bytes.data(), snap.bytes.size());
+    uint32_t magic = 0, ver = 0, la_cnt = 0, ch_cnt = 0, nav_inc = 0, nav_ag = 0;
+    uint64_t tick = 0, topo_hash = 0;
+    uint32_t jolt_len = 0, char_len = 0, nav_len = 0, topo_len = 0;
+    require(hr.read_u32(magic) && hr.read_u32(ver) && hr.read_u64(tick) &&
+            hr.read_u32(la_cnt) && hr.read_u32(ch_cnt) &&
+            hr.read_u32(nav_inc) && hr.read_u32(nav_ag) &&
+            hr.read_u64(topo_hash) &&
+            hr.read_u32(jolt_len) && hr.read_u32(char_len) &&
+            hr.read_u32(nav_len) && hr.read_u32(topo_len),
+            "failed reading v4 header");
+    require(ver == ae::physics::kPhysicsSnapVersion, "unexpected snapshot version");
+    require(topo_len <= snap.bytes.size() - 88u, "invalid topo_len");
+
+    ae::core::LeReader tr(snap.bytes.data() + snap.bytes.size() - topo_len, topo_len);
+    uint32_t next_gen = 0, next_jolt = 0;
+    require(tr.read_u32(next_gen) && tr.read_u32(next_jolt), "failed reading topo header");
+    auto skip_u32_vec = [&]() {
+        uint32_t n = 0;
+        require(tr.read_u32(n), "failed reading u32 count");
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t v = 0;
+            require(tr.read_u32(v), "failed skipping u32 vec");
+        }
+    };
+    auto skip_u8_vec = [&]() {
+        uint32_t n = 0;
+        require(tr.read_u32(n), "failed reading u8 count");
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t v = 0;
+            require(tr.read_u8(v), "failed skipping u8 vec");
+        }
+    };
+    skip_u32_vec(); // jolt_free_indices
+    skip_u8_vec();  // jolt_seq_numbers
+    skip_u32_vec(); // free_body_slots
+    skip_u32_vec(); // free_char_slots
+
+    uint32_t body_slots = 0;
+    require(tr.read_u32(body_slots), "failed reading body_slots");
+    for (uint32_t i = 0; i < body_slots; ++i) {
+        uint8_t alive = 0;
+        uint32_t gen = 0;
+        require(tr.read_u8(alive) && tr.read_u32(gen), "failed reading body slot header");
+        if (alive != 0u) {
+            uint32_t jolt_id_raw = 0;
+            require(tr.read_u32(jolt_id_raw), "failed reading jolt_id_raw");
+            return jolt_id_raw;
+        }
+    }
+    require(false, "no live Layer-A body found in snapshot");
+    return 0u;
+}
+
+void testPhysicsLayerABCompleteIsolation() {
+    using namespace ae::physics;
+
+    struct ScheduleOutcome {
+        BodyHandle floor{};
+        BodyHandle sphere{};
+        BodyHandle box{};
+        uint32_t   first_jolt_id = 0u;
+        uint64_t   layer_a_hash  = 0u;
+        uint64_t   topo_hash     = 0u;
+        uint64_t   contacts_hash = 0u;
+        std::vector<uint8_t> snap_bytes;
+    };
+
+    auto run_schedule = [&](int mode) -> ScheduleOutcome {
+        PhysicsWorld w;
+        require(w.init(), "Layer A/B schedule init failed");
+
+        auto spawn_visual = [&](float x) -> BodyHandle {
+            BodyHandle b = w.add_dynamic_box({x, 4.0f, 10.0f}, {0.5f, 0.5f, 0.5f}, 1.0f, /*visual_layer_b=*/true);
+            require(b.valid() && b.is_visual_layer_b(), "Layer-B handle must carry Layer-B domain flag");
+            uint16_t layer = 0u;
+            require(w.try_get_body_layer(b, layer) && layer == ObjectLayers::kVisualOnly,
+                    "Layer-B body must report kVisualOnly");
+            return b;
+        };
+
+        std::vector<BodyHandle> vis;
+        if (mode == 1) { // B -> A
+            vis.push_back(spawn_visual(10.0f));
+        } else if (mode == 2) { // B -> remove(B) -> A
+            BodyHandle b = spawn_visual(12.0f);
+            require(w.remove_body(b), "remove Layer-B before A failed");
+        }
+
+        const BodyHandle floor = w.add_static_box({0.0f, -0.5f, 0.0f}, {15.0f, 0.5f, 15.0f});
+        require(floor.valid() && !floor.is_visual_layer_b(), "Layer-A floor handle must not carry Layer-B flag");
+        if (mode == 3) { // query topology hash between A and B creation
+            (void)w.compute_topology_hash();
+            vis.push_back(spawn_visual(14.0f));
+        }
+
+        const BodyHandle sphere = w.add_dynamic_sphere({0.0f, 1.2f, 0.0f}, 0.5f, 2.0f, false);
+        const BodyHandle box    = w.add_dynamic_box({1.5f, 1.5f, 0.0f}, {0.4f, 0.4f, 0.4f}, 3.0f, false);
+        require(sphere.valid() && box.valid(), "Layer-A dynamic creation failed");
+        require(w.try_set_body_entity_material(sphere, 101u, 7u), "set Layer-A material failed");
+
+        if (mode == 4) { // A -> topology hash -> B -> queries/mutations on B -> remove B -> more B
+            (void)w.compute_topology_hash();
+            BodyHandle b1 = spawn_visual(16.0f);
+            BodyHandle b2 = w.add_dynamic_sphere({18.0f, 3.0f, 10.0f}, 0.4f, 1.5f, true);
+            require(b2.valid() && b2.is_visual_layer_b(), "Layer-B sphere creation failed");
+            require(w.try_set_body_linear_velocity(b1, {1.0f, 0.0f, 0.0f}), "set Layer-B vel failed");
+            require(w.try_set_body_entity_material(b1, 999u, 55u), "set Layer-B material failed");
+            require(!w.apply_impulse(b1, {10.0f, 0.0f, 0.0f}), "apply_impulse must reject Layer-B");
+            vis.push_back(b1);
+            vis.push_back(b2);
+        }
+
+        for (int t = 0; t < 20; ++t) {
+            if (mode == 4 && t == 5) {
+                require(w.remove_body(vis.front()), "mid-sim Layer-B remove failed");
+                vis.erase(vis.begin());
+                vis.push_back(spawn_visual(20.0f));
+            }
+            require(w.try_step(1.0f / 60.0f), "schedule step failed");
+        }
+
+        if (!vis.empty()) {
+            BodyTransform btr{};
+            require(w.try_get_body_transform(vis.back(), btr), "Layer-B transform query failed");
+            require(btr.pos.y < 4.0f, "Layer-B body must actively simulate under gravity");
+        }
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "schedule save_snapshot failed");
+
+        // Fresh-world snapshot restoration MUST succeed even after visual body & cached topology hash
+        PhysicsWorld fresh;
+        require(fresh.init(), "fresh world init failed");
+        require(fresh.restore_snapshot(snap, nullptr, true),
+                "restore_in_new_world_after_visual_body failed for mode " + std::to_string(mode));
+        require(fresh.compute_layer_a_hash() == w.compute_layer_a_hash(),
+                "fresh restored Layer-A hash mismatch for mode " + std::to_string(mode));
+
+        ScheduleOutcome out{};
+        out.floor         = floor;
+        out.sphere        = sphere;
+        out.box           = box;
+        out.first_jolt_id = decodeFirstLiveLayerAJoltId(snap);
+        out.layer_a_hash  = w.compute_layer_a_hash();
+        out.topo_hash     = w.compute_topology_hash();
+        out.contacts_hash = w.compute_contact_events_hash();
+        out.snap_bytes    = std::move(snap.bytes);
+        return out;
+    };
+
+    const ScheduleOutcome oracle = run_schedule(0);
+    for (int mode = 1; mode <= 4; ++mode) {
+        const ScheduleOutcome cur = run_schedule(mode);
+        require(cur.floor.index == oracle.floor.index && cur.floor.generation == oracle.floor.generation &&
+                cur.sphere.index == oracle.sphere.index && cur.sphere.generation == oracle.sphere.generation &&
+                cur.box.index == oracle.box.index && cur.box.generation == oracle.box.generation,
+                "Layer-B shifted Layer-A BodyHandles in mode " + std::to_string(mode));
+        require(cur.first_jolt_id == oracle.first_jolt_id,
+                "Layer-B perturbed Layer-A Jolt BodyID in mode " + std::to_string(mode));
+        require(cur.layer_a_hash == oracle.layer_a_hash,
+                "Layer-B altered compute_layer_a_hash() in mode " + std::to_string(mode));
+        require(cur.topo_hash == oracle.topo_hash,
+                "Layer-B altered compute_topology_hash() in mode " + std::to_string(mode));
+        require(cur.contacts_hash == oracle.contacts_hash,
+                "Layer-B altered contact events hash in mode " + std::to_string(mode));
+        require(cur.snap_bytes == oracle.snap_bytes,
+                "Layer-B altered serialized Layer-A snapshot bytes in mode " + std::to_string(mode));
+    }
+
+    // Layer-B capacity exhaustion must NEVER consume Layer-A capacity
+    {
+        PhysicsWorld w;
+        PhysicsWorldConfig cfg{};
+        cfg.max_bodies = 4u;
+        require(w.init(cfg), "small max_bodies init failed");
+
+        std::vector<BodyHandle> b_handles;
+        for (int i = 0; i < 4; ++i) {
+            BodyHandle b = w.add_dynamic_sphere({static_cast<float>(i) * 3.0f, 10.0f, 0.0f}, 0.5f, 1.0f, true);
+            require(b.valid() && b.is_visual_layer_b(), "Layer-B spawn within cap failed");
+            b_handles.push_back(b);
+        }
+        // 5th Layer-B hits Layer-B cap cleanly
+        require(!w.add_dynamic_sphere({20.0f, 10.0f, 0.0f}, 0.5f, 1.0f, true).valid(),
+                "Layer-B must respect its dedicated capacity cap");
+
+        // All 4 Layer-A bodies must STILL succeed with canonical handles 0/1..3/4!
+        for (uint32_t i = 0; i < 4u; ++i) {
+            BodyHandle a = w.add_dynamic_sphere({static_cast<float>(i) * 3.0f, 1.0f, 0.0f}, 0.5f, 1.0f, false);
+            require(a.valid() && !a.is_visual_layer_b(), "Layer-A body failed despite dedicated capacity");
+            require(a.index == i && a.generation == i + 1u, "Layer-A handle shifted under Layer-B exhaustion");
+        }
+        // 5th Layer-A hits Layer-A cap cleanly
+        require(!w.add_dynamic_sphere({20.0f, 1.0f, 0.0f}, 0.5f, 1.0f, false).valid(),
+                "Layer-A must respect its max_bodies cap");
+
+        // Removing a Layer-B frees a Layer-B slot with incremented generation and rejects stale handle
+        const BodyHandle old_b0 = b_handles[0];
+        require(w.remove_body(old_b0), "remove Layer-B slot 0 failed");
+        BodyTransform dummy{};
+        require(!w.try_get_body_transform(old_b0, dummy), "removed Layer-B handle must be rejected");
+        const BodyHandle new_b = w.add_dynamic_sphere({0.0f, 12.0f, 0.0f}, 0.5f, 1.0f, true);
+        require(new_b.valid() && new_b.index == old_b0.index && new_b.generation > old_b0.generation,
+                "reused Layer-B slot must increment generation monotonically");
+
+        // Cross-layer forged handles & zero-generation handles must be rejected cleanly
+        const BodyHandle forged_b_from_a{0u | kLayerBHandleFlag, 1u};
+        const BodyHandle forged_a_from_b{new_b.index & ~kLayerBHandleFlag, new_b.generation};
+        const BodyHandle zero_gen{0u, 0u};
+        const BodyHandle bad_sentinel{0xFFFFFFFFu, 1u};
+        const uint64_t ops_before = w.invalid_handle_op_count();
+        require(!w.try_get_body_transform(forged_b_from_a, dummy), "forged Layer-B handle must be rejected");
+        require(!w.try_get_body_transform(forged_a_from_b, dummy), "forged Layer-A handle must be rejected");
+        require(!w.try_get_body_transform(zero_gen, dummy), "zero-gen handle must be rejected");
+        require(!w.try_get_body_transform(bad_sentinel, dummy), "sentinel handle must be rejected");
+        require(!w.remove_body(forged_b_from_a), "remove_body must reject forged handle");
+        require(w.invalid_handle_op_count() == ops_before + 5u,
+                "invalid_handle_op_count did not track rejected forged/invalid handles");
+    }
+
+    std::printf("[PASS] Layer-A / Layer-B complete isolation (hash=0x%016llx, topo=0x%016llx)\n",
+                static_cast<unsigned long long>(oracle.layer_a_hash),
+                static_cast<unsigned long long>(oracle.topo_hash));
+}
+
+void testPhysicsSameTopologyRollbackMetadata() {
+    using namespace ae::physics;
+
+    PhysicsWorld w, fresh;
+    require(w.init() && fresh.init(), "metadata rollback init failed");
+    const BodyHandle floor  = w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f});
+    const BodyHandle sphere = w.add_dynamic_sphere({0.0f, 0.52f, 0.0f}, 0.5f, 2.0f, false);
+    require(floor.valid() && sphere.valid(), "metadata rollback body creation failed");
+    require(w.try_set_body_entity_material(floor, 10u, 3u), "set floor material failed");
+    require(w.try_set_body_entity_material(sphere, 1u, 7u), "set sphere material=7 failed");
+    require(w.try_step(1.0f / 60.0f), "metadata pre-save step failed");
+
+    PhysicsSnapshot snap{};
+    require(w.save_snapshot(snap), "metadata save_snapshot failed");
+
+    // Mutate material & entity on same topology
+    require(w.try_set_body_entity_material(sphere, 2u, 9u), "mutate sphere material=9 failed");
+    require(w.get_body_material(sphere) == 9u, "expected mutated material 9");
+    require(snap.topology_hash == w.compute_topology_hash(), "metadata mutation should remain same topology");
+
+    // 1. Strict same-topology fast path (allow_topology_rebuild = false)
+    require(w.restore_snapshot(snap, nullptr, false), "strict same-topology restore failed");
+    require(w.get_body_material(sphere) == 7u, "same-topology strict restore failed to restore material_id=7");
+    PhysicsSnapshot resaved{};
+    require(w.save_snapshot(resaved) && resaved.bytes == snap.bytes,
+            "resaved snapshot after same-topology restore must match original 0-bit");
+
+    // 2. Legacy backup restore path
+    require(w.try_set_body_entity_material(sphere, 3u, 11u), "second mutate material=11 failed");
+    require(w.restore_snapshot_legacy_backup(snap), "legacy backup restore failed");
+    require(w.get_body_material(sphere) == 7u, "legacy backup restore failed to restore material_id=7");
+
+    // 3. Fresh-world full-rebuild restore
+    require(fresh.restore_snapshot(snap, nullptr, true), "fresh-world restore failed");
+    require(fresh.get_body_material(sphere) == 7u, "fresh-world restore failed to restore material_id=7");
+
+    // 4. Subsequent contact events must carry restored entity_id=1, material_id=7 identically on both worlds
+    require(w.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f), "post-restore contact step failed");
+    require(!w.contact_events().empty(), "expected active contact events after restore step");
+    bool verified_mat = false;
+    for (const auto& ev : w.contact_events()) {
+        if (ev.body_a == sphere.index) {
+            require(ev.entity_a == 1u && ev.material_a == 7u, "contact event carried stale entity/material on body_a");
+            verified_mat = true;
+        } else if (ev.body_b == sphere.index) {
+            require(ev.entity_b == 1u && ev.material_b == 7u, "contact event carried stale entity/material on body_b");
+            verified_mat = true;
+        }
+    }
+    require(verified_mat, "expected contact event involving sphere");
+    require(w.compute_contact_events_hash() == fresh.compute_contact_events_hash(),
+            "same-topology vs fresh-world contact events hash diverged after material rollback");
+
+    std::printf("[PASS] Same-topology rollback metadata restoration (material=7, contacts=0x%016llx)\n",
+                static_cast<unsigned long long>(w.compute_contact_events_hash()));
+}
+
+void testPhysicsSeparateEventAfterRestore() {
+    using namespace ae::physics;
+
+    auto count_separate = [](const PhysicsWorld& world) -> int {
+        int n = 0;
+        for (const auto& ev : world.contact_events()) {
+            if (ev.kind == static_cast<uint8_t>(ContactKind::Separate)) ++n;
+        }
+        return n;
+    };
+
+    // Scenario A: Immediate remove_body() right after fresh-world restore AND after same-topology rollback
+    {
+        PhysicsWorld oracle, fresh, inplace;
+        require(oracle.init() && fresh.init() && inplace.init(), "separate test init failed");
+        require(oracle.add_static_box({0.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 3.0f}).valid(), "oracle floor failed");
+        const BodyHandle sphere = oracle.add_dynamic_sphere({0.0f, 0.97f, 0.0f}, 1.0f, 1.0f, false);
+        require(sphere.valid(), "oracle sphere failed");
+        require(oracle.try_set_body_entity_material(sphere, 42u, 7u), "set sphere metadata failed");
+        require(oracle.try_step(1.0f / 60.0f), "oracle contact step failed");
+        require(!oracle.contact_events().empty(), "expected contact at save tick");
+
+        PhysicsSnapshot snap{};
+        require(oracle.save_snapshot(snap), "separate save_snapshot failed");
+        require(fresh.restore_snapshot(snap, nullptr, true), "fresh restore failed");
+        require(inplace.restore_snapshot(snap, nullptr, true), "inplace initial restore failed");
+
+        // Advance inplace world so sphere separates cleanly (clearing active_contacts), then rollback same-topology!
+        require(inplace.try_set_body_linear_velocity(sphere, {0.0f, 15.0f, 0.0f}), "launch inplace sphere failed");
+        for (int t = 0; t < 10; ++t) {
+            require(inplace.try_step(1.0f / 60.0f), "inplace separation step failed");
+        }
+        require(inplace.restore_snapshot(snap, nullptr, false), "inplace same-topology rollback failed");
+
+        require(oracle.remove_body(sphere) && fresh.remove_body(sphere) && inplace.remove_body(sphere),
+                "remove_body after restore failed");
+        require(count_separate(oracle) == 1 && count_separate(fresh) == 1 && count_separate(inplace) == 1,
+                "separate_event_after_restore immediate Separate count mismatch");
+
+        require(oracle.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f) && inplace.try_step(1.0f / 60.0f),
+                "post-remove step failed");
+        require(count_separate(oracle) == 1 && count_separate(fresh) == 1 && count_separate(inplace) == 1,
+                "separate_event_after_restore next-tick Separate count mismatch");
+        require(oracle.compute_contact_events_hash() == fresh.compute_contact_events_hash() &&
+                oracle.compute_contact_events_hash() == inplace.compute_contact_events_hash(),
+                "separate_event_after_restore contact hash diverged");
+    }
+
+    // Scenario B: Natural separation on subsequent step after restore
+    {
+        PhysicsWorld oracle, fresh, inplace;
+        require(oracle.init() && fresh.init() && inplace.init(), "natural separate init failed");
+        require(oracle.add_static_box({0.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 3.0f}).valid(), "floor failed");
+        const BodyHandle sphere = oracle.add_dynamic_sphere({0.0f, 0.97f, 0.0f}, 1.0f, 1.0f, false);
+        require(sphere.valid() && oracle.try_set_body_entity_material(sphere, 77u, 5u), "sphere setup failed");
+        require(oracle.try_step(1.0f / 60.0f), "contact step failed");
+
+        PhysicsSnapshot snap{};
+        require(oracle.save_snapshot(snap), "save failed");
+        require(fresh.restore_snapshot(snap, nullptr, true), "fresh restore failed");
+        require(inplace.restore_snapshot(snap, nullptr, true), "inplace setup restore failed");
+        require(inplace.try_set_body_entity_material(sphere, 88u, 99u), "mutate inplace metadata failed");
+        require(inplace.restore_snapshot(snap, nullptr, false), "inplace rollback failed");
+
+        require(oracle.try_set_body_linear_velocity(sphere, {0.0f, 12.0f, 0.0f}) &&
+                fresh.try_set_body_linear_velocity(sphere, {0.0f, 12.0f, 0.0f}) &&
+                inplace.try_set_body_linear_velocity(sphere, {0.0f, 12.0f, 0.0f}),
+                "set upward velocity failed");
+        bool saw_sep = false;
+        for (int t = 0; t < 5; ++t) {
+            require(oracle.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f) && inplace.try_step(1.0f / 60.0f),
+                    "natural separation step failed");
+            require(oracle.compute_contact_events_hash() == fresh.compute_contact_events_hash() &&
+                    oracle.compute_contact_events_hash() == inplace.compute_contact_events_hash(),
+                    "natural separation contact hash diverged at step " + std::to_string(t));
+            if (count_separate(oracle) > 0) saw_sep = true;
+        }
+        require(saw_sep, "expected natural Separate contact event");
+    }
+
+    std::printf("[PASS] Separate contact event restoration after fresh and same-topology restore\n");
+}
+
+void testPhysicsLegacyV4SnapshotCompatibility() {
+    using namespace ae::physics;
+
+    PhysicsWorld w;
+    require(w.init(), "legacy v4 init failed");
+    require(w.add_static_box({0.0f, -1.0f, 0.0f}, {3.0f, 1.0f, 3.0f}).valid(), "floor failed");
+    const BodyHandle sphere = w.add_dynamic_sphere({0.0f, 0.97f, 0.0f}, 1.0f, 1.0f, false);
+    require(sphere.valid() && w.try_set_body_entity_material(sphere, 12u, 7u), "sphere setup failed");
+    require(w.try_step(1.0f / 60.0f), "step failed");
+
+    PhysicsSnapshot modern{};
+    require(w.save_snapshot(modern), "modern save failed");
+
+    // Strip the optional AECT contact trailer to produce an exact v0.3.0 v4 snapshot wire image
+    const uint8_t aect_le[4] = {0x54u, 0x43u, 0x45u, 0x41u}; // 0x41454354 LE
+    size_t trailer_pos = modern.bytes.size();
+    for (size_t p = 88u; p + 4u <= modern.bytes.size(); ++p) {
+        if (std::memcmp(modern.bytes.data() + p, aect_le, 4u) == 0) {
+            trailer_pos = p;
+            break;
+        }
+    }
+    require(trailer_pos < modern.bytes.size(), "expected AECT contact trailer in active-contact snapshot");
+
+    auto rebuild_v4_header = [](PhysicsSnapshot& s, uint32_t new_topo_len) {
+        const size_t payload_len = s.bytes.size() - 88u;
+        const uint8_t* payload   = s.bytes.data() + 88u;
+        const uint64_t xxh3      = ae::core::xxh3_64(payload, payload_len, s.tick ^ s.topology_hash ^ s.navmesh_hash_64);
+        const uint64_t fnv       = ae::core::xxh3_64(
+            payload, payload_len, 0x9E3779B97F4A7C15ULL ^ xxh3 ^ (s.tick * 0xBF58476D1CE4E5B9ULL));
+        auto patch_u32 = [&](size_t off, uint32_t v) {
+            s.bytes[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            s.bytes[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            s.bytes[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            s.bytes[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        auto patch_u64 = [&](size_t off, uint64_t v) {
+            for (size_t i = 0; i < 8u; ++i) s.bytes[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        };
+        patch_u32(52u, new_topo_len);
+        patch_u64(56u, static_cast<uint64_t>(s.bytes.size()));
+        patch_u64(64u, xxh3);
+        patch_u64(72u, fnv);
+        s.xxh3_hash  = xxh3;
+        s.fnv1a_hash = fnv;
+    };
+
+    uint32_t orig_topo_len = 0u;
+    ae::core::LeReader hr(modern.bytes.data() + 52u, 4u);
+    require(hr.read_u32(orig_topo_len), "read orig topo_len failed");
+    const size_t stripped_bytes = modern.bytes.size() - trailer_pos;
+
+    PhysicsSnapshot legacy_v4 = modern;
+    legacy_v4.bytes.resize(trailer_pos);
+    rebuild_v4_header(legacy_v4, orig_topo_len - static_cast<uint32_t>(stripped_bytes));
+
+    // Legacy v4 snapshot must open cleanly on BOTH fresh-world rebuild and same-topology fast path
+    PhysicsWorld fresh;
+    require(fresh.init(), "fresh init failed");
+    require(fresh.restore_snapshot(legacy_v4, nullptr, true), "v4_snapshot_still_opens (fresh rebuild) failed");
+    require(fresh.compute_layer_a_hash() == w.compute_layer_a_hash(), "legacy v4 Layer-A hash mismatch");
+    require(fresh.get_body_material(sphere) == 7u, "legacy v4 material_id mismatch");
+
+    require(fresh.try_set_body_entity_material(sphere, 99u, 13u), "mutate material before legacy v4 fast restore failed");
+    require(fresh.restore_snapshot(legacy_v4, nullptr, false), "v4_snapshot_still_opens (same-topology) failed");
+    require(fresh.get_body_material(sphere) == 7u, "legacy v4 same-topology material restore failed");
+
+    // Corrupt trailer (valid header checksums, invalid trailer magic) MUST be rejected atomically with 0-bit mutation
+    PhysicsSnapshot bad_trailer = legacy_v4;
+    bad_trailer.bytes.push_back(0xDEu);
+    bad_trailer.bytes.push_back(0xADu);
+    bad_trailer.bytes.push_back(0xBEu);
+    bad_trailer.bytes.push_back(0xEFu);
+    rebuild_v4_header(bad_trailer, orig_topo_len - static_cast<uint32_t>(stripped_bytes) + 4u);
+
+    const uint64_t pre_bad_hash = fresh.compute_layer_a_hash();
+    require(!fresh.restore_snapshot(bad_trailer, nullptr, false), "corrupt trailer must fail same-topology restore");
+    require(fresh.compute_layer_a_hash() == pre_bad_hash, "failed corrupt-trailer restore mutated state");
+    PhysicsWorld fresh2;
+    require(fresh2.init(), "fresh2 init failed");
+    require(!fresh2.restore_snapshot(bad_trailer, nullptr, true), "corrupt trailer must fail rebuild restore");
+
+    std::printf("[PASS] Legacy v4 snapshot backward compatibility & corrupt-trailer rejection\n");
+}
+
+void testPhysicsRollbackFreshProcessDeterminism() {
+    using namespace ae::physics;
+
+    PhysicsWorld live;
+    require(live.init(), "rollback determinism init failed");
+    require(live.add_static_box({0.0f, -0.5f, 0.0f}, {20.0f, 0.5f, 20.0f}).valid(), "floor failed");
+    const BodyHandle b0 = live.add_dynamic_sphere({0.0f, 2.0f, 0.0f}, 0.4f, 1.5f, false);
+    const BodyHandle b1 = live.add_dynamic_box({1.2f, 2.5f, 0.0f}, {0.35f, 0.35f, 0.35f}, 2.0f, false);
+    require(b0.valid() && b1.valid(), "initial bodies failed");
+    for (int t = 0; t < 10; ++t) {
+        require(live.try_step(1.0f / 60.0f), "pre-snapshot step failed");
+    }
+
+    PhysicsSnapshot s_t{};
+    require(live.save_snapshot(s_t), "save S_t failed");
+
+    // Advance discarded branch t+k with many spawns & removals so next_gen advances far ahead
+    std::vector<BodyHandle> discarded;
+    for (int i = 0; i < 8; ++i) {
+        BodyHandle d = live.add_dynamic_sphere({static_cast<float>(i) * 0.8f - 3.0f, 4.0f, 2.0f}, 0.3f, 1.0f, false);
+        require(d.valid(), "discarded branch spawn failed");
+        discarded.push_back(d);
+    }
+    require(live.try_step(1.0f / 60.0f), "discarded branch step failed");
+    for (int i = 0; i < 4; ++i) {
+        require(live.remove_body(discarded[static_cast<size_t>(i)]), "discarded branch remove failed");
+    }
+    require(live.try_step(1.0f / 60.0f), "discarded branch step 2 failed");
+
+    // Rollback in-memory vs brand-new process/world restore of S_t
+    require(live.restore_snapshot(s_t, nullptr, true), "in-memory rollback to S_t failed");
+    PhysicsWorld fresh;
+    require(fresh.init(), "fresh world init failed");
+    require(fresh.restore_snapshot(s_t, nullptr, true), "fresh world restore of S_t failed");
+
+    // Subsequent spawns, removals, stepping, and S_{t+1} bytes MUST be 0-bit identical (no leaked next_gen)
+    const BodyHandle l_a = live.add_dynamic_sphere({-1.5f, 3.0f, 0.5f}, 0.32f, 1.2f, false);
+    const BodyHandle f_a = fresh.add_dynamic_sphere({-1.5f, 3.0f, 0.5f}, 0.32f, 1.2f, false);
+    require(l_a.valid() && f_a.valid() && l_a.index == f_a.index && l_a.generation == f_a.generation,
+            "in-memory rollback BodyHandle diverged from fresh-world restore");
+
+    // Within a single timeline: freeing a slot and respawning MUST strictly increment generation (no aliasing)
+    require(live.remove_body(l_a) && fresh.remove_body(f_a), "remove newly spawned body failed");
+    BodyTransform dummy{};
+    require(!live.try_get_body_transform(l_a, dummy), "freed handle must be rejected on same timeline");
+
+    const BodyHandle l_b = live.add_dynamic_box({-1.5f, 3.2f, 0.5f}, {0.3f, 0.3f, 0.3f}, 1.8f, false);
+    const BodyHandle f_b = fresh.add_dynamic_box({-1.5f, 3.2f, 0.5f}, {0.3f, 0.3f, 0.3f}, 1.8f, false);
+    require(l_b.valid() && f_b.valid() && l_b.index == l_a.index && l_b.generation > l_a.generation,
+            "reused slot must increment generation monotonically on timeline");
+    require(l_b.index == f_b.index && l_b.generation == f_b.generation,
+            "post-reuse handle diverged between in-memory rollback and fresh-world restore");
+    require(!live.try_get_body_transform(l_a, dummy),
+            "freed handle must not alias newly spawned body in reused slot");
+
+    for (int t = 0; t < 15; ++t) {
+        require(live.try_step(1.0f / 60.0f) && fresh.try_step(1.0f / 60.0f), "post-rollback step failed");
+    }
+
+    require(live.compute_layer_a_hash() == fresh.compute_layer_a_hash(),
+            "post-rollback Layer-A hash diverged from fresh-world restore");
+    require(live.compute_contact_events_hash() == fresh.compute_contact_events_hash(),
+            "post-rollback contact hash diverged from fresh-world restore");
+
+    PhysicsSnapshot s_live_next{}, s_fresh_next{};
+    require(live.save_snapshot(s_live_next) && fresh.save_snapshot(s_fresh_next), "save S_{t+1} failed");
+    require(s_live_next.bytes == s_fresh_next.bytes,
+            "S_{t+1} snapshot bytes diverged between in-memory rollback and fresh-world restore");
+
+    std::printf("[PASS] In-memory rollback == fresh-world determinism (hash=0x%016llx, snap_xxh3=0x%016llx)\n",
+                static_cast<unsigned long long>(live.compute_layer_a_hash()),
+                static_cast<unsigned long long>(s_live_next.xxh3_hash));
 }
 
 // =============================================================================
@@ -564,6 +1096,11 @@ int main(int argc, char** argv) {
     try {
         testPhysicsPostRebuildSpawnDeterminism();
         testPhysicsSafetyAndContactSeparation();
+        testPhysicsLayerABCompleteIsolation();
+        testPhysicsSameTopologyRollbackMetadata();
+        testPhysicsSeparateEventAfterRestore();
+        testPhysicsLegacyV4SnapshotCompatibility();
+        testPhysicsRollbackFreshProcessDeterminism();
         testStepperAndSessionLifecycle(pluginPath);
         testStateSpaceExplorerScratchDestroy();
         std::printf("[PASS] ae_r2a_physics_session_determinism_test: ALL CHECKS PASSED\n");
