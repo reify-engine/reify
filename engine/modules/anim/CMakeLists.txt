@@ -6,6 +6,7 @@ add_library(ae_anim STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src/kinematics.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_kernel.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/motion_sheet.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/rig_bridge.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/viscera.cpp"
 )
 target_include_directories(ae_anim PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

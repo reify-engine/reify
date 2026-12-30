@@ -12,6 +12,7 @@
 //   5. Cross-ISA 0-bit determinism SHA-256 lock across x86_64 (Clang 18, GCC 13, ASan+UBSan) and ARM64.
 
 #include "ae/anim/kinematics.hpp"
+#include "ae/anim/rig_bridge.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1040,34 +1041,882 @@ void testKinematicsHardeningRegressions() {
     }
 }
 
+// =============================================================================
+// Test 6: Lossless Animation Algebra Bridge (rig_bridge) & 64-Bone / 64-Morph Fail-Closed Suite
+// =============================================================================
+void testRigBridgeAlgebraAndParity(DetSha256& outRigSha, DetSha256& outAllSha) {
+    // 6a. rig_pose_v1.h layout hash lock (0xad869175ef14be0f) + 17..64 active morphs + 65 fail-closed
+    {
+        const uint64_t layoutHash = ae_rig_pose_v1_compute_layout_hash();
+        check(layoutHash == 0xad869175ef14be0fULL,
+              "AE_RIG_POSE_V1 layout hash must remain 0-bit identical (0xad869175ef14be0f)");
+        check(AE_RIG_POSE_MAX_MORPH_WEIGHTS == 64u, "AE_RIG_POSE_MAX_MORPH_WEIGHTS must be 64");
+        check(AE_RIG_POSE_MAX_BONES == 64u, "AE_RIG_POSE_MAX_BONES must be 64");
+
+        std::array<AeRigDualQuatV1, 64> idPalette{};
+        for (auto& dq : idPalette) {
+            dq.real[0] = 0.0f; dq.real[1] = 0.0f; dq.real[2] = 0.0f; dq.real[3] = 1.0f;
+            dq.dual[0] = 0.0f; dq.dual[1] = 0.0f; dq.dual[2] = 0.0f; dq.dual[3] = 0.0f;
+        }
+        std::array<float, 64> morphCurr{};
+        std::array<float, 64> morphPrev{};
+        for (uint32_t m = 0u; m < 64u; ++m) {
+            morphCurr[m] = static_cast<float>(m + 1u) / 64.0f;
+            morphPrev[m] = static_cast<float>(m) / 64.0f;
+        }
+
+        // Exercise 17, 32, 48, and 64 active morph weights through rig_pose_v1.h
+        const uint32_t morphCounts[] = {17u, 32u, 48u, 64u};
+        alignas(16) uint8_t scratch[8192]{};
+        for (uint32_t mc : morphCounts) {
+            AeRigFrameDescV1 desc{};
+            const RigBridgeDiagnostics pd = packRigFrameDescV1(
+                701u, 0u, 3u,
+                idPalette.data(), idPalette.data(), 64u,
+                morphCurr.data(), morphPrev.data(), mc,
+                scratch, static_cast<uint32_t>(sizeof(scratch)), desc);
+            check(pd.ok(), "packRigFrameDescV1 must succeed for 64 bones and 17..64 morphs");
+            check(ae_rig_frame_desc_v1_validate(&desc) == AE_RIG_POSE_OK,
+                  "ae_rig_frame_desc_v1_validate must accept 17..64 morph weights");
+            check(desc.morph_weight_count == mc && desc.prev_morph_count == mc,
+                  "packRigFrameDescV1 must preserve all 17..64 morph weights without silent truncation");
+            for (uint32_t m = 0u; m < mc; ++m) {
+                check(desc.morph_weights[m] == morphCurr[m] && desc.prev_morph_weights[m] == morphPrev[m],
+                      "Packed morph weight must match source bit-for-bit");
+            }
+            outRigSha.update(&desc.pose_hash_64, sizeof(desc.pose_hash_64));
+            outAllSha.update(&desc.pose_hash_64, sizeof(desc.pose_hash_64));
+        }
+
+        // Direct C ABI fail-closed validation: 65 morphs -> AE_RIG_POSE_ERR_MORPH_CAP; 65 bones -> AE_RIG_POSE_ERR_BONE_CAP
+        {
+            std::array<AeRigDualQuatV1, 65> pal65{};
+            std::array<float, 65> morph65{};
+            AeRigInstanceOverrideV1 ov{};
+            ov.object_id = 1u; ov.instance_index = 0u; ov.mesh_id = 0u;
+            ov.flags = AE_RIG_OVERRIDE_HAS_EXPLICIT_PALETTE | AE_RIG_OVERRIDE_HAS_MORPH_WEIGHTS;
+            ov.bone_count = 64u;
+            ov.morph_count = 65u;
+            AeRigFrameDescV1 badMorphDesc{};
+            badMorphDesc.override_count = 1u;
+            badMorphDesc.curr_bone_count = 65u;
+            badMorphDesc.morph_weight_count = 65u;
+            badMorphDesc.overrides = &ov;
+            badMorphDesc.curr_bones = pal65.data();
+            badMorphDesc.morph_weights = morph65.data();
+            check(ae_rig_frame_desc_v1_validate(&badMorphDesc) == AE_RIG_POSE_ERR_MORPH_CAP,
+                  "ae_rig_frame_desc_v1_validate must reject 65 morph weights with AE_RIG_POSE_ERR_MORPH_CAP");
+
+            ov.bone_count = 65u;
+            ov.morph_count = 64u;
+            check(ae_rig_frame_desc_v1_validate(&badMorphDesc) == AE_RIG_POSE_ERR_BONE_CAP,
+                  "ae_rig_frame_desc_v1_validate must reject 65 bones with AE_RIG_POSE_ERR_BONE_CAP");
+        }
+    }
+
+    // Helper: build a synthetic glTF asset with rotated+translated+uniform-scaled Armature root,
+    // non-topological 40-bone skin (with Mixamo/Blender-style non-identity bind rotations & uniform bind scales),
+    // and 64 animated morph targets (STEP/LINEAR/CUBICSPLINE AnimPath::Weights).
+    auto buildRichGltfAsset = [](uint32_t skinBones, uint32_t morphCount, bool injectNonUniformIbm) {
+        ae::geo::ImportedGltfAsset asset{};
+        asset.ok = true;
+        asset.sourcePath = "<synthetic_bridge.glb>";
+
+        // Node 0: Non-joint Armature root with rotation + translation + uniform scale 0.5x
+        // Node 1: Skinned mesh node referencing skin 0 and mesh 0 (carries morph targets)
+        // Nodes 2 .. 2 + skinBones - 1: Skin joints (with non-topological parent on bone 5 -> bone 6 when skinBones >= 8)
+        const uint32_t totalNodes = 2u + skinBones;
+        asset.nodes.resize(totalNodes);
+
+        auto toGeoV3 = [](const Vec3& v) -> ae::geo::Vec3 { return {v.x, v.y, v.z}; };
+        auto toGeoQ  = [](const Quat& q) -> ae::geo::Quat { return {q.x, q.y, q.z, q.w}; };
+
+        // Node 0: Armature root (non-joint ancestor)
+        {
+            auto& nd = asset.nodes[0];
+            nd.nodeIndex        = 0;
+            nd.name             = "Armature";
+            nd.parentIndex      = -1;
+            nd.localTranslation = {0.25f, 0.10f, -0.30f};
+            nd.localRotation    = toGeoQ(Quat::fromAxisAngle(normalize({0.2f, 1.0f, -0.1f}), 0.45f));
+            nd.localScale       = {0.5f, 0.5f, 0.5f};
+            nd.localMatrix      = ae::geo::Mat4::fromTRS(nd.localTranslation, nd.localRotation, nd.localScale);
+            nd.worldMatrix      = nd.localMatrix;
+        }
+        // Node 1: Mesh node carrying morph targets
+        {
+            auto& nd = asset.nodes[1];
+            nd.nodeIndex        = 1;
+            nd.name             = "CharacterMesh";
+            nd.parentIndex      = 0;
+            nd.meshIndex        = 0;
+            nd.skinIndex        = 0;
+            nd.localMatrix      = ae::geo::Mat4::identity();
+            nd.worldMatrix      = asset.nodes[0].worldMatrix;
+            asset.nodes[0].children.push_back(1);
+        }
+
+        // Mesh 0 with `morphCount` morph targets
+        {
+            ae::geo::ImportedMesh mesh{};
+            mesh.meshIndex = 0;
+            mesh.name = "CharacterMesh";
+            mesh.defaultMorphWeights.resize(morphCount, 0.0f);
+            for (uint32_t m = 0u; m < morphCount; ++m) {
+                mesh.defaultMorphWeights[m] = static_cast<float>((m % 7u) + 1u) * 0.02f;
+            }
+            ae::geo::ImportedPrimitive prim{};
+            prim.meshIndex = 0;
+            prim.primitiveIndex = 0;
+            prim.morphTargets.resize(morphCount);
+            prim.defaultMorphWeights = mesh.defaultMorphWeights;
+            mesh.primitives.push_back(std::move(prim));
+            asset.meshes.push_back(std::move(mesh));
+        }
+
+        ae::geo::ImportedSkin sk{};
+        sk.skinIndex = 0;
+        sk.name = "Skin";
+        sk.skeletonRootNode = 2;
+
+        // Assign joint parents (with non-topological parent bone 5 -> bone 6 when skinBones >= 8)
+        std::vector<int> jointParentBone(skinBones, -1);
+        for (uint32_t b = 0u; b < skinBones; ++b) {
+            if (b == 0u) jointParentBone[b] = -1;
+            else if (b == 5u && skinBones >= 8u) jointParentBone[b] = 6;
+            else if (b == 6u && skinBones >= 8u) jointParentBone[b] = 2;
+            else jointParentBone[b] = static_cast<int>((b - 1u) / 2u);
+        }
+
+        for (uint32_t b = 0u; b < skinBones; ++b) {
+            const int nodeIdx = static_cast<int>(2u + b);
+            auto& nd = asset.nodes[static_cast<size_t>(nodeIdx)];
+            nd.nodeIndex = nodeIdx;
+            nd.name      = "joint_" + std::to_string(b);
+            nd.parentIndex = (jointParentBone[b] < 0) ? 0 : (2 + jointParentBone[b]);
+            const float uniformBindS = (b == 0u) ? 2.0f : ((b == 2u) ? 1.25f : 1.0f);
+            const Vec3  locT = (b == 0u)
+                ? Vec3{0.0f, 0.90f, 0.0f}
+                : Vec3{0.05f * detSin(static_cast<float>(b)), 0.16f, 0.03f * detCos(static_cast<float>(b))};
+            const Quat  locR = Quat::fromAxisAngle(
+                normalize({0.3f + 0.1f * static_cast<float>(b % 3u),
+                           1.0f,
+                           -0.2f + 0.15f * static_cast<float>(b % 5u)}),
+                0.22f * detSin(static_cast<float>(b + 1u) * 0.7f));
+            nd.localTranslation = toGeoV3(locT);
+            nd.localRotation    = toGeoQ(locR);
+            nd.localScale       = {uniformBindS, uniformBindS, uniformBindS};
+            nd.localMatrix      = ae::geo::Mat4::fromTRS(nd.localTranslation, nd.localRotation, nd.localScale);
+            asset.nodes[static_cast<size_t>(nd.parentIndex)].children.push_back(nodeIdx);
+            sk.jointNodeIndices.push_back(nodeIdx);
+        }
+
+        // Compute world matrices in topological DFS order so non-topological joint 5 -> 6 is exact
+        std::vector<uint8_t> done(totalNodes, 0u);
+        auto calcWorld = [&](auto&& self, int idx) -> void {
+            if (done[static_cast<size_t>(idx)]) return;
+            const int p = asset.nodes[static_cast<size_t>(idx)].parentIndex;
+            if (p >= 0) {
+                self(self, p);
+                asset.nodes[static_cast<size_t>(idx)].worldMatrix =
+                    asset.nodes[static_cast<size_t>(p)].worldMatrix *
+                    asset.nodes[static_cast<size_t>(idx)].localMatrix;
+            } else {
+                asset.nodes[static_cast<size_t>(idx)].worldMatrix =
+                    asset.nodes[static_cast<size_t>(idx)].localMatrix;
+            }
+            done[static_cast<size_t>(idx)] = 1u;
+        };
+        for (uint32_t n = 0u; n < totalNodes; ++n) calcWorld(calcWorld, static_cast<int>(n));
+
+        sk.inverseBindMatrices.resize(skinBones, ae::geo::Mat4::identity());
+        for (uint32_t b = 0u; b < skinBones; ++b) {
+            const int nodeIdx = sk.jointNodeIndices[b];
+            ae::geo::Mat4 ibm{};
+            const bool invOk = asset.nodes[static_cast<size_t>(nodeIdx)].worldMatrix.inverse(ibm);
+            check(invOk, "Synthetic joint worldMatrix must invert cleanly");
+            if (injectNonUniformIbm && b == 3u) {
+                ibm = ae::geo::Mat4::fromTRS({0.1f, -0.4f, 0.2f},
+                                             toGeoQ(Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 0.5f)),
+                                             {1.0f, 1.75f, 0.65f});
+            }
+            sk.inverseBindMatrices[b] = ibm;
+        }
+        asset.skins.push_back(std::move(sk));
+        asset.sceneRootNodes = {0};
+
+        // Animation Clip 0: Animated rotations/translations on joints + AnimPath::Weights on Node 1
+        ae::geo::ImportedAnimClip clip{};
+        clip.clipIndex   = 0;
+        clip.name        = "bridge_clip";
+        clip.durationSec = 2.0f;
+
+        // Animate root joint (node 2) translation + rotation across 360+ degrees
+        {
+            ae::geo::ImportedAnimChannel chT{};
+            chT.targetNode    = 2;
+            chT.path          = ae::geo::AnimPath::Translation;
+            chT.interpolation = ae::geo::AnimInterpolation::Linear;
+            chT.components    = 3u;
+            chT.times         = {0.0f, 1.0f, 2.0f};
+            chT.values        = {
+                0.0f, 0.90f, 0.0f,
+                0.35f, 1.05f, -0.25f,
+                0.0f, 0.90f, 0.0f
+            };
+            clip.channels.push_back(std::move(chT));
+
+            ae::geo::ImportedAnimChannel chR{};
+            chR.targetNode    = 2;
+            chR.path          = ae::geo::AnimPath::Rotation;
+            chR.interpolation = ae::geo::AnimInterpolation::Linear;
+            chR.components    = 4u;
+            chR.times         = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f};
+            const Quat rq[5] = {
+                Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 0.0f),
+                Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 1.8f),
+                Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 3.6f),
+                Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 5.4f),
+                Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, 7.2f)
+            };
+            for (const Quat& q : rq) {
+                chR.values.push_back(q.x); chR.values.push_back(q.y);
+                chR.values.push_back(q.z); chR.values.push_back(q.w);
+            }
+            clip.channels.push_back(std::move(chR));
+        }
+
+        // Animate child joints (bones 1, 2, 3, 5, 6) with large multi-axis rotations
+        for (uint32_t b : {1u, 2u, 3u, 5u, 6u}) {
+            if (b >= skinBones) continue;
+            ae::geo::ImportedAnimChannel ch{};
+            ch.targetNode    = static_cast<int>(2u + b);
+            ch.path          = ae::geo::AnimPath::Rotation;
+            ch.interpolation = ae::geo::AnimInterpolation::Linear;
+            ch.components    = 4u;
+            ch.times         = {0.0f, 1.0f, 2.0f};
+            const Vec3 ax = normalize({1.0f, 0.4f * static_cast<float>(b % 3u), -0.3f});
+            const Quat q0 = Quat::fromAxisAngle(ax, 0.1f * static_cast<float>(b));
+            const Quat q1 = Quat::fromAxisAngle(ax, 2.4f + 0.25f * static_cast<float>(b));
+            const Quat q2 = Quat::fromAxisAngle(ax, 0.1f * static_cast<float>(b));
+            for (const Quat& q : {q0, q1, q2}) {
+                ch.values.push_back(q.x); ch.values.push_back(q.y);
+                ch.values.push_back(q.z); ch.values.push_back(q.w);
+            }
+            clip.channels.push_back(std::move(ch));
+        }
+
+        // Morph Weights channel (LINEAR over 3 keyframes, all `morphCount` channels)
+        if (morphCount > 0u) {
+            ae::geo::ImportedAnimChannel chW{};
+            chW.targetNode    = 1;
+            chW.path          = ae::geo::AnimPath::Weights;
+            chW.interpolation = ae::geo::AnimInterpolation::Linear;
+            chW.components    = morphCount;
+            chW.times         = {0.0f, 1.0f, 2.0f};
+            chW.values.resize(3u * morphCount, 0.0f);
+            for (uint32_t m = 0u; m < morphCount; ++m) {
+                const float peak = (m % 4u == 0u) ? 0.90f : ((m % 3u == 0u) ? 0.35f : 0.04f);
+                chW.values[0u * morphCount + m] = 0.05f * peak;
+                chW.values[1u * morphCount + m] = peak;
+                chW.values[2u * morphCount + m] = 0.10f * peak;
+            }
+            clip.channels.push_back(std::move(chW));
+        }
+
+        asset.animations.push_back(std::move(clip));
+        return asset;
+    };
+
+    // 6b. Rotated + translated + uniform-scaled IBM skinning accuracy (< 1e-5f) +
+    //     clip_pose64_rigpose_roundtrip_bits + GltfAnimPlayer AnimPath::Weights + 0-heap hot path
+    {
+        const uint32_t kBones  = 40u;
+        const uint32_t kMorphs = 64u;
+        const auto asset = buildRichGltfAsset(kBones, kMorphs, false);
+
+        // Build target SkeletonRig to verify canonical joint name mapping
+        SkeletonRig targetSkel{};
+        targetSkel.bones.resize(kBones);
+        for (uint32_t i = 0u; i < kBones; ++i) {
+            targetSkel.bones[i].name = "joint_" + std::to_string((kBones - 1u) - i);
+        }
+
+        RigBindMapping mapping{};
+        const RigBridgeDiagnostics bd = buildRigBindMapping(
+            asset, 0, NonUniformScalePolicy::RejectStrict, mapping, &targetSkel);
+        check(bd.ok(), "buildRigBindMapping must succeed on rotated + translated + uniform-scaled 40-bone 64-morph asset");
+        check(mapping.bone_count == kBones && mapping.morph_target_count == kMorphs,
+              "RigBindMapping must preserve exact 40 bones and 64 morph targets");
+        check(mapping.has_non_unit_scale && !mapping.has_non_uniform_scale,
+              "Uniform non-unit scale (0.5x/2.0x/1.25x) must set has_non_unit_scale=true and has_non_uniform_scale=false");
+        for (uint32_t i = 0u; i < kBones; ++i) {
+            check(mapping.canonical_slot[i] == static_cast<int16_t>((kBones - 1u) - i),
+                  "buildRigBindMapping must align joint names against target SkeletonRig");
+        }
+
+        // Verify bind-pose identity skinning recovery (< 1e-5f)
+        {
+            Pose64 bindPose{};
+            bindPose.count = mapping.bone_count;
+            for (uint32_t i = 0u; i < mapping.bone_count; ++i) bindPose.local[i] = mapping.bind_local[i];
+            std::array<AeRigDualQuatV1, kRigBridgeMaxBones> bindPal{};
+            const RigBridgeDiagnostics pDiag = pose64ToDualQuatPalette(mapping, bindPose, nullptr, bindPal.data());
+            check(pDiag.ok() && pDiag.antipodal_flips_remaining == 0u && !pDiag.has_non_unit_scale,
+                  "Bind pose skinning must recover unit scale & 0 antipodal flips");
+            float maxBindErr = 0.0f;
+            for (uint32_t i = 0u; i < kBones; ++i) {
+                const float er = detAbs(bindPal[i].real[0]) + detAbs(bindPal[i].real[1]) +
+                                 detAbs(bindPal[i].real[2]) + detAbs(detAbs(bindPal[i].real[3]) - 1.0f);
+                const float ed = detAbs(bindPal[i].dual[0]) + detAbs(bindPal[i].dual[1]) +
+                                 detAbs(bindPal[i].dual[2]) + detAbs(bindPal[i].dual[3]);
+                maxBindErr = std::max(maxBindErr, er + ed);
+            }
+            check(maxBindErr < 1e-5f, "Full SE(3) x R_+ IBM bind-pose identity error must be < 1e-5f");
+        }
+
+        // Bind GltfAnimPlayer (64-bone + AnimPath::Weights enabled!)
+        ae::geo::GltfAnimPlayer player;
+        ae::geo::GltfAnimError playerErr{};
+        check(player.bind(asset, 0, &playerErr) && playerErr.ok(),
+              "GltfAnimPlayer::bind must accept 40-bone 64-morph asset cleanly");
+        check(player.morphWeightCount() == kMorphs, "GltfAnimPlayer must report 64 morph weights");
+
+        float maxVertexErrVsLbs = 0.0f;
+        float maxRoundtripPosErr = 0.0f;
+        float maxRoundtripRotErr = 0.0f;
+        float maxMorphErr = 0.0f;
+        uint32_t totalRemainingFlips = 0u;
+        uint32_t totalCorrectedFlips = 0u;
+
+        std::array<AeRigDualQuatV1, kRigBridgeMaxBones> prevPal{};
+        std::array<AeRigDualQuatV1, kRigBridgeMaxBones> currPal{};
+        RigMorphFrame64 prevMorphs{};
+        bool hasPrev = false;
+
+        alignas(16) uint8_t scratch[16384]{};
+
+        // 1) Compare GltfAnimPlayer -> gltfSampleToPose64 vs direct fixed-phase sampling & exact 4x4 Mat4 LBS
+        constexpr uint32_t kCheckFrames = 24u;
+        for (uint32_t f = 0u; f < kCheckFrames; ++f) {
+            const uint32_t phaseQ32 = static_cast<uint32_t>(
+                (static_cast<uint64_t>(f) * static_cast<uint64_t>(kRigBridgePhaseQ32Max)) / kCheckFrames);
+            const double phi = static_cast<double>(phaseQ32) / static_cast<double>(kRigBridgePhaseQ32Max);
+            const float tSec = static_cast<float>(phi * static_cast<double>(player.clipDuration(0)));
+
+            const ae::geo::AnimSamplePose sample = player.sample(0, tSec, true);
+            check(sample.valid && sample.activeBoneCount == kBones && sample.morphWeightCount == kMorphs,
+                  "GltfAnimPlayer::sample must emit all 40 bones and 64 animated morph weights");
+
+            Pose64 poseFromSample{};
+            RigMorphFrame64 morphFromSample{};
+            const RigBridgeDiagnostics sd = gltfSampleToPose64(
+                mapping, sample, NonUniformScalePolicy::RejectStrict, poseFromSample, morphFromSample);
+            check(sd.ok(), "gltfSampleToPose64 must succeed");
+
+            Pose64 poseDirect{};
+            RigMorphFrame64 morphDirect{};
+            const RigBridgeDiagnostics dd = sampleGltfClipFixedPhaseToPose64(
+                asset, mapping, 0, phaseQ32, true, NonUniformScalePolicy::RejectStrict, poseDirect, morphDirect);
+            check(dd.ok(), "sampleGltfClipFixedPhaseToPose64 must succeed");
+
+            // Check morph weights parity (including non-trivial animated values on channels 16..63)
+            for (uint32_t m = 0u; m < kMorphs; ++m) {
+                maxMorphErr = std::max(maxMorphErr, detAbs(morphFromSample.weights[m] - morphDirect.weights[m]));
+            }
+
+            // Convert Pose64 -> skin-space AeRigDualQuatV1 palette
+            const RigBridgeDiagnostics pd = pose64ToDualQuatPalette(
+                mapping, poseDirect, hasPrev ? prevPal.data() : nullptr, currPal.data());
+            check(pd.ok() && pd.antipodal_flips_remaining == 0u,
+                  "pose64ToDualQuatPalette must produce 0 remaining antipodal flips");
+            totalRemainingFlips += pd.antipodal_flips_remaining;
+            totalCorrectedFlips += pd.antipodal_flips_corrected;
+
+            // Compare skinPointDualQuat against exact 4x4 Mat4 skinMatrices across 40 joints!
+            for (uint32_t b = 0u; b < kBones; ++b) {
+                const Vec3 bindP{
+                    0.15f * detSin(static_cast<float>(b + 1u)),
+                    0.20f + 0.04f * static_cast<float>(b),
+                    -0.12f * detCos(static_cast<float>(b + 2u))
+                };
+                const uint16_t j4[4] = {static_cast<uint16_t>(b), 0u, 0u, 0u};
+                const float    w4[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                const Vec3 dqP = skinPointDualQuat(currPal.data(), kBones, j4, w4, bindP);
+
+                const ae::geo::Vec3 lbsGeo = sample.skinMatrices[b].transformPoint({bindP.x, bindP.y, bindP.z});
+                const Vec3 lbsP{lbsGeo.x, lbsGeo.y, lbsGeo.z};
+                const float verr = length(dqP - lbsP);
+                maxVertexErrVsLbs = std::max(maxVertexErrVsLbs, verr);
+            }
+
+            // clip_pose64_rigpose_roundtrip_bits:
+            //   Pose64 -> AeRigDualQuatV1[] -> dualQuatPaletteToPose64 -> pose64ToDualQuatPalette -> packRigFrameDescV1
+            Pose64 recoveredPose{};
+            const RigBridgeDiagnostics rd = dualQuatPaletteToPose64(mapping, currPal.data(), recoveredPose);
+            check(rd.ok() && recoveredPose.count == kBones, "dualQuatPaletteToPose64 must succeed");
+            for (uint32_t b = 0u; b < kBones; ++b) {
+                maxRoundtripPosErr = std::max(maxRoundtripPosErr, length(recoveredPose.local[b].t - poseDirect.local[b].t));
+                maxRoundtripRotErr = std::max(maxRoundtripRotErr, quatAngularDistanceRad(recoveredPose.local[b].r, poseDirect.local[b].r));
+            }
+            std::array<AeRigDualQuatV1, kRigBridgeMaxBones> rePal{};
+            const RigBridgeDiagnostics pd2 = pose64ToDualQuatPalette(
+                mapping, recoveredPose, hasPrev ? prevPal.data() : nullptr, rePal.data());
+            check(pd2.ok() && pd2.antipodal_flips_remaining == 0u, "Roundtrip re-evaluation must succeed with 0 flips");
+
+            // Pack into AeRigFrameDescV1 and verify determinism & SHA-256 lock
+            AeRigFrameDescV1 desc1{};
+            const RigBridgeDiagnostics pk1 = packRigFrameDescV1(
+                900u, 0u, 1u,
+                currPal.data(), hasPrev ? prevPal.data() : nullptr, kBones,
+                morphDirect.weights.data(), hasPrev ? prevMorphs.weights.data() : nullptr, morphDirect.count,
+                scratch, static_cast<uint32_t>(sizeof(scratch)), desc1);
+            check(pk1.ok() && ae_rig_frame_desc_v1_validate(&desc1) == AE_RIG_POSE_OK,
+                  "packRigFrameDescV1 must produce valid AeRigFrameDescV1");
+
+            // Re-evaluating identical phase must produce 0-bit identical pose_hash_64!
+            alignas(16) uint8_t scratch2[16384]{};
+            Pose64 poseRepeat{};
+            RigMorphFrame64 morphRepeat{};
+            std::array<AeRigDualQuatV1, kRigBridgeMaxBones> palRepeat{};
+            AeRigFrameDescV1 descRepeat{};
+            check(sampleGltfClipFixedPhaseToPose64(
+                      asset, mapping, 0, phaseQ32, true, NonUniformScalePolicy::RejectStrict,
+                      poseRepeat, morphRepeat).ok(), "Repeat sampling must succeed");
+            check(pose64ToDualQuatPalette(
+                      mapping, poseRepeat, hasPrev ? prevPal.data() : nullptr, palRepeat.data()).ok(),
+                  "Repeat palette eval must succeed");
+            check(packRigFrameDescV1(
+                      900u, 0u, 1u,
+                      palRepeat.data(), hasPrev ? prevPal.data() : nullptr, kBones,
+                      morphRepeat.weights.data(), hasPrev ? prevMorphs.weights.data() : nullptr, morphRepeat.count,
+                      scratch2, static_cast<uint32_t>(sizeof(scratch2)), descRepeat).ok(),
+                  "Repeat pack must succeed");
+            check(desc1.pose_hash_64 == descRepeat.pose_hash_64,
+                  "clip_pose64_rigpose_roundtrip_bits: identical inputs must produce 0-bit identical pose_hash_64");
+
+            outRigSha.update(&desc1.pose_hash_64, sizeof(desc1.pose_hash_64));
+            outAllSha.update(&desc1.pose_hash_64, sizeof(desc1.pose_hash_64));
+
+            prevPal    = currPal;
+            prevMorphs = morphDirect;
+            hasPrev    = true;
+        }
+
+        // 2) Strict ZERO-HEAP-ALLOCATION proof on hot evaluation path
+        //    (sampleGltfClipFixedPhaseToPose64 -> Inertializer64 -> pose64ToDualQuatPalette -> packRigFrameDescV1)
+        {
+            RigTopology64 motionTopo{};
+            syncBindMappingToMotionTopology64(mapping, motionTopo);
+            check(motionTopo.valid() && motionTopo.count == kBones,
+                  "syncBindMappingToMotionTopology64 must emit valid 40-bone RigTopology64");
+
+            Inertializer64 inert{};
+            Pose64 p0{}, p1{}, p2{};
+            RigMorphFrame64 m0{};
+            (void)sampleGltfClipFixedPhaseToPose64(asset, mapping, 0, 0u, true, NonUniformScalePolicy::RejectStrict, p0, m0);
+            (void)sampleGltfClipFixedPhaseToPose64(asset, mapping, 0, 0x10000000u, true, NonUniformScalePolicy::RejectStrict, p1, m0);
+            (void)sampleGltfClipFixedPhaseToPose64(asset, mapping, 0, 0x50000000u, true, NonUniformScalePolicy::RejectStrict, p2, m0);
+            inert.trigger(p0, p1, p2, p2, 1.0f / 60.0f, 0.14f);
+
+#if AE_V014_TRACK_NEW
+            gAllocCalls.store(0u, std::memory_order_relaxed);
+            gCountAllocs.store(true, std::memory_order_relaxed);
+#endif
+            for (uint32_t f = 0u; f < 30u; ++f) {
+                const uint32_t ph = f * 0x05555555u;
+                Pose64 hp{};
+                RigMorphFrame64 hm{};
+                std::array<AeRigDualQuatV1, kRigBridgeMaxBones> hpal{};
+                WorldPose64 hwp{};
+                AeRigFrameDescV1 hdesc{};
+                const auto d1 = sampleGltfClipFixedPhaseToPose64(
+                    asset, mapping, 0, ph, true, NonUniformScalePolicy::RejectStrict, hp, hm);
+                inert.apply(hp, 1.0f / 60.0f);
+                const auto d2 = pose64ToDualQuatPalette(mapping, hp, prevPal.data(), hpal.data(), &hwp);
+                const auto d3 = packRigFrameDescV1(
+                    901u, 0u, 1u, hpal.data(), prevPal.data(), kBones,
+                    hm.weights.data(), prevMorphs.weights.data(), hm.count,
+                    scratch, static_cast<uint32_t>(sizeof(scratch)), hdesc);
+                check(d1.ok() && d2.ok() && d3.ok(), "Zero-heap hot path must succeed");
+                prevPal = hpal;
+                prevMorphs = hm;
+            }
+#if AE_V014_TRACK_NEW
+            gCountAllocs.store(false, std::memory_order_relaxed);
+            check(gAllocCalls.load(std::memory_order_relaxed) == 0u,
+                  "rig_bridge hot evaluation path must perform 0 heap allocations");
+#endif
+        }
+
+        check(maxVertexErrVsLbs < 1e-5f,
+              "Rotated + translated + uniform-scaled IBM DQS vertex error vs Mat4 LBS must be < 1e-5f");
+        check(maxRoundtripPosErr < 1e-5f && maxRoundtripRotErr < 1e-5f,
+              "Pose64 <-> AeRigDualQuatV1 bidirectional roundtrip error must be < 1e-5f");
+        check(maxMorphErr < 1e-6f, "GltfAnimPlayer and direct fixed-phase morph weights must match");
+        check(totalRemainingFlips == 0u, "Hemisphere alignment must leave 0 antipodal flips");
+
+        std::printf("[V014_ANIM][PASS] Test 6a-b RigBridge IBM Accuracy & Roundtrip: max_vtx_err=%.2e m (<1e-5), rt_pos=%.2e m, rt_rot=%.2e rad, flips_corr=%u, flips_rem=%u\n",
+                    maxVertexErrVsLbs, maxRoundtripPosErr, maxRoundtripRotErr, totalCorrectedFlips, totalRemainingFlips);
+    }
+
+    // 6c. bridge_rejects_65_bones & bridge_rejects_65_morphs (fail-closed, output buffers untouched)
+    {
+        const auto asset65Bones = buildRichGltfAsset(65u, 16u, false);
+        ae::geo::GltfAnimPlayer p65b;
+        ae::geo::GltfAnimError err65b{};
+        check(!p65b.bind(asset65Bones, 0, &err65b), "GltfAnimPlayer must reject 65-bone skin");
+        check(err65b.code == ae::geo::GltfAnimErrorCode::RigLimitExceeded &&
+              err65b.codeStr == "RIG_LIMIT_EXCEEDED" &&
+              err65b.required == 65u && err65b.limit == 64u,
+              "GltfAnimPlayer 65-bone error must report RIG_LIMIT_EXCEEDED (required=65, limit=64)");
+
+        RigBindMapping sentinelMap{};
+        sentinelMap.bone_count = 7u;
+        sentinelMap.skin_index = 42;
+        const RigBridgeDiagnostics d65b = buildRigBindMapping(
+            asset65Bones, 0, NonUniformScalePolicy::RejectStrict, sentinelMap);
+        check(d65b.status == RigBridgeStatus::ErrRigLimitExceeded &&
+              std::strcmp(d65b.code(), "RIG_LIMIT_EXCEEDED") == 0 &&
+              d65b.required_count == 65u && d65b.limit_count == 64u,
+              "buildRigBindMapping must reject 65 bones with RIG_LIMIT_EXCEEDED (65/64)");
+        check(sentinelMap.bone_count == 7u && sentinelMap.skin_index == 42,
+              "buildRigBindMapping must not touch output buffer on 65-bone rejection");
+
+        // 65 morphs
+        const auto asset65Morphs = buildRichGltfAsset(16u, 65u, false);
+        ae::geo::GltfAnimPlayer p65m;
+        ae::geo::GltfAnimError err65m{};
+        check(!p65m.bind(asset65Morphs, 0, &err65m), "GltfAnimPlayer must reject 65 morph weights");
+        check(err65m.code == ae::geo::GltfAnimErrorCode::RigLimitExceeded &&
+              err65m.codeStr == "RIG_LIMIT_EXCEEDED" &&
+              err65m.required == 65u && err65m.limit == 64u,
+              "GltfAnimPlayer 65-morph error must report RIG_LIMIT_EXCEEDED (required=65, limit=64)");
+
+        const RigBridgeDiagnostics d65m = buildRigBindMapping(
+            asset65Morphs, 0, NonUniformScalePolicy::RejectStrict, sentinelMap);
+        check(d65m.status == RigBridgeStatus::ErrRigLimitExceeded &&
+              std::strcmp(d65m.code(), "RIG_LIMIT_EXCEEDED") == 0 &&
+              d65m.required_count == 65u && d65m.limit_count == 64u,
+              "buildRigBindMapping must reject 65 morphs with RIG_LIMIT_EXCEEDED (65/64)");
+        check(sentinelMap.bone_count == 7u && sentinelMap.skin_index == 42,
+              "buildRigBindMapping must not touch output buffer on 65-morph rejection");
+
+        // packRigFrameDescV1 fail-closed on 65 bones & 65 morphs (sentinel scratch untouched)
+        std::array<AeRigDualQuatV1, 65> dummyBones{};
+        std::array<float, 65> dummyMorphs{};
+        alignas(16) uint8_t sentinelScratch[64]{};
+        std::memset(sentinelScratch, 0xA5, sizeof(sentinelScratch));
+        AeRigFrameDescV1 sentinelDesc{};
+        sentinelDesc.pose_hash_64 = 0xDEADBEEFCAFEBABEULL;
+
+        const auto pk65b = packRigFrameDescV1(
+            1u, 0u, 0u, dummyBones.data(), nullptr, 65u, nullptr, nullptr, 0u,
+            sentinelScratch, sizeof(sentinelScratch), sentinelDesc);
+        check(pk65b.status == RigBridgeStatus::ErrRigLimitExceeded && pk65b.required_count == 65u && pk65b.limit_count == 64u,
+              "packRigFrameDescV1 must reject 65 bones with RIG_LIMIT_EXCEEDED");
+        const auto pk65m = packRigFrameDescV1(
+            1u, 0u, 0u, dummyBones.data(), nullptr, 8u, dummyMorphs.data(), nullptr, 65u,
+            sentinelScratch, sizeof(sentinelScratch), sentinelDesc);
+        check(pk65m.status == RigBridgeStatus::ErrRigLimitExceeded && pk65m.required_count == 65u && pk65m.limit_count == 64u,
+              "packRigFrameDescV1 must reject 65 morphs with RIG_LIMIT_EXCEEDED");
+        check(sentinelDesc.pose_hash_64 == 0xDEADBEEFCAFEBABEULL && sentinelScratch[0] == 0xA5u && sentinelScratch[63] == 0xA5u,
+              "packRigFrameDescV1 must leave output and scratch untouched on fail-closed rejection");
+
+        RigMorphTopKResult sentinelTopK{};
+        sentinelTopK.count = 9u;
+        const auto tk65 = compressMorphWeightsTopK(dummyMorphs.data(), 65u, 16u, sentinelTopK);
+        check(tk65.status == RigBridgeStatus::ErrRigLimitExceeded && sentinelTopK.count == 9u,
+              "compressMorphWeightsTopK must reject 65 morphs fail-closed without touching out");
+    }
+
+    // 6d. bridge_reports_non_uniform_scale (non-uniform scale, reflection det<0, shear, dynamic scale)
+    {
+        const auto nusAsset = buildRichGltfAsset(12u, 8u, true);
+        RigBindMapping mStrict{};
+        mStrict.bone_count = 5u;
+        const RigBridgeDiagnostics dStrict = buildRigBindMapping(
+            nusAsset, 0, NonUniformScalePolicy::RejectStrict, mStrict);
+        check(dStrict.status == RigBridgeStatus::ErrNonUniformScale &&
+              std::strcmp(dStrict.code(), "RIG_NON_UNIFORM_SCALE") == 0 &&
+              dStrict.offending_bone == 3 &&
+              dStrict.has_non_uniform_scale && dStrict.has_non_unit_scale &&
+              mStrict.bone_count == 5u,
+              "RejectStrict must reject non-uniform IBM on bone 3 with RIG_NON_UNIFORM_SCALE without touching output");
+
+        RigBindMapping mSep{};
+        const RigBridgeDiagnostics dSep = buildRigBindMapping(
+            nusAsset, 0, NonUniformScalePolicy::DecomposeSeparate, mSep);
+        check(dSep.ok() && dSep.has_non_uniform_scale && dSep.has_non_unit_scale &&
+              mSep.has_non_uniform_scale &&
+              detAbs(mSep.inv_bind_scale3[3].x - 1.0f) < 1e-4f &&
+              detAbs(mSep.inv_bind_scale3[3].y - 1.75f) < 1e-4f &&
+              detAbs(mSep.inv_bind_scale3[3].z - 0.65f) < 1e-4f,
+              "DecomposeSeparate must report has_non_uniform_scale and preserve per-axis scale3");
+
+        // Negative determinant (reflection) & shear rejection
+        const ae::geo::Mat4 negDet = ae::geo::Mat4::fromTRS({0.0f, 1.0f, 0.0f}, ae::geo::Quat::identity(), {-1.0f, 1.0f, 1.0f});
+        const RigMatrixDecomp nd = decomposeRigMatrix4(negDet.m);
+        check(nd.status == RigBridgeStatus::ErrNegativeDeterminant,
+              "decomposeRigMatrix4 must reject negative-determinant reflection matrix");
+
+        ae::geo::Mat4 shearMat = ae::geo::Mat4::identity();
+        shearMat.m[4] = 0.25f; // non-orthogonal Y column
+        const RigMatrixDecomp sh = decomposeRigMatrix4(shearMat.m);
+        check(sh.status == RigBridgeStatus::ErrShearDetected,
+              "decomposeRigMatrix4 must reject sheared matrix");
+
+        // Dynamic uniform scale animation (s_skin != 1.0f) must report has_non_unit_scale
+        const auto cleanAsset = buildRichGltfAsset(8u, 4u, false);
+        RigBindMapping cleanMap{};
+        check(buildRigBindMapping(cleanAsset, 0, NonUniformScalePolicy::RejectStrict, cleanMap).ok(),
+              "Clean 8-bone asset buildRigBindMapping must succeed");
+        Pose64 dynScalePose{};
+        dynScalePose.count = cleanMap.bone_count;
+        for (uint32_t i = 0u; i < cleanMap.bone_count; ++i) dynScalePose.local[i] = cleanMap.bind_local[i];
+        dynScalePose.local[2].s *= 1.5f;
+        std::array<AeRigDualQuatV1, kRigBridgeMaxBones> pal{};
+        std::array<float, kRigBridgeMaxBones> skinScales{};
+        WorldPose64 wp{};
+        const RigBridgeDiagnostics dsDiag = pose64ToDualQuatPalette(
+            cleanMap, dynScalePose, nullptr, pal.data(), &wp, &skinScales);
+        check(dsDiag.ok() && dsDiag.has_non_unit_scale && wp.hasNonUnitScale &&
+              detAbs(skinScales[2] - 1.5f) < 1e-4f,
+              "pose64ToDualQuatPalette must explicitly flag has_non_unit_scale when dynamic s_skin != 1.0");
+    }
+
+    // 6e. 0 antipodal flips across 360+ deg (0 -> 720 deg) multi-joint trajectories + fault injection
+    {
+        constexpr uint32_t kChain = 12u;
+        std::array<int16_t, kChain> parents = {-1, 0, 1, 2, 3, 4, 5, 1, 7, 8, 2, 10};
+        std::array<BoneTRS, kChain> bindLocal{};
+        std::array<float, kChain * 16u> ibmFloats{};
+        for (uint32_t i = 0u; i < kChain; ++i) {
+            bindLocal[i] = {
+                {0.0f, (i == 0u) ? 0.0f : 0.20f, 0.0f},
+                Quat::fromAxisAngle({0.0f, 0.0f, 1.0f}, 0.15f * static_cast<float>(i)),
+                1.0f
+            };
+        }
+        // Compute exact IBMs via bind FK
+        {
+            std::array<float, kChain * 16u> idIbms{};
+            for (uint32_t i = 0u; i < kChain; ++i) {
+                const ae::geo::Mat4 id = ae::geo::Mat4::identity();
+                std::memcpy(&idIbms[i * 16u], id.m, 16u * sizeof(float));
+            }
+            RigBindMapping tmp{};
+            check(buildRigBindMapping(kChain, parents.data(), bindLocal.data(), idIbms.data(),
+                                      NonUniformScalePolicy::RejectStrict, tmp).ok(),
+                  "Raw buildRigBindMapping must succeed");
+            Pose64 bp{};
+            bp.count = kChain;
+            for (uint32_t i = 0u; i < kChain; ++i) bp.local[i] = bindLocal[i];
+            std::array<AeRigDualQuatV1, kChain> tmpPal{};
+            WorldPose64 wpBind{};
+            check(pose64ToDualQuatPalette(tmp, bp, nullptr, tmpPal.data(), &wpBind).ok(),
+                  "Bind FK for 360+ test must succeed");
+            for (uint32_t i = 0u; i < kChain; ++i) {
+                const Quat rInv = wpBind.rot[i].conjugate();
+                const Vec3 tInv = rInv.rotate(-wpBind.pos[i]);
+                const ae::geo::Mat4 ibm = ae::geo::Mat4::fromTRS(
+                    {tInv.x, tInv.y, tInv.z}, {rInv.x, rInv.y, rInv.z, rInv.w}, {1.0f, 1.0f, 1.0f});
+                std::memcpy(&ibmFloats[i * 16u], ibm.m, 16u * sizeof(float));
+            }
+        }
+
+        RigBindMapping chainMap{};
+        check(buildRigBindMapping(kChain, parents.data(), bindLocal.data(), ibmFloats.data(),
+                                  NonUniformScalePolicy::RejectStrict, chainMap).ok(),
+              "Chain RigBindMapping with rotated IBMs must succeed");
+
+        std::array<AeRigDualQuatV1, kChain> prevPal{};
+        std::array<AeRigDualQuatV1, kChain> currPal{};
+        std::array<AeRigDualQuatV1, kChain> faultPal{};
+        bool hasPrev = false;
+        uint32_t remainSum = 0u;
+        uint32_t temporalRootFlips = 0u;
+        float maxFaultVtxDiff = 0.0f;
+
+        constexpr uint32_t kSpinFrames = 120u;
+        for (uint32_t f = 0u; f < kSpinFrames; ++f) {
+            const float u = static_cast<float>(f) / static_cast<float>(kSpinFrames - 1u);
+            Pose64 p{};
+            p.count = kChain;
+            for (uint32_t i = 0u; i < kChain; ++i) p.local[i] = bindLocal[i];
+            // Root sweeps full 720 degrees (4*pi); children independently sweep 540+ degrees across X/Y/Z
+            p.local[0].r = Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, u * 2.0f * kTwoPi);
+            for (uint32_t i = 1u; i < kChain; ++i) {
+                const Vec3 ax = normalize({detSin(static_cast<float>(i)), 0.7f, detCos(static_cast<float>(i))});
+                p.local[i].r = Quat::normalize(bindLocal[i].r * Quat::fromAxisAngle(ax, u * 1.5f * kTwoPi * (1.0f + 0.1f * static_cast<float>(i))));
+            }
+
+            const RigBridgeDiagnostics d = pose64ToDualQuatPalette(
+                chainMap, p, hasPrev ? prevPal.data() : nullptr, currPal.data());
+            check(d.ok() && d.antipodal_flips_remaining == 0u, "360+ trajectory must have 0 remaining antipodal flips");
+            remainSum += d.antipodal_flips_remaining;
+
+            // Verify root temporal continuity
+            if (hasPrev) {
+                const float rdot = currPal[0].real[0] * prevPal[0].real[0] +
+                                   currPal[0].real[1] * prevPal[0].real[1] +
+                                   currPal[0].real[2] * prevPal[0].real[2] +
+                                   currPal[0].real[3] * prevPal[0].real[3];
+                if (rdot < 0.0f) ++temporalRootFlips;
+            }
+            // Verify every parent-child edge has dot >= 0
+            for (uint32_t i = 1u; i < kChain; ++i) {
+                const uint32_t par = static_cast<uint32_t>(parents[i]);
+                const float pdot = currPal[par].real[0] * currPal[i].real[0] +
+                                   currPal[par].real[1] * currPal[i].real[1] +
+                                   currPal[par].real[2] * currPal[i].real[2] +
+                                   currPal[par].real[3] * currPal[i].real[3];
+                check(pdot >= 0.0f, "Every parent-child joint pair must be hemisphere aligned (dot >= 0)");
+            }
+
+            // Inject deliberate antipodal faults on every odd bone and verify alignDualQuatPaletteHemisphere recovers exact skinning
+            faultPal = currPal;
+            for (uint32_t i = 1u; i < kChain; i += 2u) {
+                for (int c = 0; c < 4; ++c) {
+                    faultPal[i].real[c] = -faultPal[i].real[c];
+                    faultPal[i].dual[c] = -faultPal[i].dual[c];
+                }
+            }
+            const RigBridgeDiagnostics fd = alignDualQuatPaletteHemisphere(
+                chainMap, hasPrev ? prevPal.data() : nullptr, faultPal.data());
+            check(fd.ok() && fd.antipodal_flips_remaining == 0u && fd.antipodal_flips_corrected >= 5u,
+                  "alignDualQuatPaletteHemisphere must correct all injected antipodal faults");
+
+            const uint16_t j4[4] = {2u, 3u, 4u, 0u};
+            const float    w4[4] = {0.4f, 0.35f, 0.25f, 0.0f};
+            const Vec3 vTest{0.05f, 0.55f, 0.08f};
+            const Vec3 pClean = skinPointDualQuat(currPal.data(), kChain, j4, w4, vTest);
+            const Vec3 pFault = skinPointDualQuat(faultPal.data(), kChain, j4, w4, vTest);
+            maxFaultVtxDiff = std::max(maxFaultVtxDiff, length(pClean - pFault));
+
+            for (uint32_t i = 0u; i < kChain; ++i) {
+                for (int c = 0; c < 4; ++c) {
+                    outRigSha.updateCanonicalF32(currPal[i].real[c]);
+                    outRigSha.updateCanonicalF32(currPal[i].dual[c]);
+                    outAllSha.updateCanonicalF32(currPal[i].real[c]);
+                    outAllSha.updateCanonicalF32(currPal[i].dual[c]);
+                }
+            }
+
+            prevPal = currPal;
+            hasPrev = true;
+        }
+        check(remainSum == 0u && temporalRootFlips == 0u && maxFaultVtxDiff < 1e-6f,
+              "720-deg multi-joint trajectory must maintain 0 antipodal flips and exact fault recovery");
+    }
+
+    // 6f. Explicit optional compressMorphWeightsTopK (reports exact dropped_count, deterministic tie-break)
+    {
+        std::array<float, 64> w64{};
+        for (uint32_t m = 0u; m < 64u; ++m) {
+            // Deliberate ties on pairs (m, m+1) to test deterministic channel_index ASC tie-breaking
+            w64[m] = (m < 40u) ? (0.01f * static_cast<float>((m / 2u) + 1u)) : 0.0f;
+        }
+        w64[50] = -0.95f; // highest |w| (negative weight)
+        w64[12] =  0.80f;
+        w64[4]  =  0.80f; // tie with 12 -> channel 4 must precede channel 12!
+
+        RigMorphTopKResult topk{};
+        uint32_t dropped = 999u;
+        const RigBridgeDiagnostics td = compressMorphWeightsTopK(w64.data(), 64u, 16u, topk, &dropped);
+        check(td.ok(), "compressMorphWeightsTopK must succeed");
+        // Active channels: 0..39 (40) + channel 50 (1) = 41 active; keep 16 -> dropped = 25
+        check(topk.count == 16u && topk.dropped_count == 25u && dropped == 25u,
+              "compressMorphWeightsTopK must explicitly report exact dropped_count=25");
+        check(topk.source_channel[0] == 50u && topk.weights[0] == -0.95f,
+              "Top-1 channel must be 50 (-0.95)");
+        check(topk.source_channel[1] == 4u && topk.source_channel[2] == 12u,
+              "Tied |w|=0.80 must break deterministically by channel_index ASC (4 before 12)");
+
+        for (uint32_t i = 0u; i < topk.count; ++i) {
+            const uint32_t ch = topk.source_channel[i];
+            outRigSha.update(&ch, sizeof(ch));
+            outRigSha.updateCanonicalF32(topk.weights[i]);
+        }
+    }
+
+    // 6g. Boundary hardening: singular zero-scale matrix under DecomposeSeparate, corrupted eval_order, NaN/Inf time
+    {
+        float singularIbm[16]{};
+        singularIbm[15] = 1.0f; // zero 3x3 scale columns
+        const RigMatrixDecomp sd = decomposeRigMatrix4(singularIbm);
+        check(sd.status == RigBridgeStatus::ErrInvalidAsset && sd.uniform_scale == 0.0f,
+              "decomposeRigMatrix4 must reject singular zero-scale matrix as ErrInvalidAsset");
+
+        const int16_t oneParent[1] = {-1};
+        const BoneTRS oneTrs[1]    = {{{0.0f, 0.0f, 0.0f}, Quat::identity(), 1.0f}};
+        RigBindMapping sentinelMap{};
+        sentinelMap.bone_count = 7u;
+        const RigBridgeDiagnostics singBuild = buildRigBindMapping(
+            1u, oneParent, oneTrs, singularIbm, NonUniformScalePolicy::DecomposeSeparate, sentinelMap);
+        check(singBuild.status == RigBridgeStatus::ErrInvalidAsset && sentinelMap.bone_count == 7u,
+              "buildRigBindMapping must fail closed on singular IBM even under DecomposeSeparate");
+
+        // Corrupted eval_order (child precedes parent) must fail closed without touching out_palette
+        RigBindMapping badOrder{};
+        badOrder.bone_count = 2u;
+        badOrder.parent[0] = -1;
+        badOrder.parent[1] = 0;
+        badOrder.eval_order[0] = 1u; // child before parent!
+        badOrder.eval_order[1] = 0u;
+        ae::motion::Pose64 twoPose{};
+        twoPose.count = 2u;
+        AeRigDualQuatV1 guardPal[2]{};
+        guardPal[0].real[0] = 77.0f;
+        const RigBridgeDiagnostics badDiag = pose64ToDualQuatPalette(badOrder, twoPose, nullptr, guardPal);
+        check(badDiag.status == RigBridgeStatus::ErrCycleDetected && guardPal[0].real[0] == 77.0f,
+              "pose64ToDualQuatPalette must fail closed on invalid eval_order without touching out_palette");
+
+        // Non-finite time / duration must clamp deterministically to 0.0f
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        check(ae::geo::GltfAnimPlayer::wrapTimeDeterministic(qnan, 1.0f, false) == 0.0f &&
+              ae::geo::GltfAnimPlayer::wrapTimeDeterministic(pinf, 1.0f, true) == 0.0f &&
+              ae::geo::GltfAnimPlayer::wrapTimeDeterministic(0.5f, pinf, true) == 0.0f,
+              "wrapTimeDeterministic must return 0.0f on NaN/Inf time or duration");
+    }
+
+    std::printf("[V014_ANIM][PASS] Test 6c-g RigBridge Fail-Closed Caps (65 bones/65 morphs), Non-Uniform Scale, 720-deg Antipodal (0 flips), Top-K, Boundary Hardening\n");
+}
+
 } // namespace
 
 int main() {
-    DetSha256 shaRetarget{}, shaSwingTwist{}, shaIk6Dof{}, shaPhaseDiag{}, shaCombined{};
+    DetSha256 shaRetarget{}, shaSwingTwist{}, shaIk6Dof{}, shaPhaseDiag{}, shaRigBridge{}, shaCombined{};
 
     testProportionalRetargeting(shaRetarget, shaCombined);
     testSwingTwistLimits(shaSwingTwist, shaCombined);
     testTwoBoneIk6Dof(shaIk6Dof, shaCombined);
     testPhaseSocketAndDiagnostics(shaPhaseDiag, shaCombined);
     testKinematicsHardeningRegressions();
+    testRigBridgeAlgebraAndParity(shaRigBridge, shaCombined);
 
-    char hexRetarget[65]{}, hexSwingTwist[65]{}, hexIk6Dof[65]{}, hexPhaseDiag[65]{}, hexCombined[65]{};
+    char hexRetarget[65]{}, hexSwingTwist[65]{}, hexIk6Dof[65]{}, hexPhaseDiag[65]{}, hexRigBridge[65]{}, hexCombined[65]{};
     shaRetarget.finalizeHex(hexRetarget);
     shaSwingTwist.finalizeHex(hexSwingTwist);
     shaIk6Dof.finalizeHex(hexIk6Dof);
     shaPhaseDiag.finalizeHex(hexPhaseDiag);
+    shaRigBridge.finalizeHex(hexRigBridge);
     shaCombined.finalizeHex(hexCombined);
 
     std::printf("V014_HASH RETARGET_SHA256=%s\n", hexRetarget);
     std::printf("V014_HASH SWING_TWIST_SHA256=%s\n", hexSwingTwist);
     std::printf("V014_HASH IK6DOF_SHA256=%s\n", hexIk6Dof);
     std::printf("V014_HASH PHASE_SOCKET_DIAG_SHA256=%s\n", hexPhaseDiag);
+    std::printf("V014_HASH RIG_BRIDGE_SHA256=%s\n", hexRigBridge);
+    std::printf("V014_HASH RIG_POSE_V1_LAYOUT_HASH=0x%016llx\n",
+                static_cast<unsigned long long>(ae_rig_pose_v1_compute_layout_hash()));
     std::printf("V014_HASH COMBINED_SHA256=%s\n", hexCombined);
 
     if (gFailures != 0) {
         std::fprintf(stderr, "[V014_ANIM][SUMMARY] FAILED with %d error(s)\n", gFailures);
         return 1;
     }
-    std::printf("[V014_ANIM][SUMMARY] ALL 5 PURE MATHEMATICAL KINEMATICS CHECKS PASSED\n");
+    std::printf("[V014_ANIM][SUMMARY] ALL 6 PURE MATHEMATICAL KINEMATICS & RIG BRIDGE CHECKS PASSED\n");
     return 0;
 }

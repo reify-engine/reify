@@ -818,7 +818,7 @@ int main(int argc, char** argv) {
             uint32_t synBones = 0;
             size_t synUnique = 0;
             const uint64_t synHash = runAnimPlayer60Frames(synAsset, "synthetic_rig32", synBones, synUnique);
-            require(synBones == 32u, "synthetic rig must populate all 32 AE-RIG-26+6 slots");
+            require(synBones == ae::geo::kMaxRigBones, "synthetic rig must populate all kMaxRigBones slots");
             pa["synthetic_32bone_60f_xxh3"] = hex64(synHash);
             pa["synthetic_active_bones"]    = static_cast<int64_t>(synBones);
             pa["synthetic_unique_poses"]    = static_cast<int64_t>(synUnique);

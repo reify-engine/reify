@@ -8,10 +8,17 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace ae::geo {
 
 namespace {
+
+inline bool isFiniteF32(float v) noexcept {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
 
 inline float canonicalizeZero(float v) noexcept {
     return (v == 0.0f) ? 0.0f : v;
@@ -78,6 +85,88 @@ inline Mat4 detMat4Mul(const Mat4& a, const Mat4& b) noexcept {
     return out;
 }
 
+inline void locateKeyframeInterval(const std::vector<float>& times,
+                                   float timeSec,
+                                   size_t& outI0,
+                                   size_t& outI1,
+                                   float& outAlpha,
+                                   float& outDt) noexcept {
+    const size_t nK = times.size();
+    outI0    = 0u;
+    outI1    = 0u;
+    outAlpha = 0.0f;
+    outDt    = 0.0f;
+
+    if (nK <= 1u || timeSec <= times.front()) {
+        outI0 = outI1 = 0u;
+    } else if (timeSec >= times.back()) {
+        outI0 = outI1 = nK - 1u;
+    } else {
+        auto it = std::upper_bound(times.begin(), times.end(), timeSec);
+        outI1 = static_cast<size_t>(std::distance(times.begin(), it));
+        outI0 = (outI1 > 0u) ? (outI1 - 1u) : 0u;
+        outDt = times[outI1] - times[outI0];
+        if (outDt > 1e-8f) {
+            outAlpha = (timeSec - times[outI0]) / outDt;
+            if (outAlpha < 0.0f) outAlpha = 0.0f;
+            if (outAlpha > 1.0f) outAlpha = 1.0f;
+        }
+    }
+}
+
+inline bool sampleWeightsChannelDeterministic(const ImportedAnimChannel& ch,
+                                              float timeSec,
+                                              std::vector<float>& ioWeights) {
+    if (ch.path != AnimPath::Weights || ch.times.empty()) return false;
+    const uint32_t C = ch.components;
+    if (C == 0u || C > kMaxRigMorphWeights) return false;
+
+    const size_t nK = ch.times.size();
+    const size_t stride = (ch.interpolation == AnimInterpolation::CubicSpline) ? (3u * C) : C;
+    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) return false;
+
+    size_t i0 = 0u, i1 = 0u;
+    float alpha = 0.0f, dt = 0.0f;
+    locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt);
+
+    if (ioWeights.size() < C) ioWeights.resize(C, 0.0f);
+
+    if (ch.interpolation == AnimInterpolation::Step || i0 == i1) {
+        const size_t valOff = (ch.interpolation == AnimInterpolation::CubicSpline) ? C : 0u;
+        const size_t base   = i0 * stride + valOff;
+        for (uint32_t k = 0u; k < C; ++k) {
+            ioWeights[k] = canonicalizeZero(ch.values[base + k]);
+        }
+    } else if (ch.interpolation == AnimInterpolation::Linear) {
+        const float* v0 = &ch.values[i0 * C];
+        const float* v1 = &ch.values[i1 * C];
+        for (uint32_t k = 0u; k < C; ++k) {
+            ioWeights[k] = canonicalizeZero(v0[k] + (v1[k] - v0[k]) * alpha);
+        }
+    } else {
+        // Exact glTF 2.0 CubicSpline Hermite basis (zero FMA, explicit parenthesization)
+        const float t   = alpha;
+        const float t2  = t * t;
+        const float t3  = t2 * t;
+        const float h00 = (2.0f * t3 - 3.0f * t2) + 1.0f;
+        const float h10 = ((t3 - 2.0f * t2) + t) * dt;
+        const float h01 = (-2.0f * t3) + (3.0f * t2);
+        const float h11 = (t3 - t2) * dt;
+
+        const float* v0 = &ch.values[i0 * stride + C];
+        const float* b0 = &ch.values[i0 * stride + 2u * C];
+        const float* a1 = &ch.values[i1 * stride + 0u];
+        const float* v1 = &ch.values[i1 * stride + C];
+
+        for (uint32_t k = 0u; k < C; ++k) {
+            const float p0 = h00 * v0[k] + h10 * b0[k];
+            const float p1 = h01 * v1[k] + h11 * a1[k];
+            ioWeights[k] = canonicalizeZero(p0 + p1);
+        }
+    }
+    return true;
+}
+
 inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
                                        float timeSec,
                                        Vec3& ioT,
@@ -89,27 +178,11 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
 
     const size_t nK = ch.times.size();
     const size_t stride = (ch.interpolation == AnimInterpolation::CubicSpline) ? (3u * C) : C;
-    if (ch.values.size() < nK * stride) return false;
+    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) return false;
 
-    size_t i0 = 0, i1 = 0;
-    float alpha = 0.0f;
-    float dt = 0.0f;
-
-    if (nK == 1u || timeSec <= ch.times.front()) {
-        i0 = i1 = 0u;
-    } else if (timeSec >= ch.times.back()) {
-        i0 = i1 = nK - 1u;
-    } else {
-        auto it = std::upper_bound(ch.times.begin(), ch.times.end(), timeSec);
-        i1 = static_cast<size_t>(std::distance(ch.times.begin(), it));
-        i0 = (i1 > 0u) ? (i1 - 1u) : 0u;
-        dt = ch.times[i1] - ch.times[i0];
-        if (dt > 1e-8f) {
-            alpha = (timeSec - ch.times[i0]) / dt;
-            if (alpha < 0.0f) alpha = 0.0f;
-            if (alpha > 1.0f) alpha = 1.0f;
-        }
-    }
+    size_t i0 = 0u, i1 = 0u;
+    float alpha = 0.0f, dt = 0.0f;
+    locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt);
 
     float res[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (ch.interpolation == AnimInterpolation::Step || i0 == i1) {
@@ -180,10 +253,53 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
     return false;
 }
 
+inline GltfAnimError makeError(GltfAnimErrorCode code,
+                               const char* codeStr,
+                               const std::string& msg,
+                               uint32_t required = 0u,
+                               uint32_t limit = 0u) {
+    GltfAnimError e{};
+    e.code     = code;
+    e.codeStr  = codeStr ? codeStr : "";
+    e.message  = msg;
+    e.required = required;
+    e.limit    = limit;
+    return e;
+}
+
+inline uint32_t meshMorphCount(const ImportedMesh& mesh) noexcept {
+    size_t cnt = mesh.defaultMorphWeights.size();
+    for (const auto& p : mesh.primitives) {
+        cnt = std::max(cnt, p.morphTargets.size());
+        cnt = std::max(cnt, p.defaultMorphWeights.size());
+    }
+    return static_cast<uint32_t>(cnt);
+}
+
+inline std::vector<float> extractMeshDefaultMorphWeights(const ImportedMesh& mesh) {
+    const uint32_t cnt = meshMorphCount(mesh);
+    std::vector<float> out(cnt, 0.0f);
+    if (!mesh.defaultMorphWeights.empty()) {
+        for (size_t i = 0; i < mesh.defaultMorphWeights.size() && i < out.size(); ++i) {
+            out[i] = canonicalizeZero(mesh.defaultMorphWeights[i]);
+        }
+    } else {
+        for (const auto& p : mesh.primitives) {
+            if (!p.defaultMorphWeights.empty()) {
+                for (size_t i = 0; i < p.defaultMorphWeights.size() && i < out.size(); ++i) {
+                    out[i] = canonicalizeZero(p.defaultMorphWeights[i]);
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 float GltfAnimPlayer::wrapTimeDeterministic(float timeSec, float durationSec, bool loop) noexcept {
-    if (!(durationSec > 0.0f)) return 0.0f;
+    if (!isFiniteF32(durationSec) || !(durationSec > 0.0f) || !isFiniteF32(timeSec)) return 0.0f;
     if (!loop) {
         if (timeSec <= 0.0f) return 0.0f;
         if (timeSec >= durationSec) return durationSec;
@@ -196,18 +312,78 @@ float GltfAnimPlayer::wrapTimeDeterministic(float timeSec, float durationSec, bo
     return canonicalizeZero(w);
 }
 
-bool GltfAnimPlayer::bind(const ImportedGltfAsset& asset, int skinIndex) {
-    bound_   = false;
-    hasSkin_ = false;
+bool GltfAnimPlayer::bind(const ImportedGltfAsset& asset, int skinIndex, GltfAnimError* outError) {
+    bound_             = false;
+    hasSkin_           = false;
     nodes_.clear();
     topoOrder_.clear();
-    skin_ = ImportedSkin{};
+    skin_              = ImportedSkin{};
     clips_.clear();
     rigSlotMapping_.clear();
+    nodeDefaultMorphWeights_.clear();
+    primaryMorphNode_  = -1;
+    primaryMorphCount_ = 0u;
+    lastError_         = GltfAnimError{};
 
-    if (!asset.ok || asset.nodes.empty()) return false;
-    if (skinIndex < -1) return false;
-    if (skinIndex > 0 && static_cast<size_t>(skinIndex) >= asset.skins.size()) return false;
+    auto fail = [&](GltfAnimError err) -> bool {
+        lastError_ = std::move(err);
+        if (outError) *outError = lastError_;
+        return false;
+    };
+
+    if (!asset.ok || asset.nodes.empty()) {
+        return fail(makeError(GltfAnimErrorCode::InvalidAsset, "INVALID_ASSET",
+                              "ImportedGltfAsset is not ok or contains zero nodes"));
+    }
+    if (skinIndex < -1) {
+        return fail(makeError(GltfAnimErrorCode::InvalidSkinIndex, "INVALID_SKIN_INDEX",
+                              "skinIndex < -1"));
+    }
+    if (skinIndex > 0 && static_cast<size_t>(skinIndex) >= asset.skins.size()) {
+        return fail(makeError(GltfAnimErrorCode::InvalidSkinIndex, "INVALID_SKIN_INDEX",
+                              "skinIndex out of range"));
+    }
+
+    // Fail-closed joint cap validation (> 64 skin joints -> RIG_LIMIT_EXCEEDED)
+    if (skinIndex >= 0 && static_cast<size_t>(skinIndex) < asset.skins.size()) {
+        const size_t jc = asset.skins[static_cast<size_t>(skinIndex)].jointNodeIndices.size();
+        if (jc > kMaxRigBones) {
+            return fail(makeError(
+                GltfAnimErrorCode::RigLimitExceeded,
+                "RIG_LIMIT_EXCEEDED",
+                "Skin joint count (" + std::to_string(jc) + ") exceeds kMaxRigBones (" +
+                    std::to_string(kMaxRigBones) + ")",
+                static_cast<uint32_t>(jc),
+                kMaxRigBones));
+        }
+    }
+
+    // Fail-closed morph cap validation (> 64 morph targets/weights -> RIG_LIMIT_EXCEEDED)
+    for (const auto& mesh : asset.meshes) {
+        const uint32_t mc = meshMorphCount(mesh);
+        if (mc > kMaxRigMorphWeights) {
+            return fail(makeError(
+                GltfAnimErrorCode::RigLimitExceeded,
+                "RIG_LIMIT_EXCEEDED",
+                "Mesh morph target count (" + std::to_string(mc) + ") exceeds kMaxRigMorphWeights (" +
+                    std::to_string(kMaxRigMorphWeights) + ")",
+                mc,
+                kMaxRigMorphWeights));
+        }
+    }
+    for (const auto& clip : asset.animations) {
+        for (const auto& ch : clip.channels) {
+            if (ch.path == AnimPath::Weights && ch.components > kMaxRigMorphWeights) {
+                return fail(makeError(
+                    GltfAnimErrorCode::RigLimitExceeded,
+                    "RIG_LIMIT_EXCEEDED",
+                    "Animation Weights channel morph count (" + std::to_string(ch.components) +
+                        ") exceeds kMaxRigMorphWeights (" + std::to_string(kMaxRigMorphWeights) + ")",
+                    ch.components,
+                    kMaxRigMorphWeights));
+            }
+        }
+    }
 
     nodes_ = asset.nodes;
     clips_ = asset.animations;
@@ -237,7 +413,45 @@ bool GltfAnimPlayer::bind(const ImportedGltfAsset& asset, int skinIndex) {
         hasSkin_ = !skin_.jointNodeIndices.empty();
     }
 
-    // Default 1:1 sequential mapping onto AE-RIG-26 / 32-bone slots [0..31]
+    // Extract per-node default morph target weights and select primary morph node deterministically
+    nodeDefaultMorphWeights_.resize(nNodes);
+    for (size_t i = 0; i < nNodes; ++i) {
+        const int mi = nodes_[i].meshIndex;
+        if (mi >= 0 && static_cast<size_t>(mi) < asset.meshes.size()) {
+            nodeDefaultMorphWeights_[i] = extractMeshDefaultMorphWeights(asset.meshes[static_cast<size_t>(mi)]);
+        }
+    }
+    // Also account for nodes targeted by Weights channels even if no static mesh default weights exist
+    for (const auto& clip : clips_) {
+        for (const auto& ch : clip.channels) {
+            if (ch.path == AnimPath::Weights && ch.targetNode >= 0 &&
+                static_cast<size_t>(ch.targetNode) < nNodes) {
+                auto& dst = nodeDefaultMorphWeights_[static_cast<size_t>(ch.targetNode)];
+                if (dst.size() < ch.components) dst.resize(ch.components, 0.0f);
+            }
+        }
+    }
+    // Prefer the skinned mesh node bound to `skinIndex`; otherwise first node with morph weights
+    if (hasSkin_) {
+        for (size_t i = 0; i < nNodes; ++i) {
+            if (nodes_[i].skinIndex == skinIndex && !nodeDefaultMorphWeights_[i].empty()) {
+                primaryMorphNode_  = static_cast<int>(i);
+                primaryMorphCount_ = static_cast<uint32_t>(nodeDefaultMorphWeights_[i].size());
+                break;
+            }
+        }
+    }
+    if (primaryMorphNode_ < 0) {
+        for (size_t i = 0; i < nNodes; ++i) {
+            if (!nodeDefaultMorphWeights_[i].empty()) {
+                primaryMorphNode_  = static_cast<int>(i);
+                primaryMorphCount_ = static_cast<uint32_t>(nodeDefaultMorphWeights_[i].size());
+                break;
+            }
+        }
+    }
+
+    // Default 1:1 sequential mapping onto 64-bone canonical slots [0..63]
     const size_t mapCount = hasSkin_ ? skin_.jointNodeIndices.size() : nNodes;
     rigSlotMapping_.resize(mapCount, -1);
     for (size_t i = 0; i < mapCount && i < kMaxRigBones; ++i) {
@@ -245,6 +459,7 @@ bool GltfAnimPlayer::bind(const ImportedGltfAsset& asset, int skinIndex) {
     }
 
     bound_ = true;
+    if (outError) *outError = lastError_;
     return true;
 }
 
@@ -269,13 +484,23 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
         pose.rigGlobalMatrices[b] = Mat4::identity();
         pose.rigSkinMatrices[b]   = Mat4::identity();
     }
-    if (!bound_) return pose;
-    if (clipIndex < -1) return pose;
-    if (clipIndex >= 0 && static_cast<size_t>(clipIndex) >= clips_.size()) return pose;
+    pose.morphWeights.fill(0.0f);
+
+    if (!bound_) {
+        pose.error = makeError(GltfAnimErrorCode::NotBound, "NOT_BOUND",
+                               "GltfAnimPlayer::sample called before successful bind()");
+        return pose;
+    }
+    if (clipIndex < -1 || (clipIndex >= 0 && static_cast<size_t>(clipIndex) >= clips_.size())) {
+        pose.error = makeError(GltfAnimErrorCode::InvalidClipIndex, "INVALID_CLIP_INDEX",
+                               "clipIndex out of range");
+        return pose;
+    }
 
     const size_t nNodes = nodes_.size();
     pose.nodeLocalMatrices.resize(nNodes, Mat4::identity());
     pose.nodeGlobalMatrices.resize(nNodes, Mat4::identity());
+    pose.nodeMorphWeights = nodeDefaultMorphWeights_;
 
     std::vector<Vec3> curT(nNodes);
     std::vector<Quat> curR(nNodes);
@@ -295,9 +520,37 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
         for (const auto& ch : clip.channels) {
             if (ch.targetNode < 0 || static_cast<size_t>(ch.targetNode) >= nNodes) continue;
             const size_t ni = static_cast<size_t>(ch.targetNode);
-            if (sampleChannelDeterministic(ch, sampledT, curT[ni], curR[ni], curS[ni])) {
+            if (ch.path == AnimPath::Weights) {
+                if (ch.components > kMaxRigMorphWeights) {
+                    AnimSamplePose errPose;
+                    for (uint32_t b = 0; b < kMaxRigBones; ++b) {
+                        errPose.rigLocalMatrices[b]  = Mat4::identity();
+                        errPose.rigGlobalMatrices[b] = Mat4::identity();
+                        errPose.rigSkinMatrices[b]   = Mat4::identity();
+                    }
+                    errPose.morphWeights.fill(0.0f);
+                    errPose.error = makeError(
+                        GltfAnimErrorCode::RigLimitExceeded,
+                        "RIG_LIMIT_EXCEEDED",
+                        "Weights channel morph count exceeds kMaxRigMorphWeights (64)",
+                        ch.components,
+                        kMaxRigMorphWeights);
+                    return errPose;
+                }
+                (void)sampleWeightsChannelDeterministic(ch, sampledT, pose.nodeMorphWeights[ni]);
+            } else if (sampleChannelDeterministic(ch, sampledT, curT[ni], curR[ni], curS[ni])) {
                 animated[ni] = 1u;
             }
+        }
+    }
+
+    // Populate primary canonical morph weight array
+    if (primaryMorphNode_ >= 0 && static_cast<size_t>(primaryMorphNode_) < pose.nodeMorphWeights.size()) {
+        const auto& mw = pose.nodeMorphWeights[static_cast<size_t>(primaryMorphNode_)];
+        const uint32_t mc = static_cast<uint32_t>(std::min<size_t>(mw.size(), kMaxRigMorphWeights));
+        pose.morphWeightCount = mc;
+        for (uint32_t m = 0u; m < mc; ++m) {
+            pose.morphWeights[m] = canonicalizeZero(mw[m]);
         }
     }
 
@@ -324,7 +577,7 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
         }
     }
 
-    // Compute skinning matrices & populate AE-RIG-26 / 32-bone fixed slots
+    // Compute skinning matrices & populate 64-bone fixed slots
     uint32_t maxSlotPlusOne = 0u;
     if (hasSkin_) {
         const size_t nJ = skin_.jointNodeIndices.size();
@@ -354,7 +607,7 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
             }
         }
     } else {
-        // Unskinned node-animated GLB (e.g. InterpolationTest.glb): expose nodes in AE-RIG-26/32 slots
+        // Unskinned node-animated GLB (e.g. InterpolationTest.glb): expose nodes in 64-bone slots
         for (size_t i = 0; i < nNodes && i < rigSlotMapping_.size(); ++i) {
             const int slot = rigSlotMapping_[i];
             if (slot >= 0 && static_cast<uint32_t>(slot) < kMaxRigBones) {
@@ -379,7 +632,7 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
 
 uint64_t GltfAnimPlayer::computePoseHash(const AnimSamplePose& pose) noexcept {
     std::vector<uint8_t> buf;
-    buf.reserve(4096u);
+    buf.reserve(8192u);
     ae::core::LeWriter w(buf);
 
     auto writeMat = [&](const Mat4& m) {
@@ -405,6 +658,11 @@ uint64_t GltfAnimPlayer::computePoseHash(const AnimSamplePose& pose) noexcept {
         writeMat(pose.rigLocalMatrices[b]);
         writeMat(pose.rigGlobalMatrices[b]);
         writeMat(pose.rigSkinMatrices[b]);
+    }
+
+    w.write_u32(pose.morphWeightCount);
+    for (uint32_t m = 0u; m < pose.morphWeightCount && m < kMaxRigMorphWeights; ++m) {
+        w.write_f32(canonicalizeZero(pose.morphWeights[m]));
     }
 
     return ae::core::xxh3_64(buf.data(), buf.size(), 0x414E494D504F5345ULL);
