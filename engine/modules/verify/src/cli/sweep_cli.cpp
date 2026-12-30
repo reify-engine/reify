@@ -696,13 +696,20 @@ int runSweepCli(const SweepCliOptions& opts) {
 
     std::map<uint64_t, ae::gfx::T1FrameRecorder> tickRecordersRaw;
     std::map<uint64_t, ae::gfx::T1FrameRecorder> tickRecorders;
+    std::map<uint64_t, std::vector<uint8_t>>     tickStates;
+    std::map<uint64_t, std::vector<uint8_t>>     tickPrevStates;
     uint32_t tick_hz = 60u;
+    SkinnedMeshSlotPool slotPool;
+    ProbedRigPoseV1 probedRig{};
+    GamePlugin plugin;
+    bool hasPlugin = false;
 
     if (!opts.game_so.empty()) {
         const auto cfgBytes = readOptionalBytes(opts.config_path);
         const auto dpBytes  = readOptionalBytes(opts.data_pack_path);
-        GamePlugin plugin;
         plugin.load(opts.game_so);
+        hasPlugin = true;
+        probedRig = probeRigPoseV1FromSymbol(plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
         const AeGameV3* api     = plugin.v3Api();
         const AeGameSpecV3& spc = plugin.v3Spec();
         tick_hz = (spc.clock.tick_num > 0u && spc.clock.tick_den >= spc.clock.tick_num)
@@ -734,13 +741,23 @@ int runSweepCli(const SweepCliOptions& opts) {
                 }
             }
             tickRecordersRaw[t] = r;
-            if (hasManifest) {
-                std::string poseErr;
-                (void)applyManifestSkinPosesToRecorder(
-                    bindRes, r, t, tick_hz, "", false, 0.0f, nullptr, false, &poseErr);
-                if (!poseErr.empty()) {
-                    throw std::runtime_error("sweep: skinned pose sampling failed at tick " +
-                                             std::to_string(t) + ": " + poseErr);
+            if (probedRig.present && curState && prvState && plugin.stateBytes() > 0u) {
+                tickStates[t].assign(
+                    static_cast<const uint8_t*>(curState),
+                    static_cast<const uint8_t*>(curState) + plugin.stateBytes());
+                tickPrevStates[t].assign(
+                    static_cast<const uint8_t*>(prvState),
+                    static_cast<const uint8_t*>(prvState) + plugin.stateBytes());
+            }
+            if (hasManifest || probedRig.present) {
+                const auto rrep = applyUnifiedRigPosesToVulkanRecorder(
+                    bindRes, renderer, slotPool, r,
+                    probedRig.present ? &probedRig : nullptr,
+                    curState, prvState, 1.0, t, tick_hz,
+                    "", false, 0.0f, nullptr, false);
+                if (!rrep.ok) {
+                    throw std::runtime_error("sweep: rig pose apply failed at tick " +
+                                             std::to_string(t) + ": " + rrep.error_message);
                 }
             }
             tickRecorders[t] = std::move(r);
@@ -907,11 +924,12 @@ int runSweepCli(const SweepCliOptions& opts) {
         tbl.push_light(&baseRecRaw, &sun);
 
         baseRec = baseRecRaw;
-        std::string poseErr;
-        (void)applyManifestSkinPosesToRecorder(
-            bindRes, baseRec, opts.tick, tick_hz, "", false, 0.0f, nullptr, false, &poseErr);
-        if (!poseErr.empty()) {
-            throw std::runtime_error("sweep: skinned pose sampling failed: " + poseErr);
+        const auto rrep = applyUnifiedRigPosesToVulkanRecorder(
+            bindRes, renderer, slotPool, baseRec,
+            nullptr, nullptr, nullptr, 1.0, opts.tick, tick_hz,
+            "", false, 0.0f, nullptr, false);
+        if (!rrep.ok) {
+            throw std::runtime_error("sweep: skinned pose sampling failed: " + rrep.error_message);
         }
     }
 
@@ -923,17 +941,30 @@ int runSweepCli(const SweepCliOptions& opts) {
 
     for (uint32_t k = 0u; k < cand_jsons.size(); ++k) {
         auto cs = buildCandidateFromJson(cand_jsons[k], baseRec.camera(), k);
-        if (cs.has_anim_phase && hasManifest) {
+        if (cs.has_anim_phase && (hasManifest || probedRig.present)) {
+            const uint64_t ct = cs.has_tick ? cs.tick : opts.tick;
             const ae::gfx::T1FrameRecorder& srcRaw =
                 (cs.has_tick && tickRecordersRaw.count(cs.tick)) ? tickRecordersRaw.at(cs.tick) : baseRecRaw;
             phaseRecorders.push_back(srcRaw);
-            std::string poseErr;
-            (void)applyManifestSkinPosesToRecorder(
-                bindRes, phaseRecorders.back(), cs.has_tick ? cs.tick : opts.tick, tick_hz,
-                "", true, cs.anim_phase, nullptr, true, &poseErr);
-            if (!poseErr.empty()) {
+            AlignedStateBuffer curAligned(hasPlugin ? plugin.stateBytes() : 16u, hasPlugin ? plugin.stateAlign() : 16u);
+            AlignedStateBuffer prvAligned(hasPlugin ? plugin.stateBytes() : 16u, hasPlugin ? plugin.stateAlign() : 16u);
+            const void* curPtr = nullptr;
+            const void* prvPtr = nullptr;
+            if (probedRig.present && tickStates.count(ct) && tickPrevStates.count(ct) &&
+                tickStates[ct].size() == plugin.stateBytes()) {
+                std::memcpy(curAligned.data(), tickStates[ct].data(), plugin.stateBytes());
+                std::memcpy(prvAligned.data(), tickPrevStates[ct].data(), plugin.stateBytes());
+                curPtr = curAligned.data();
+                prvPtr = prvAligned.data();
+            }
+            const auto rrep = applyUnifiedRigPosesToVulkanRecorder(
+                bindRes, renderer, slotPool, phaseRecorders.back(),
+                (probedRig.present && curPtr) ? &probedRig : nullptr,
+                curPtr, prvPtr, 1.0, ct, tick_hz,
+                "", true, cs.anim_phase, nullptr, true);
+            if (!rrep.ok) {
                 throw std::runtime_error("sweep: anim_phase pose sampling failed for candidate '" +
-                                         cs.id + "': " + poseErr);
+                                         cs.id + "': " + rrep.error_message);
             }
             cs.scene_override = &phaseRecorders.back();
         } else if (cs.has_tick && tickRecorders.count(cs.tick)) {

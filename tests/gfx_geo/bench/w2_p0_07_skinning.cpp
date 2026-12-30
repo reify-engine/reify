@@ -1,4 +1,4 @@
-// Wave 2 Track B: P0-07 — Real 32-Bone GLB -> ae::anim::SkeletonRig -> Vulkan 1.4 GPU DQS Skinning
+// Wave 2 Track B: Real 32-Bone GLB -> ae::anim::SkeletonRig -> Vulkan 1.4 GPU DQS Skinning
 // Loads hero_swordsman_lod0.glb and boss_oni_warlord_lod0.glb via fastgltf, builds SkeletonRig (32 bones),
 // runs shaders/skin_dqs.comp on RTX PRO 6000, verifies exact CPU-vs-GPU vertex & helper-bone agreement,
 // and renders both GPU-skinned characters + weapons + wet basalt floor with embedded 2K PBR textures.
@@ -135,19 +135,19 @@ LoadedGlbCharacter loadGlbCharacter(const std::string& glbPath, const std::strin
     fastgltf::Parser parser;
     auto data = fastgltf::GltfDataBuffer::FromPath(glbPath);
     if (data.error() != fastgltf::Error::None) {
-        std::fprintf(stderr, "[P0-07] Cannot open GLB %s\n", glbPath.c_str());
+        std::fprintf(stderr, "Cannot open GLB %s\n", glbPath.c_str());
         std::exit(1);
     }
     auto assetExp = parser.loadGltfBinary(data.get(), std::filesystem::path(glbPath).parent_path(), fastgltf::Options::None);
     if (assetExp.error() != fastgltf::Error::None) {
-        std::fprintf(stderr, "[P0-07] Failed to parse GLB %s\n", glbPath.c_str());
+        std::fprintf(stderr, "Failed to parse GLB %s\n", glbPath.c_str());
         std::exit(1);
     }
     const auto& asset = assetExp.get();
 
     // 1. Parse 32-bone Skin + Node Hierarchy + InverseBindMatrices directly from GLB!
     if (asset.skins.empty()) {
-        std::fprintf(stderr, "[P0-07] GLB %s has no skin!\n", glbPath.c_str());
+        std::fprintf(stderr, "GLB %s has no skin!\n", glbPath.c_str());
         std::exit(1);
     }
     const auto& skin = asset.skins[0];
@@ -393,7 +393,7 @@ GpuSkinningSuiteResult run_p0_07_gpu_skinning(VulkanDevice& dev,
     auto& vk = dev.native();
     VkDevice d = vk.device();
 
-    std::cout << "[P0-07] Loading real 32-bone GLBs into Vulkan 1.4 GPU DQS Skinning pipeline...\n";
+    std::cout << "Loading real 32-bone GLBs into Vulkan 1.4 GPU DQS Skinning pipeline...\n";
     LoadedGlbCharacter hero = loadGlbCharacter(heroGlbPath, "hero_swordsman");
     LoadedGlbCharacter boss = loadGlbCharacter(bossGlbPath, "boss_oni_warlord");
     std::printf("  hero GLB: %zu verts, %zu tris, %d bones, %u helper-bone verts (j>=26)\n",
@@ -448,7 +448,7 @@ GpuSkinningSuiteResult run_p0_07_gpu_skinning(VulkanDevice& dev,
     {
         std::string lightErr;
         if (!vk.create_and_upload_lights(lights.data(), uint32_t(lights.size()), sizeof(GpuLight), bLights, lightErr)) {
-            fprintf(stderr, "[P1-03] p07 light upload rejected: %s\n", lightErr.c_str());
+            fprintf(stderr, "p07 light upload rejected: %s\n", lightErr.c_str());
             return res;
         }
     }
@@ -851,7 +851,7 @@ GpuSkinningSuiteResult run_p0_07_gpu_skinning(VulkanDevice& dev,
                    heroHelperErr < 1e-4 && bossHelperErr < 1e-4 &&
                    heroHelperMove > 0.01 && bossHelperMove > 0.01 &&
                    renderBitIdentical && st.nan_inf_count == 0);
-    std::printf("  [P0-07 Render 1080p n=%u] skin_dqs=%.4fms, pbr_draw=%.4fms, total_med=%.4fms (p99=%.4fms), NaN=%u, 3xBitId=%d -> %s\n",
+    std::printf("  [Render 1080p n=%u] skin_dqs=%.4fms, pbr_draw=%.4fms, total_med=%.4fms (p99=%.4fms), NaN=%u, 3xBitId=%d -> %s\n",
                 samples, medSkin, medDraw, medTot, p99Tot, st.nan_inf_count, renderBitIdentical, p007Ok ? "PASS" : "FAIL");
 
     std::ostringstream js;

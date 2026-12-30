@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Point -DCMAKE_PREFIX_PATH at your installed Reify SDK prefix (e.g. /opt/reify-sdk)
-find_package(Reify 0.1 CONFIG REQUIRED COMPONENTS core platform gfx ui audio audio_device session)
+find_package(Reify CONFIG REQUIRED COMPONENTS core platform gfx ui audio audio_device session)
 
 add_executable(macos_metal_minimal main.cpp)
 target_link_libraries(macos_metal_minimal PRIVATE

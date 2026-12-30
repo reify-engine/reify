@@ -177,9 +177,9 @@ void SessionV3::setSpeed(uint32_t num, uint32_t den) {
     const AeHostSpeedV3 next = ae_host_speed_v3_make(num, den);
     {
         std::unique_lock<std::mutex> l(m_);
-        // Serialize concurrent pause transitions so speed publication and paused input share one boundary.
+        // Serialize concurrent pause transitions and hot-reloads so speed publication shares one boundary.
         cv_.wait(l, [&] {
-            return !pauseTransitioning_ || stopping_ ||
+            return (!pauseTransitioning_ && !hotReloading_) || stopping_ ||
                    phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
         });
         if (speed_.speed_num == next.speed_num && speed_.speed_den == next.speed_den) return;
@@ -222,9 +222,9 @@ AeHostSpeedV3 SessionV3::currentSpeed() const {
 uint64_t SessionV3::pushInput(AeInputEventV3 ev, std::vector<uint8_t> payload) {
     const int64_t arrived = nowNs();
     std::unique_lock<std::mutex> l(m_);
-    // Wait out any in-flight pause transition so paused commands never race an active step.
+    // Wait out any in-flight pause transition or hot-reload so paused commands never race an active step.
     cv_.wait(l, [&] {
-        return !pauseTransitioning_ || stopping_ ||
+        return (!pauseTransitioning_ && !hotReloading_) || stopping_ ||
                phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
     });
     if (phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed) {
@@ -275,6 +275,11 @@ uint64_t SessionV3::pushInput(AeInputEventV3 ev, std::vector<uint8_t> payload) {
     queue_.push_back(WaitingInput{ticket, ev, std::move(payload), arrived});
     cv_.notify_all();
     return ticket;
+}
+
+size_t SessionV3::pendingInputCount() const {
+    std::lock_guard<std::mutex> g(m_);
+    return queue_.size() + (stepper_ ? stepper_->pendingPausedCount() : 0u);
 }
 
 void SessionV3::setInputFateTraceEnabled(bool enabled) {
@@ -555,12 +560,32 @@ void SessionV3::save(const std::string& path) const {
 }
 
 HotReloadResultV3 SessionV3::hotReload(const std::string& newLibraryPath) {
-    std::lock_guard<std::mutex> g(m_);
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] {
+        return (!hotReloading_ && !pauseTransitioning_) || stopping_ ||
+               phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
+    });
     if (!stepper_) {
         HotReloadResultV3 r{};
         r.error_message = "SessionV3 has no active stepper";
         return r;
     }
+    hotReloading_ = true;
+    struct HotReloadReset {
+        bool& flag;
+        std::condition_variable& cv;
+        ~HotReloadReset() {
+            flag = false;
+            cv.notify_all();
+        }
+    } guard{hotReloading_, cv_};
+
+    // Wake any paced wait or late-input amend window and wait until any in-flight step commits.
+    cv_.notify_all();
+    cv_.wait(l, [&] {
+        return !stepInProgress_ ||
+               phase_ == Phase::Ended || phase_ == Phase::Stopped || phase_ == Phase::Failed;
+    });
     return stepper_->hotReload(newLibraryPath);
 }
 
@@ -693,11 +718,15 @@ void SessionV3::loop() {
 
             {
                 std::unique_lock<std::mutex> l(m_);
-                // Wait while 0x PAUSED or pause transition is settling
-                while ((speed_.speed_num == 0u || pauseTransitioning_) && !stopping_) {
-                    phase_ = Phase::Paused;
+                // Wait while 0x PAUSED, pause transition, or hot-reload is settling
+                while ((speed_.speed_num == 0u || pauseTransitioning_ || hotReloading_) && !stopping_) {
+                    if (speed_.speed_num == 0u || pauseTransitioning_) {
+                        phase_ = Phase::Paused;
+                    }
                     cv_.notify_all();
-                    cv_.wait(l, [&] { return (speed_.speed_num > 0u && !pauseTransitioning_) || stopping_; });
+                    cv_.wait(l, [&] {
+                        return (speed_.speed_num > 0u && !pauseTransitioning_ && !hotReloading_) || stopping_;
+                    });
                 }
                 if (stopping_) break;
                 phase_ = Phase::Running;
@@ -710,10 +739,10 @@ void SessionV3::loop() {
 
                 if (req_.paced) {
                     cv_.wait_until(l, tpFromNs(edge), [&] {
-                        return stopping_ || speed_.speed_num == 0u || pauseTransitioning_;
+                        return stopping_ || speed_.speed_num == 0u || pauseTransitioning_ || hotReloading_;
                     });
                     if (stopping_) break;
-                    if (speed_.speed_num == 0u || pauseTransitioning_) {
+                    if (speed_.speed_num == 0u || pauseTransitioning_ || hotReloading_) {
                         edge = nowNs();
                         continue;
                     }
@@ -781,10 +810,11 @@ void SessionV3::loop() {
                     {
                         std::unique_lock<std::mutex> l(m_);
                         cv_.wait_until(l, tpFromNs(edge + lateWindowNs), [&] {
-                            return stopping_ || speed_.speed_num == 0u || pauseTransitioning_ || !queue_.empty();
+                            return stopping_ || speed_.speed_num == 0u || pauseTransitioning_ ||
+                                   hotReloading_ || !queue_.empty();
                         });
                         if (stopping_ || speed_.speed_num == 0u || pauseTransitioning_ ||
-                            queue_.empty() || nowNs() >= edge + lateWindowNs) {
+                            hotReloading_ || queue_.empty() || nowNs() >= edge + lateWindowNs) {
                             break;
                         }
                         lateGot.swap(queue_);

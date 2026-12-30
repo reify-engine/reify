@@ -379,7 +379,10 @@ void testExternalInstalledSdk(const std::string& buildRoot,
         sdkPrefix / "docs" / "REIFY_SDK.md",
         sdkPrefix / "docs" / "CHANGELOG.md",
         sdkPrefix / "docs" / "UNMEASURED.md",
-        sdkPrefix / "docs" / "UNMEASURED_v0.2.0.md",
+        sdkPrefix / "docs" / "UNMEASURED_v0.3.0.md",
+        sdkPrefix / "share" / "reify" / "examples" / "v3_playable_3d" / "game.cpp",
+        sdkPrefix / "share" / "reify" / "examples" / "v3_playable_3d" / "scene.json",
+        sdkPrefix / "share" / "reify" / "examples" / "v3_playable_3d" / "CMakeLists.txt",
         sdkPrefix / "docs" / "SUPPORTED_MODULES.md",
         sdkPrefix / "docs" / "SUPPORTED_MODULES.json",
         sdkPrefix / "schemas" / "abi.layout.json",
@@ -741,7 +744,7 @@ int main(int argc, char** argv) {
     if (!isSanitizedBuild()) {
         testExternalInstalledSdk(buildDir, cCompiler, cxxCompiler, workDir);
     } else {
-        std::cout << "[INFO] Sanitized build detected (P1-3 install guard active); "
+        std::cout << "[INFO] Sanitized build detected ; "
                   << "in-process & CLI gates 2(plan)/3/4 passed; full external SDK install runs in Release configs.\n";
     }
 

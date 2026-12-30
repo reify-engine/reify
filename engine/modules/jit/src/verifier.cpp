@@ -85,6 +85,7 @@ void markLoopPages(u64& mask64,
         const u64 p0 = start_byte >> ae::core::kCowPageShift;
         const u64 p1 = end_byte >> ae::core::kCowPageShift;
         const u64 cap = static_cast<u64>(kPageMaskWords) * 64u;
+        if (p0 >= cap) return;
         const u64 hi = (p1 < cap) ? p1 : (cap - 1u);
         for (u64 p = p0; p <= hi; ++p) {
             if (p < 64u) mask64 |= (1ULL << p);

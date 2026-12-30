@@ -956,7 +956,7 @@ void runGpuTests(const std::string& reify_bin,
                 "Corrupt GLB expected SCENE_MANIFEST_ASSET_LOAD_FAILED, got: " + cj2.dump());
     }
 
-    // (P0-1 regression) Batched view render_batched_views() MUST enforce identical strict SubmissionLedger:
+    //  Batched view render_batched_views() MUST enforce identical strict SubmissionLedger:
     //   1) 2,049 lights -> LIGHT_CAP_EXCEEDED (submitted=2049, dropped_light_cap=1)
     //   2) prev_transform[0] = NaN -> NON_FINITE_TRANSFORM (dropped_non_finite_transform=1)
     {
@@ -965,7 +965,7 @@ void runGpuTests(const std::string& reify_bin,
         dcfg.enable_validation = true;
         dcfg.enable_swapchain  = false;
         std::string verr;
-        require(vkDev.init(dcfg, verr), "P0-1 batched ledger VkDevice init failed: " + verr);
+        require(vkDev.init(dcfg, verr), "batched ledger VkDevice init failed: " + verr);
 
         ae::gfx::T1Renderer renderer;
         ae::gfx::T1RendererConfig rcfg{};
@@ -977,7 +977,7 @@ void runGpuTests(const std::string& reify_bin,
         rcfg.strict_submission = true;
         if (!shader_dir.empty()) rcfg.shader_spv_dir = shader_dir;
         std::string rerr;
-        require(renderer.init(vkDev, rcfg, rerr), "P0-1 batched ledger T1Renderer init failed: " + rerr);
+        require(renderer.init(vkDev, rcfg, rerr), "batched ledger T1Renderer init failed: " + rerr);
 
         ae::gfx::T1PbrMaterial mat{};
         mat.base_color_factor[0] = 0.7f; mat.base_color_factor[1] = 0.7f;
@@ -986,7 +986,7 @@ void runGpuTests(const std::string& reify_bin,
         std::vector<ae::gfx::ReifyVertex> verts;
         std::vector<uint32_t> indices;
         require(ae::verify::buildProceduralReifyMesh("unit_cube", {1.0f, 1.0f, 1.0f}, 1.0f, mid_mat, verts, indices),
-                "P0-1: buildProceduralReifyMesh unit_cube failed");
+                "buildProceduralReifyMesh unit_cube failed");
         const uint32_t mid_mesh = renderer.register_static_mesh(
             verts.data(), static_cast<uint32_t>(verts.size()),
             indices.data(), static_cast<uint32_t>(indices.size()));
@@ -1024,11 +1024,11 @@ void runGpuTests(const std::string& reify_bin,
             }
             ae::gfx::T1FrameStats st{};
             require(!renderer.render_batched_views(rec, views, false, st, nullptr),
-                    "P0-1: render_batched_views MUST reject 2,049 lights under strict_submission");
+                    "render_batched_views MUST reject 2,049 lights under strict_submission");
             require(st.ledger.submitted_lights == ae::gfx::T1_MAX_LIGHTS + 1u &&
                     st.ledger.dropped_light_cap == 1u &&
                     st.ledger.first_error.reason == ae::gfx::SubmissionDropReason::LightCap,
-                    "P0-1: render_batched_views light ledger mismatch");
+                    "render_batched_views light ledger mismatch");
         }
 
         // Case B: prev_transform[0] = NaN -> NON_FINITE_TRANSFORM
@@ -1040,14 +1040,14 @@ void runGpuTests(const std::string& reify_bin,
             tbl.push_instance_3d(&rec, &inst);
             ae::gfx::T1FrameStats st{};
             require(!renderer.render_batched_views(rec, views, false, st, nullptr),
-                    "P0-1: render_batched_views MUST reject NaN prev_transform under strict_submission");
+                    "render_batched_views MUST reject NaN prev_transform under strict_submission");
             require(st.ledger.dropped_non_finite_transform == 1u &&
                     st.ledger.first_error.reason == ae::gfx::SubmissionDropReason::NonFiniteTransform,
-                    "P0-1: render_batched_views prev_transform NaN ledger mismatch");
+                    "render_batched_views prev_transform NaN ledger mismatch");
         }
 
         require(vkDev.validation_error_count() == 0u && vkDev.validation_warning_count() == 0u,
-                "P0-1 batched ledger validation errors/warnings != 0");
+                "batched ledger validation errors/warnings != 0");
         renderer.shutdown();
         vkDev.shutdown();
     }

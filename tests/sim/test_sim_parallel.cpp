@@ -1,4 +1,4 @@
-// Game-agnostic 256-lane parallel batch determinism test (P1-01 & P0-03)
+// Game-agnostic 256-lane parallel batch determinism test 
 
 #include "ae/sim/parallel_worlds.hpp"
 #include "ae/sim/snapshot.hpp"

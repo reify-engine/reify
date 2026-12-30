@@ -1,19 +1,19 @@
-# Third-Party Notices & Provenance (`Reify v0.1.0`)
+# Third-Party Notices & Provenance (`Reify v0.3.0`)
 
 Reify is dual-licensed under `Apache-2.0 OR MIT` (see `COPYRIGHT`, `LICENSE-APACHE`, and `LICENSE-MIT`).
-This document lists every third-party software library, vendored header, bundled font, and external system/build dependency used by Reify v0.1.0, verified against `PROVENANCE.tsv` and `cmake/ae_third_party.cmake`.
+This document lists every third-party software library, vendored header, repository test fixture, and external system/build dependency used by Reify v0.3.0, verified against `PROVENANCE.tsv` and `cmake/ae_third_party.cmake`.
 
 ---
 
 ## 1. Summary Dependency Matrix (Verified Against `PROVENANCE.tsv`)
 
-### 1.1 Vendored In-Repository Components (Runtime / Bundled Assets)
+### 1.1 Vendored In-Repository Components (Runtime Headers & Repository Test Fixtures)
 
 | Component | Version / Commit | SPDX License | Upstream URL | Link / Distribution Mode | SHA-256 Digest |
 |---|---|---|---|---|---|
 | **miniaudio** | `0.11.26` (`877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`) | `Unlicense OR MIT-0` | https://github.com/mackron/miniaudio | Vendored single header (`engine/third_party/miniaudio/miniaudio.h`), compiled only into optional `ae_audio_device` | `6b4c7911e2c0f373561dd3748b3d575cd77200a0ba65aaec52d3fc0b78c7087d` *(4 comment-only lines neutralized; upstream: `6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e`)* |
 | **stb (`stb_image.h`, `stb_image_write.h`)** | `stb_image v2.34`, `stb_image_write v1.19` | `MIT OR Unlicense` | https://github.com/nothings/stb | Vendored headers (`engine/third_party/stb/`), `stb_image_write.h` installed into SDK headers for `ae_geo` / `ae_rt_gfx` | `stb_image.h`: `dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020`; `stb_image_write.h`: `5d89edc8bffd848f3e138b2a1dbec67aadbed591894bde16ade7c83dc233af9b` |
-| **Naver Nanum Gothic (`NanumGothic.ttf`)** | Ubuntu 24.04 `fonts-nanum` | `OFL-1.1` | https://hangeul.naver.com / Debian `fonts-nanum` | Unmodified bundled TTF font (`engine/assets/fonts/NanumGothic.ttf`), installed to `<SDK>/share/reify/fonts/NanumGothic.ttf` for `ae_ui` | `48a28e97b34fc8e5b157657633670cd1b7de126cfc414da65ce9c3d5bc8be733` |
+| **Naver Nanum Gothic (`NanumGothic.ttf`)** | Ubuntu 24.04 `fonts-nanum` | `OFL-1.1` | https://hangeul.naver.com / Debian `fonts-nanum` | **NOT bundled in prebuilt SDK releases** (`engine/assets/fonts/NanumGothic.ttf` is strictly an internal repository test-only fixture; distributed SDKs ship `0` `.ttf` fonts and use `ae::ui::FontAtlas`'s embedded ASCII fallback + user `--font` / `scene_manifest.json`) | `48a28e97b34fc8e5b157657633670cd1b7de126cfc414da65ce9c3d5bc8be733` |
 
 Vendored license files (SHA-256) are `engine/third_party/miniaudio/LICENSE` (`457f1b500e0adf6bc059edddfa78a2f62012e7c3bb43476c20e0bd23b25ba0eb`) and `engine/third_party/stb/LICENSE` (`eb36e45c704dd0b59730115523e089b051852625b4db0a6fe76c991900af20e7`).
 
@@ -323,8 +323,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 3.11 Naver Nanum Gothic — `NanumGothic.ttf` (SIL Open Font License 1.1)
-The distributed file also embeds the following notice in its name table.
+### 3.11 Naver Nanum Gothic — `NanumGothic.ttf` (SIL Open Font License 1.1, Repository Test Fixture Only)
+**Distribution Note (`v0.3.0`)**: `engine/assets/fonts/NanumGothic.ttf` is **NOT bundled or installed in prebuilt SDK releases** (used strictly as an internal repository test fixture). The repository fixture embeds the following notice in its name table:
 
 Copyright © 2011 NHN Corporation. All rights reserved. Font designed by Sandoll Communications Inc.
 

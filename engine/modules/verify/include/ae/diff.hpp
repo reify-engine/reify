@@ -139,6 +139,24 @@ struct DrawCmdDiffDetail {
     int64_t                  ui_diff_idx             = -1;
 };
 
+struct RigPoseSnapshot {
+    bool     sidecar_present  = false;
+    bool     sidecar_valid    = false;
+    uint32_t curr_bone_count  = 0u;
+    uint32_t prev_bone_count  = 0u;
+    uint32_t morph_count      = 0u;
+    uint32_t prev_morph_count = 0u;
+    uint32_t override_count   = 0u;
+    uint64_t rig_pose_hash_64 = 0ULL;
+};
+
+struct RigPoseDiffDetail {
+    bool            has_diff = false;
+    uint64_t        tick     = 0ULL;
+    RigPoseSnapshot before{};
+    RigPoseSnapshot after{};
+};
+
 struct DiffOptions {
     std::string before_plugin_path;
     std::string after_plugin_path;
@@ -205,8 +223,9 @@ struct DiffResult {
     EventDiffDetail    event_diff{};
     // Channel 5: audio PCM
     AudioPcmDiffDetail audio_pcm_diff{};
-    // Channel 6: build_frame draw cmds & pixels
+    // Channel 6: build_frame draw cmds, rig_pose_v1 sidecar & pixels
     DrawCmdDiffDetail  draw_cmd_diff{};
+    RigPoseDiffDetail  rig_pose_diff{};
     PixelDiffBbox      pixel_diff_bbox{};
     std::string        cpu_frame_sampling_policy;
     uint32_t           cpu_frames_compared = 0u;
@@ -232,6 +251,10 @@ struct DiffResult {
     bool                    has_captured_render_frames = false;
     CapturedFrameCommandsV3 before_render_frame{};
     CapturedFrameCommandsV3 after_render_frame{};
+    std::vector<uint8_t>    before_render_state;
+    std::vector<uint8_t>    before_render_prev_state;
+    std::vector<uint8_t>    after_render_state;
+    std::vector<uint8_t>    after_render_prev_state;
 };
 
 // Load and verify an LSS2/LSS1 save file (.ses/.lss2) or V3SnapshotBlob file for mid-tick forking.

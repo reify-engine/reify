@@ -280,6 +280,7 @@ public:
     const AeGameSpecV3& v3Spec() const { return v3_spec_; }
     const AeGameV2* rawV2Api() const { return raw_v2_api_; }
     const std::string& path() const { return path_; }
+    void* lookupSymbol(const char* name) const noexcept;
 
     uint32_t tickHz() const {
         return clock_info_.tick_hz ? clock_info_.tick_hz : 60u;

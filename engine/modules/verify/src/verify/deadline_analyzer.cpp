@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <set>
@@ -509,6 +510,7 @@ Json DeadlineAnalysisResult::toJson() const {
     o["has_divergence"]              = has_divergence;
     o["unconstrained"]               = unconstrained;
     o["all_bottleneck_wcet_proved"]  = all_bottleneck_wcet_proved;
+    o["guaranteed"]                  = all_bottleneck_wcet_proved;
     o["has_shared_queue_contention"] = has_shared_queue_contention;
     o["l_safe_status"]               = l_safe_status;
     if (has_divergence) {
@@ -547,7 +549,21 @@ ProbedCutDescriptor DeadlineAnalyzer::probePluginCutDesc(const GamePlugin& plugi
     ProbedCutDescriptor out{};
     if (!plugin.loaded() || plugin.path().empty()) return out;
 #if !defined(_WIN32)
-    void* handle = ::dlopen(plugin.path().c_str(), RTLD_LAZY | RTLD_LOCAL);
+    std::string resolved_path = plugin.path();
+    {
+        std::error_code ec;
+        const std::filesystem::path p(resolved_path);
+        const bool has_sep = (resolved_path.find('/') != std::string::npos || resolved_path.find('\\') != std::string::npos);
+        if (has_sep || std::filesystem::exists(p, ec)) {
+            const std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
+            if (!ec) {
+                std::error_code ec2;
+                const std::filesystem::path can_p = std::filesystem::weakly_canonical(abs_p, ec2);
+                resolved_path = (!ec2 && !can_p.empty()) ? can_p.string() : abs_p.string();
+            }
+        }
+    }
+    void* handle = ::dlopen(resolved_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
     if (!handle) return out;
     void* sym = ::dlsym(handle, AE_CUT_V1_SYMBOL);
     if (!sym) {
@@ -595,15 +611,35 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
         res.target_decision_ns = *opts.target_decision_ns;
     }
 
-    // Validate timing invariants: C_min <= C_max on every channel/sample.
+    // Validate timing invariants: 0 <= C_min <= C_max on every channel and explicit per-sample bound.
     for (const auto& st : streams) {
-        if (st.timing.c_min_ns > st.timing.c_max_ns) {
+        if (st.timing.c_min_ns < 0 || st.timing.c_max_ns < 0 || st.timing.c_min_ns > st.timing.c_max_ns) {
             res.ok            = false;
             res.error_code    = "INVALID_COST_BOUNDS";
-            res.error_message = "Channel '" + st.timing.channel_name + "' has c_min_ns > c_max_ns";
+            res.error_message = "Channel '" + st.timing.channel_name + "' has negative or inverted cost bounds (require 0 <= c_min_ns <= c_max_ns)";
             res.l_safe_status = "unconstrained";
             res.target_verdict = "not_requested";
             return res;
+        }
+        for (int64_t v : st.timing.explicit_c_min_ns) {
+            if (v < 0) {
+                res.ok            = false;
+                res.error_code    = "INVALID_COST_BOUNDS";
+                res.error_message = "Channel '" + st.timing.channel_name + "' has negative explicit_c_min_ns";
+                res.l_safe_status = "unconstrained";
+                res.target_verdict = "not_requested";
+                return res;
+            }
+        }
+        for (int64_t v : st.timing.explicit_c_max_ns) {
+            if (v < 0) {
+                res.ok            = false;
+                res.error_code    = "INVALID_COST_BOUNDS";
+                res.error_message = "Channel '" + st.timing.channel_name + "' has negative explicit_c_max_ns";
+                res.l_safe_status = "unconstrained";
+                res.target_verdict = "not_requested";
+                return res;
+            }
         }
     }
 
@@ -611,6 +647,7 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
     std::map<uint32_t, uint32_t> diverging_per_queue_group;
 
     bool    any_diverged = false;
+    bool    any_missing_wcet_cost = false;
     int64_t global_l_safe = std::numeric_limits<int64_t>::max();
     int64_t global_l_limit = std::numeric_limits<int64_t>::max();
 
@@ -644,6 +681,7 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
 
         int64_t ch_l_safe  = std::numeric_limits<int64_t>::max();
         int64_t ch_l_limit = std::numeric_limits<int64_t>::max();
+        bool    ch_missing_wcet_cost = false;
 
         for (size_t i = 0u; i < max_cnt; ++i) {
             const bool has_a = (i < st.samples_a.size());
@@ -672,14 +710,18 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
             const int64_t  d_ns = st.timing.deadlineAt(idx);
             const int64_t  c_min = st.timing.cMinAt(idx);
             const int64_t  c_max = st.timing.cMaxAt(idx);
-            if (c_min > c_max) {
+            if (c_min < 0 || c_max < 0 || c_min > c_max) {
                 res.ok            = false;
                 res.error_code    = "INVALID_COST_BOUNDS";
                 res.error_message = "Channel '" + rep.channel_name + "' sample " + std::to_string(idx) +
-                                    " has c_min_ns > c_max_ns";
+                                    " has negative or inverted cost bounds (require 0 <= c_min_ns <= c_max_ns)";
                 res.l_safe_status = "unconstrained";
                 res.target_verdict = "not_requested";
                 return res;
+            }
+            if (rep.wcet_proved && c_max <= 0) {
+                // Invariant: unbacked wcet_proved with zero/non-positive WCET cost bound must never be trusted.
+                ch_missing_wcet_cost = true;
             }
             const int64_t  ls = saturatingSub(d_ns, c_max);
             const int64_t  ll = saturatingSub(d_ns, c_min);
@@ -717,6 +759,10 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
         }
 
         if (rep.diverged) {
+            if (ch_missing_wcet_cost) {
+                rep.wcet_proved = false;
+                any_missing_wcet_cost = true;
+            }
             rep.channel_l_safe_ns  = ch_l_safe;
             rep.channel_l_limit_ns = ch_l_limit;
 
@@ -759,6 +805,14 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
         res.channels.push_back(std::move(rep));
     }
 
+    bool all_diverged_wcet_proved = any_diverged;
+    for (const auto& chRep : res.channels) {
+        if (chRep.diverged && !chRep.wcet_proved) {
+            all_diverged_wcet_proved = false;
+            break;
+        }
+    }
+
     for (const auto& [_, cnt] : diverging_per_queue_group) {
         if (cnt > 1u) {
             res.has_shared_queue_contention = true;
@@ -780,15 +834,28 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzeStreams(
         res.dominant_bottleneck_safe_sample  = dom_safe_sample;
         res.dominant_bottleneck_limit_channel = dom_limit_ch;
         res.dominant_bottleneck_limit_sample  = dom_limit_sample;
-        res.all_bottleneck_wcet_proved       = dom_safe_wcet_proved && !res.has_shared_queue_contention;
-        res.l_safe_status                    = res.all_bottleneck_wcet_proved ? "guaranteed" : "unverified_wcet";
+        // Every divergent channel must have verified positive WCET before guaranteeing L_safe.
+        res.all_bottleneck_wcet_proved       = all_diverged_wcet_proved && dom_safe_wcet_proved && !res.has_shared_queue_contention;
+        if (res.all_bottleneck_wcet_proved) {
+            res.l_safe_status = "guaranteed";
+        } else if (any_missing_wcet_cost) {
+            res.l_safe_status = "unverified_missing_wcet_cost";
+        } else {
+            res.l_safe_status = "unverified_wcet";
+        }
 
         if (!res.has_target_decision) {
             res.target_verdict = "not_requested";
         } else if (res.target_decision_ns > res.l_limit_ns) {
             res.target_verdict = "impossible_past_limit";
         } else if (res.target_decision_ns <= res.l_safe_ns) {
-            res.target_verdict = res.all_bottleneck_wcet_proved ? "feasible_guaranteed" : "feasible_unverified_wcet";
+            if (res.all_bottleneck_wcet_proved) {
+                res.target_verdict = "feasible_guaranteed";
+            } else if (any_missing_wcet_cost) {
+                res.target_verdict = "unverified_missing_wcet_cost";
+            } else {
+                res.target_verdict = "feasible_unverified_wcet";
+            }
         } else {
             res.target_verdict = "indeterminate_margin";
         }
@@ -862,12 +929,72 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
 
     const ProbedCutDescriptor cut_desc = probePluginCutDesc(plugin);
     if (cut_desc.present && !cut_desc.valid) {
-        // Track 4 §2.3: explicitly reject mismatched/corrupt descriptor rather than silently falling back.
+        // Fail-closed invariant: explicitly reject mismatched/corrupt descriptor rather than silently falling back.
         err.ok            = false;
         err.error_code    = "CUT_DESC_INVALID";
         err.error_message = "Plugin exported ae_cut_v1_entry but validation failed with rc=" +
                             std::to_string(cut_desc.validation_rc);
         err.has_cut_desc  = true;
+        err.l_safe_status = "unconstrained";
+        return err;
+    }
+
+    // Validate .aei3 tape headers against loaded plugin before running simulation.
+    auto checkTapeHdr = [&](const InputTapeV3Data& tape, const char* label) -> bool {
+        const auto& hdr = tape.header;
+        const bool has_magic = (hdr.magic[0] != 0 || hdr.magic[1] != 0 || hdr.magic[2] != 0 || hdr.magic[3] != 0);
+        if (has_magic && std::memcmp(hdr.magic, "AEI3", 4u) != 0) {
+            err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+            err.error_message = std::string(label) + ": invalid tape magic (expected AEI3)";
+            err.l_safe_status = "unconstrained";
+            return false;
+        }
+        if (hdr.version != 0u && hdr.version != 3u) {
+            err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+            err.error_message = std::string(label) + ": unsupported tape version " + std::to_string(hdr.version);
+            err.l_safe_status = "unconstrained";
+            return false;
+        }
+        if (hdr.tick_hz != 0u && hdr.tick_hz != plugin.tickHz()) {
+            err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+            err.error_message = std::string(label) + ": tape tick_hz mismatches plugin tick_hz";
+            err.l_safe_status = "unconstrained";
+            return false;
+        }
+        if (hdr.game_id[0] != '\0') {
+            const char* spec_id = plugin.v3Spec().game_id;
+            if (spec_id && spec_id[0] != '\0' && std::strncmp(hdr.game_id, spec_id, sizeof(hdr.game_id)) != 0) {
+                err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+                err.error_message = std::string(label) + ": tape game_id mismatches plugin game_id";
+                err.l_safe_status = "unconstrained";
+                return false;
+            }
+        }
+        if (hdr.event_count != 0u && hdr.event_count != static_cast<uint32_t>(tape.events.size())) {
+            err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+            err.error_message = std::string(label) + ": tape header event_count mismatch";
+            err.l_safe_status = "unconstrained";
+            return false;
+        }
+        if (hdr.payload_bytes != 0u && hdr.payload_bytes != static_cast<uint32_t>(tape.payload_bytes.size())) {
+            err.ok = false; err.error_code = "INVALID_TAPE_HEADER";
+            err.error_message = std::string(label) + ": tape header payload_bytes mismatch";
+            err.l_safe_status = "unconstrained";
+            return false;
+        }
+        return true;
+    };
+    if (!checkTapeHdr(tape_a, "tape_a") || !checkTapeHdr(tape_b, "tape_b")) {
+        return err;
+    }
+
+    // Reject negative or inverted cost bounds up front before executing traces.
+    if (opts.state_c_min_ns < 0 || opts.state_c_max_ns < 0 ||
+        opts.frame_c_min_ns < 0 || opts.frame_c_max_ns < 0 ||
+        opts.audio_c_min_ns < 0 || opts.audio_c_max_ns < 0) {
+        err.ok            = false;
+        err.error_code    = "INVALID_COST_BOUNDS";
+        err.error_message = "Cost bounds c_min_ns and c_max_ns must be non-negative";
         err.l_safe_status = "unconstrained";
         return err;
     }
@@ -898,6 +1025,10 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
     std::vector<ChannelStreamPair> streams;
 
     if (opts.capture_state) {
+        const bool overridden = opts.state_timing_overridden ||
+                                (opts.state_submit_lead_ns != 0) ||
+                                (opts.state_c_min_ns != 0) ||
+                                (opts.state_c_max_ns != 0);
         ChannelTimingConfig tc{};
         tc.port_id          = 0u;
         tc.channel_name     = "authoritative_state";
@@ -908,16 +1039,17 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
         tc.submit_lead_ns   = opts.state_submit_lead_ns;
         tc.c_min_ns         = opts.state_c_min_ns;
         tc.c_max_ns         = opts.state_c_max_ns;
-        tc.wcet_proved      = opts.wcet_proved;
+        tc.wcet_proved      = false;
         if (const AeCutPortDescV1* p = findPort(AE_CUT_CHANNEL_STATE_FIELD)) {
-            tc.port_id      = p->port_id;
-            tc.zone         = static_cast<AeCutZoneV1>(p->zone);
+            tc.port_id        = p->port_id;
+            tc.zone           = static_cast<AeCutZoneV1>(p->zone);
             tc.submit_lead_ns = (opts.state_submit_lead_ns != 0) ? opts.state_submit_lead_ns
                                                                  : static_cast<int64_t>(p->deadline_ns);
-            tc.c_min_ns     = (opts.state_c_min_ns != 0) ? opts.state_c_min_ns : static_cast<int64_t>(p->wcet_min_ns);
-            tc.c_max_ns     = (opts.state_c_max_ns != 0) ? opts.state_c_max_ns : static_cast<int64_t>(p->wcet_max_ns);
-            tc.wcet_proved  = opts.wcet_proved || ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
-            tc.shared_queue = (p->flags & AE_CUT_PORT_FLAG_SHARED_QUEUE) != 0u;
+            tc.c_min_ns       = (opts.state_c_min_ns != 0) ? opts.state_c_min_ns : static_cast<int64_t>(p->wcet_min_ns);
+            tc.c_max_ns       = (opts.state_c_max_ns != 0) ? opts.state_c_max_ns : static_cast<int64_t>(p->wcet_max_ns);
+            // Clear wcet_proved whenever external unverified overrides replace the compiled port bounds.
+            tc.wcet_proved    = !overridden && ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
+            tc.shared_queue   = (p->flags & AE_CUT_PORT_FLAG_SHARED_QUEUE) != 0u;
         }
         streams.push_back(ChannelStreamPair{tc, std::move(trace_a.state_bytes), std::move(trace_b.state_bytes)});
 
@@ -935,6 +1067,10 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
     }
 
     if (opts.capture_frame) {
+        const bool overridden = opts.frame_timing_overridden ||
+                                (opts.frame_submit_lead_ns != 0) ||
+                                (opts.frame_c_min_ns != 0) ||
+                                (opts.frame_c_max_ns != 0);
         ChannelTimingConfig tc{};
         tc.port_id          = 1u;
         tc.channel_name     = "frame_draw";
@@ -945,7 +1081,7 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
         tc.submit_lead_ns   = opts.frame_submit_lead_ns;
         tc.c_min_ns         = opts.frame_c_min_ns;
         tc.c_max_ns         = opts.frame_c_max_ns;
-        tc.wcet_proved      = opts.wcet_proved;
+        tc.wcet_proved      = false;
         if (const AeCutPortDescV1* p = findPort(AE_CUT_CHANNEL_FRAME_DRAW)) {
             tc.port_id        = p->port_id;
             tc.zone           = static_cast<AeCutZoneV1>(p->zone);
@@ -953,13 +1089,17 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
                                                                  : static_cast<int64_t>(p->deadline_ns);
             tc.c_min_ns       = (opts.frame_c_min_ns != 0) ? opts.frame_c_min_ns : static_cast<int64_t>(p->wcet_min_ns);
             tc.c_max_ns       = (opts.frame_c_max_ns != 0) ? opts.frame_c_max_ns : static_cast<int64_t>(p->wcet_max_ns);
-            tc.wcet_proved    = opts.wcet_proved || ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
+            tc.wcet_proved    = !overridden && ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
             tc.shared_queue   = (p->flags & AE_CUT_PORT_FLAG_SHARED_QUEUE) != 0u;
         }
         streams.push_back(ChannelStreamPair{tc, std::move(trace_a.frame_bytes), std::move(trace_b.frame_bytes)});
     }
 
     if (opts.capture_audio_pcm && (!trace_a.stereo_pcm.empty() || !trace_b.stereo_pcm.empty())) {
+        const bool overridden = opts.audio_timing_overridden ||
+                                (opts.audio_submit_lead_ns != 0) ||
+                                (opts.audio_c_min_ns != 0) ||
+                                (opts.audio_c_max_ns != 0);
         const uint32_t blk_frames = (opts.audio_block_frames > 0u) ? opts.audio_block_frames : 128u;
         // Exact integer nanosecond period for audio block: floor(blk_frames * 1e9 / sample_hz)
         const int64_t blk_ns = static_cast<int64_t>(
@@ -975,7 +1115,7 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
         tc.submit_lead_ns   = opts.audio_submit_lead_ns;
         tc.c_min_ns         = opts.audio_c_min_ns;
         tc.c_max_ns         = opts.audio_c_max_ns;
-        tc.wcet_proved      = opts.wcet_proved;
+        tc.wcet_proved      = false;
         if (const AeCutPortDescV1* p = findPort(AE_CUT_CHANNEL_AUDIO_PCM)) {
             tc.port_id        = p->port_id;
             tc.zone           = static_cast<AeCutZoneV1>(p->zone);
@@ -983,7 +1123,7 @@ DeadlineAnalysisResult DeadlineAnalyzer::analyzePluginTapes(
                                                                  : static_cast<int64_t>(p->deadline_ns);
             tc.c_min_ns       = (opts.audio_c_min_ns != 0) ? opts.audio_c_min_ns : static_cast<int64_t>(p->wcet_min_ns);
             tc.c_max_ns       = (opts.audio_c_max_ns != 0) ? opts.audio_c_max_ns : static_cast<int64_t>(p->wcet_max_ns);
-            tc.wcet_proved    = opts.wcet_proved || ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
+            tc.wcet_proved    = !overridden && ((p->flags & AE_CUT_PORT_FLAG_WCET_PROVED) != 0u);
             tc.shared_queue   = (p->flags & AE_CUT_PORT_FLAG_SHARED_QUEUE) != 0u;
         }
         streams.push_back(ChannelStreamPair::makeStereoPcmBlockChannel(

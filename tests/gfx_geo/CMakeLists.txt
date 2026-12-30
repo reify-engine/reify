@@ -191,3 +191,50 @@ if(TARGET ae_gfx AND NOT TARGET ae_c16_sweep_test)
   endif()
   set_tests_properties(ae_c16_sweep_test PROPERTIES LABELS "gpu;vulkan;c16")
 endif()
+
+# Renderer & Visual Diagnostic Parity Suite (batched morph slicing, translucent cluster grid, unified ae_rig_pose_v1)
+if(TARGET ae_gfx AND TARGET ae_verify AND NOT TARGET ae_renderer_rig_parity_test)
+  foreach(_rig_pair "test_rig_pose_base:0" "test_rig_pose_moved:1" "test_rig_pose_ui:2")
+    string(REPLACE ":" ";" _parts "${_rig_pair}")
+    list(GET _parts 0 _tname)
+    list(GET _parts 1 _tvar)
+    add_library(${_tname} SHARED
+      "${CMAKE_CURRENT_LIST_DIR}/test_rig_sidecar_plugin.cpp"
+    )
+    target_compile_features(${_tname} PRIVATE cxx_std_23)
+    target_compile_definitions(${_tname} PRIVATE TEST_RIG_VARIANT=${_tvar})
+    target_compile_options(${_tname} PRIVATE -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror)
+    target_link_libraries(${_tname} PRIVATE ae_core)
+    set_target_properties(${_tname} PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+  endforeach()
+
+  add_executable(ae_renderer_rig_parity_test
+    "${CMAKE_CURRENT_LIST_DIR}/ae_renderer_rig_parity_test.cpp"
+  )
+  target_compile_features(ae_renderer_rig_parity_test PRIVATE cxx_std_23)
+  target_compile_options(ae_renderer_rig_parity_test PRIVATE
+    -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror
+  )
+  target_link_libraries(ae_renderer_rig_parity_test PRIVATE ae_gfx ae_verify)
+  set_target_properties(ae_renderer_rig_parity_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  )
+  if(TARGET reify)
+    add_dependencies(ae_renderer_rig_parity_test reify test_rig_pose_base test_rig_pose_moved test_rig_pose_ui)
+    add_test(NAME ae_renderer_rig_parity_test
+      COMMAND ae_renderer_rig_parity_test
+        --reify "$<TARGET_FILE:reify>"
+        --plugin-base "$<TARGET_FILE:test_rig_pose_base>"
+        --plugin-rig-moved "$<TARGET_FILE:test_rig_pose_moved>"
+        --plugin-ui-changed "$<TARGET_FILE:test_rig_pose_ui>"
+        --repo "${CMAKE_SOURCE_DIR}"
+    )
+  else()
+    add_test(NAME ae_renderer_rig_parity_test
+      COMMAND ae_renderer_rig_parity_test
+    )
+  endif()
+  set_tests_properties(ae_renderer_rig_parity_test PROPERTIES LABELS "gpu;vulkan;parity")
+endif()

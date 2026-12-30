@@ -32,6 +32,12 @@
           "core",
           "audio"
         ],
+        "consensus": [
+          "core"
+        ],
+        "continuum": [
+          "core"
+        ],
         "core": [],
         "geo": [
           "core"
@@ -83,7 +89,9 @@
         "audio_device",
         "rt_gfx",
         "vfx",
-        "jit"
+        "jit",
+        "continuum",
+        "consensus"
       ],
       "type": "array"
     },
@@ -91,9 +99,9 @@
       "const": "rt_gfx"
     },
     "version": {
-      "const": "0.2.0"
+      "const": "0.3.0"
     }
   },
-  "title": "Reify v0.2.0 Zero-Bloat Selective Module Registry",
+  "title": "Reify v1.0 Zero-Bloat Selective Module Registry",
   "type": "object"
 }

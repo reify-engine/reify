@@ -1,6 +1,6 @@
 #pragma once
 // ae/verify/obligations_verifier.hpp — Future-Distinction Save-Pair Hyperproperty Verifier (`reify obligations`).
-// Track 4 Astra §3 Axis B:
+// Structural invariants:
 //   Prevents multi-session choice-bit evaporation & premature secret leakage across save migrations:
 //     - `keep`:     pre-reveal projections (state mask / frame / PCM / public view) MUST be 0-bit identical
 //                   -> catches `leak_detected` with exact first counterexample.
@@ -42,12 +42,13 @@ struct ObligationByteRange {
 };
 
 enum class ObligationVerdict : uint8_t {
-    Matched         = 0u,
-    LeakDetected    = 1u,
-    LostDistinction = 2u,
-    Unreachable     = 3u,
-    Retired         = 4u,
-    Unknown         = 5u,
+    Matched             = 0u,
+    LeakDetected        = 1u,
+    LostDistinction     = 2u,
+    Unreachable         = 3u,
+    Retired             = 4u,
+    Unknown             = 5u,
+    ObservationOverflow = 6u,
 };
 
 [[nodiscard]] const char* obligationVerdictName(ObligationVerdict v) noexcept;
@@ -77,7 +78,7 @@ struct DivergenceWitness {
 struct KeepContractSpec {
     bool                               enabled = true;
     uint32_t                           keep_ticks = 0u; // 0 => check checkpoint only; >0 => also step pre-reveal ticks
-    std::vector<ProjectionChannelKind> channels;        // Empty => {PublicView}
+    std::vector<ProjectionChannelKind> channels;        // Empty => {PublicView, FrameDraw, AudioPcm}
     std::vector<ObligationByteRange>   state_mask;      // Used when StateMask is in channels
     InputTapeV3Data                    pre_reveal_tape; // Optional inputs during keep_ticks
 };
@@ -85,7 +86,7 @@ struct KeepContractSpec {
 struct SeparateContractSpec {
     bool                               enabled       = true;
     uint32_t                           horizon_ticks = 16u;
-    std::vector<ProjectionChannelKind> channels;        // Empty => {PublicView, StateMask, FrameDraw, AudioPcm}
+    std::vector<ProjectionChannelKind> channels;        // Empty => {PublicView, FrameDraw, AudioPcm} (+ cut_desc public fields if present)
     std::vector<ObligationByteRange>   state_mask;      // Used when StateMask is in channels
     std::vector<std::string>           candidate_policy_ids; // Empty => evaluate all policies
 };
@@ -139,6 +140,8 @@ struct PairVerificationResult {
     bool                          four_run_mode            = false;
     bool                          reachable                = true;
     std::string                   unreachable_reason;
+    bool                          observation_overflow     = false;
+    std::string                   overflow_reason;
     bool                          keep_checked             = false;
     bool                          keep_ok                  = true;
     DivergenceWitness             leak_witness{};
@@ -187,8 +190,9 @@ struct ObligationsVerifyResult {
     uint64_t                            matched_count           = 0ULL;
     uint64_t                            leak_detected_count     = 0ULL;
     uint64_t                            lost_distinction_count  = 0ULL;
-    uint64_t                            unreachable_count       = 0ULL;
-    uint64_t                            retired_count           = 0ULL;
+    uint64_t                            unreachable_count          = 0ULL;
+    uint64_t                            observation_overflow_count = 0ULL;
+    uint64_t                            retired_count              = 0ULL;
     std::vector<PairVerificationResult> pairs;
     GreedySetCoverResult                minimal_verification_set{};
 
@@ -202,6 +206,8 @@ struct CanonicalPairObservation {
     std::string                                        retired_reason;
     bool                                               reachable = true;
     std::string                                        unreachable_reason;
+    bool                                               observation_overflow = false;
+    std::string                                        overflow_reason;
     bool                                               four_run_mode = false;
     bool                                               separate_enabled = true;
 

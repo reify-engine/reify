@@ -728,7 +728,7 @@ uint64_t testCompatFacadeAndZeroAllocs() {
     h = hashCanonicalVec3(h, r4.linearOffsetM);
     h = mixU64(h, r5);
 
-    // 6C. [Astra P1-7] XPBDSurfaceSheet::reset() followed immediately by dt == 0 / < 0 / NaN must NOT corrupt state with 0/0 NaN!
+    // 6C. XPBDSurfaceSheet::reset() followed immediately by dt == 0 / < 0 / NaN must NOT corrupt state with 0/0 NaN!
     {
         const RigTopology64 rig = RigTopology64::biped32(1.0f);
         Pose64 bindPose{};
@@ -764,7 +764,7 @@ uint64_t testCompatFacadeAndZeroAllocs() {
                 allFiniteAndUnchanged = false;
             }
         }
-        check(allFiniteAndUnchanged, "P1-7: XPBDSurfaceSheet::step(dt<=0/NaN) after reset() must keep state bit-exact & finite");
+        check(allFiniteAndUnchanged, "XPBDSurfaceSheet::step(dt<=0/NaN) after reset() must keep state bit-exact & finite");
 
         // Subsequent valid positive dt step must still integrate cleanly with 0 NaNs
         sheet.step(wp, kDt, kDt, 0.0f);
@@ -772,7 +772,57 @@ uint64_t testCompatFacadeAndZeroAllocs() {
         for (int i = 0; i < XPBDSurfaceSheet::kParticles; ++i) {
             if (!isFiniteVec3(sheet.pos[i]) || !isFiniteVec3(sheet.vel[i])) postStepFinite = false;
         }
-        check(postStepFinite, "P1-7: XPBDSurfaceSheet::step(valid dt) after dt==0 guard remains finite");
+        check(postStepFinite, "XPBDSurfaceSheet::step(valid dt) after dt==0 guard remains finite");
+
+        // Huge dt (100.0f) and NaN simTime/floorY must remain strictly finite without numerical explosion
+        sheet.step(wp, 1.0f / 60.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN());
+        sheet.step(wp, 100.0f, 1.0f, 0.0f);
+        bool hugeDtFinite = true;
+        for (int i = 0; i < XPBDSurfaceSheet::kParticles; ++i) {
+            if (!isFiniteVec3(sheet.pos[i]) || !isFiniteVec3(sheet.vel[i])) hugeDtFinite = false;
+            if (detAbs(sheet.pos[i].x) > 1e4f || detAbs(sheet.pos[i].y) > 1e4f || detAbs(sheet.pos[i].z) > 1e4f) {
+                hugeDtFinite = false;
+            }
+        }
+        check(hugeDtFinite, "XPBDSurfaceSheet must guard NaN simTime/floorY and large dt against explosion");
+    }
+
+    // 6D. InertialCameraImpulse6D huge zeta overflow/freeze guard & MomentumConservingHitstop subnormal dt guard
+    {
+        InertialCameraImpulse6D camHuge{};
+        camHuge.config.linearZetaReturn  = 1e25f;
+        camHuge.config.angularZetaReturn = 1e25f;
+        camHuge.injectLocalImpulse({15.0f, -8.0f, 10.0f}, {0.1f, 0.2f, -0.1f});
+        bool camFinite = true;
+        for (int s = 0; s < 60; ++s) {
+            const auto out = camHuge.step(kDt);
+            if (!isFiniteVec3(out.linearOffsetM) || !isFiniteVec3(out.linearVelMps) ||
+                !isFiniteVec3(out.angularOffsetRad) || !isFiniteVec3(out.angularVelRadSec)) {
+                camFinite = false;
+            }
+        }
+        check(camFinite, "InertialCameraImpulse6D must stay finite under extreme return zeta (1e25)");
+
+        // Overdamped zeta = 5.0 must decay cleanly toward 0 without underflow freeze
+        InertialCameraImpulse6D camOver{};
+        camOver.config.linearZetaReturn = 5.0f;
+        camOver.injectLocalImpulse({12.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+        float peakX = 0.0f, endX = 0.0f;
+        for (int s = 0; s < 120; ++s) {
+            const auto out = camOver.step(kDt);
+            if (detAbs(out.linearOffsetM.x) > peakX) peakX = detAbs(out.linearOffsetM.x);
+            endX = detAbs(out.linearOffsetM.x);
+        }
+        check(peakX > 1e-4f && endX < peakX, "Overdamped InertialCameraImpulse6D must decay without freezing");
+
+        // MomentumConservingHitstop subnormal / zero dt must never divide by 0 -> Inf/NaN
+        MomentumConservingHitstop hsTiny{};
+        hsTiny.trigger({50.0f, 0.0f, 0.0f});
+        const auto rZero = hsTiny.step(0.0f);
+        const auto rSub  = hsTiny.step(1e-40f);
+        check(isFiniteVec3(rZero.releaseForceN) && isFiniteVec3(rSub.releaseForceN) &&
+              isFiniteVec3(rZero.releasedImpulseNs) && isFiniteVec3(rSub.releasedImpulseNs),
+              "MomentumConservingHitstop must guard zero/subnormal dt against Inf/NaN releaseForceN");
     }
 
     std::printf("[V02_VISCERA][T6] CompatFacade+ZeroAlloc PASS (hash=0x%016" PRIx64 ")\n", h);

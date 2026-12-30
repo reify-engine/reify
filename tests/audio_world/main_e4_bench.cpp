@@ -23,7 +23,7 @@ namespace {
 using namespace ae::audio;
 using namespace ae::world;
 
-// P1-08: Gentle 20ms start fade-in & minimal 10ms zero-crossing safety taper at 14.99s
+// Gentle 20ms start fade-in & minimal 10ms zero-crossing safety taper at 14.99s
 // (NO abrupt 220ms/300ms cut! Cathedral reverb naturally decays from 13.2s to 15.0s!)
 void applySafetyEdgeFades(StereoBuffer& buf, size_t fadeInFrames = 960, size_t safetyTailFrames = 480) {
     const size_t n = buf.frames();
@@ -72,7 +72,7 @@ std::vector<CombatEventSpec> buildCombat24Schedule() {
         float ang = kTwoPiF * static_cast<float>(i) / 12.0f + 0.55f;
         e.pos = {std::sin(ang) * 4.2f, 1.3f, 2.5f - std::cos(ang) * 3.0f};
 
-        // P0-08 FIXED: Check MonsterRoar (i == 6 || i == 16) BEFORE i % 5 == 1!
+        // FIXED: Check MonsterRoar (i == 6 || i == 16) BEFORE i % 5 == 1!
         if (i == 6 || i == 16)   e.kind = SfxKind::MonsterRoar;
         else if (i % 5 == 1)     e.kind = SfxKind::ArmorImpact;
         else if (i % 5 == 3)     e.kind = SfxKind::Footstep;
@@ -109,7 +109,7 @@ struct P008VerificationReport {
     bool allPassed = false;
 };
 
-// P0-08 Full 24/24 1-Sample Delta Differential Verification (Exact requested_sample + 144 proof!)
+// Full 24/24 1-Sample Delta Differential Verification (Exact requested_sample + 144 proof!)
 P008VerificationReport runP008Verification() {
     P008VerificationReport rep;
     auto evs = buildCombat24Schedule();
@@ -228,7 +228,7 @@ P008VerificationReport runP008Verification() {
     return rep;
 }
 
-// Scenario 1 (15.0 s, P1-08 Remaster): Explore -> Combat -> BossGroggy -> VictoryResolve
+// Scenario 1 (15.0 s, Remaster): Explore -> Combat -> BossGroggy -> VictoryResolve
 // Last music note-off at 13.2s -> 1.8s natural cathedral reverb decay!
 ScenarioRenderOut renderCalmToBoss15s(double masterGainDb) {
     constexpr uint32_t kTotalTicks = 900; // 15.0 s exact (720,000 samples)
@@ -293,7 +293,7 @@ ScenarioRenderOut renderCalmToBoss15s(double masterGainDb) {
     while (rendered < kTotalFrames) {
         double tSec = static_cast<double>(rendered) / static_cast<double>(kSampleRate);
         if (tSec >= 13.2) {
-            // P1-08: Pull last note-off to 13.2s so cathedral reverb decays naturally for 1.8s!
+            // Pull last note-off to 13.2s so cathedral reverb decays naturally for 1.8s!
             mixer.setMusicNoteOff(true);
         } else if (tSec < 4.0) {
             mixer.setMusicState(MusicState::Explore);
@@ -324,7 +324,7 @@ ScenarioRenderOut renderCalmToBoss15s(double masterGainDb) {
     return out;
 }
 
-// Scenario 2 (15.0 s, P0-08 & P1-08 Remaster): Full 24 choreographed 3D combat events up to tick=823
+// Scenario 2 (15.0 s, & Remaster): Full 24 choreographed 3D combat events up to tick=823
 // including MonsterRoar at i=6 & i=16, plus 13.2s music note-off natural cathedral reverb tail!
 ScenarioRenderOut renderCombatMaster15s(double masterGainDb) {
     constexpr uint32_t kTotalTicks = 900; // 15.0 s @ 60 Hz
@@ -430,12 +430,12 @@ int main(int argc, char** argv) {
     }
     fs::create_directories(outDir);
 
-    std::cout << "=== Wave 2 Track C (det-w2-audio-world): P0-08/09 & P1-07/08 Full Verification ===\n";
+    std::cout << "=== Audio & World Determinism Full Verification ===\n";
 
-    // --- [1/6] P0-08: 24/24 1-Sample Delta Timing + MonsterRoar + Queue Policy Verification ---
-    std::cout << "[1/6] Running P0-08 24/24 1-sample delta timing & queue policy verification...\n";
+    // --- [1/6] 24/24 1-Sample Delta Timing + MonsterRoar + Queue Policy Verification ---
+    std::cout << "[1/6] Running 24/24 1-sample delta timing & queue policy verification...\n";
     auto p008 = runP008Verification();
-    std::cout << "  P0-08: exactMatches=" << p008.exactMatches << "/24"
+    std::cout << "  exactMatches=" << p008.exactMatches << "/24"
               << " | monsterRoars=" << p008.monsterRoarCount
               << " | policies(past/full/long/empty/nan)="
               << p008.policyPastRejected << "/" << p008.policyQueueFullRejected << "/"
@@ -464,8 +464,8 @@ int main(int argc, char** argv) {
               << " | Armor=" << corrArmor.maxPairwiseCorr
               << " | Footstep=" << corrFoot.maxPairwiseCorr << "\n";
 
-    // --- [3/6] P1-08: Remastered 15s WAVs + ITU-R BS.1770-4 + Spectral/Stereo QA ---
-    std::cout << "[3/6] Rendering & QA-verifying P1-08 remastered 15s WAVs (2-run SHA-256 + spectral/stereo)...\n";
+    // --- [3/6] Remastered 15s WAVs + ITU-R BS.1770-4 + Spectral/Stereo QA ---
+    std::cout << "[3/6] Rendering & QA-verifying remastered 15s WAVs (2-run SHA-256 + spectral/stereo)...\n";
     AudioQaReport qaCalm, qaCombat;
     double gainCalmDb = 0.0, gainCombatDb = 0.0;
 
@@ -536,8 +536,8 @@ int main(int argc, char** argv) {
               << " | ents=" << (pakRep.entityPortalBytes / (1024.0 * 1024.0)) << " MiB"
               << " | pad=" << (pakRep.alignmentPaddingBytes / 1024.0) << " KiB\n";
 
-    // --- [5/6] P0-09: Corrupt / Truncated Chunk Rejection Suite ---
-    std::cout << "[5/6] Running P0-09 4-case corrupt/truncated chunk rejection suite...\n";
+    // --- [5/6] Corrupt / Truncated Chunk Rejection Suite ---
+    std::cout << "[5/6] Running 4-case corrupt/truncated chunk rejection suite...\n";
     auto corruptRep = runCorruptChunkRejectionSuite(aepakPath, (fs::path(outDir) / "corrupt_scratch").string());
     fs::remove_all(fs::path(outDir) / "corrupt_scratch");
     for (const auto& c : corruptRep.cases) {
@@ -548,8 +548,8 @@ int main(int argc, char** argv) {
                   << " | " << (c.passed ? "PASS" : "FAIL") << "\n";
     }
 
-    // --- [6/6] P1-07: Pure Disk-Only Streaming Benchmark (ZERO world.allEntities passed!) ---
-    std::cout << "[6/6] Running P1-07 pure disk-only streaming across Cold/Warm Pread/Mmap (NO world.allEntities!)...\n";
+    // --- [6/6] Pure Disk-Only Streaming Benchmark (ZERO world.allEntities passed!) ---
+    std::cout << "[6/6] Running pure disk-only streaming across Cold/Warm Pread/Mmap (NO world.allEntities!)...\n";
     StreamingBenchConfig cfgColdPread;
     cfgColdPread.mode = StreamIoMode::ColdPread;
     cfgColdPread.workerThreads = 4;
@@ -672,7 +672,7 @@ int main(int argc, char** argv) {
         std::ofstream jf(metricsPath);
         jf << std::fixed << std::setprecision(6);
         jf << "{\n"
-           << "  \"track\": \"Wave 2 Track C (det-w2-audio-world): Astra P0-08/09 & P1-07/08 Full Closure\",\n"
+           << "  \"track\": \"Wave 2 Track C (det-w2-audio-world): Audio & World Determinism Closure\",\n"
            << "  \"date\": \"2026-12-27\",\n"
            << "  \"generative_ai_pct\": 0,\n"
            << "  \"external_wav_mb\": 0,\n"

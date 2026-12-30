@@ -782,12 +782,52 @@ Proof3Result runProof3Determinism() {
     return res;
 }
 
+void runProof4SnapshotGenerationSafety() {
+    CowRadixArena gen_arena;
+    std::vector<u8> state_a(8192u, 0x1Au);
+    std::vector<u8> state_b(8192u, 0x2Bu);
+    std::vector<u8> work(8192u, 0x99u);
+
+    const SnapshotId id1 = gen_arena.createBaseSnapshot(state_a.data(), state_a.size(), 1u);
+    require(gen_arena.isValidSnapshot(id1), "fresh SnapshotId must be valid");
+    gen_arena.releaseSnapshot(id1);
+    require(!gen_arena.isValidSnapshot(id1), "released SnapshotId must be invalid");
+
+    // Allocate a new snapshot that recycles slot 0 from snap_freelist_
+    const SnapshotId id2 = gen_arena.createBaseSnapshot(state_b.data(), state_b.size(), 2u);
+    require((id1 & 0x3FFFFu) == (id2 & 0x3FFFFu), "expected slot reuse for recycled snapshot");
+    require(id1 != id2, "generation tag must distinguish recycled SnapshotId from freed handle");
+    require(!gen_arena.isValidSnapshot(id1), "stale SnapshotId must fail isValidSnapshot() after slot reuse");
+    require(gen_arena.isValidSnapshot(id2), "new SnapshotId must be valid after slot reuse");
+
+    require(!gen_arena.restoreFullStateChecked(id1, work.data()),
+            "stale SnapshotId must fail restoreFullStateChecked() after slot reuse");
+    require(work[0] == 0x99u && work[4096] == 0x99u,
+            "failed restoreFullStateChecked() must not mutate output buffer");
+
+    const u32 p0 = 0u;
+    require(!gen_arena.restoreDirtyPagesChecked(id1, work.data(), &p0, 1u),
+            "stale SnapshotId must fail restoreDirtyPagesChecked() after slot reuse");
+    require(gen_arena.merkleRootHash64(id1) == 0u,
+            "stale SnapshotId must return 0 Merkle root after slot reuse");
+
+    // Releasing stale id1 again must be a safe no-op and must NOT release id2
+    gen_arena.releaseSnapshot(id1);
+    require(gen_arena.isValidSnapshot(id2), "releasing stale handle must not affect reused slot");
+    require(gen_arena.restoreFullStateChecked(id2, work.data()),
+            "new SnapshotId restoreFullStateChecked() must still succeed");
+    require(std::memcmp(work.data(), state_b.data(), state_b.size()) == 0,
+            "new SnapshotId restored bytes mismatch");
+    gen_arena.releaseSnapshot(id2);
+}
+
 } // namespace
 
 int main() {
     const Proof1Result p1 = runProof1CowArena();
     const Proof2Result p2 = runProof2IncrementalMerkle();
     const Proof3Result p3 = runProof3Determinism();
+    runProof4SnapshotGenerationSafety();
 
     std::printf(
         "{"

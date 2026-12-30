@@ -6,6 +6,7 @@
 #include "ae/ui/det_util.hpp"
 #include "ae/ui/draw_cmd.hpp"
 #include "ae/ui/font_atlas.hpp"
+#include "ae/ui/frame_bridge.hpp"
 #include "ae/ui/input_ui.hpp"
 #include "ae/ui/ksx1001.hpp"
 #include "ae/ui/layout.hpp"
@@ -815,6 +816,139 @@ static void test_input_focus_ime_actions(const FontAtlas& atlas) {
     }
 }
 
+static void test_v3_alpha_newline_and_atlas_overflow(const std::string& font_path, const FontAtlas& atlas) {
+    // 1. emitLayoutToV3Recorder alpha-channel filtering (0xAABBGGRR)
+    {
+        UiTree t;
+        UiNode root{};
+        root.id = 1u; root.dir = LayoutDir::COLUMN;
+        root.width_mode = SizeMode::FIXED; root.height_mode = SizeMode::FIXED;
+        root.width = 400.0f; root.height = 300.0f;
+        root.gap = 8.0f;
+        root.bg_rgba8 = 0u;
+        t.add_node(root);
+
+        const uint32_t kOpaqueGreen = rgba8_pack(0, 255, 0, 255);       // 0xFF00FF00 (R == 0)
+        const uint32_t kOpaqueBlue  = rgba8_pack(0, 0, 255, 255);       // 0xFFFF0000 (R == 0)
+        const uint32_t kOpaqueBlack = rgba8_pack(0, 0, 0, 255);         // 0xFF000000 (R == 0)
+        const uint32_t kTransparent = rgba8_pack(255, 255, 255, 0);     // 0x00FFFFFF (R == 255, A == 0)
+
+        auto add_box = [&](uint32_t id, uint32_t bg, uint32_t border, float bw) {
+            UiNode n{};
+            n.id = id; n.parent_id = 1u;
+            n.width_mode = SizeMode::FIXED; n.height_mode = SizeMode::FIXED;
+            n.width = 100.0f; n.height = 30.0f;
+            n.bg_rgba8 = bg;
+            n.border_rgba8 = border;
+            n.border_width = bw;
+            t.add_node(n);
+        };
+        add_box(10u, kOpaqueGreen, 0u, 0.0f);
+        add_box(11u, kOpaqueBlue,  0u, 0.0f);
+        add_box(12u, kOpaqueBlack, 0u, 0.0f);
+        add_box(13u, kTransparent, 0u, 0.0f);
+        add_box(14u, 0u, kOpaqueBlue, 2.0f);
+
+        LayoutResult lay = t.solve_and_build(atlas, 400u, 300u, 1.0f);
+        UiFrameRecorderBridge bridge;
+        bridge.reset(400u, 300u, 1.0f, &atlas);
+        AeFrameRecorderV3 rec = bridge.makeV3Recorder();
+        EXPECT_EQ(emitLayoutToV3Recorder(t, lay, &rec, &bridge), 0, "emitLayoutToV3Recorder succeeds");
+
+        bool saw_green = false, saw_blue = false, saw_black = false, saw_border_only = false, saw_transparent = false;
+        for (const auto& r : bridge.frame().rects_2d) {
+            if (r.fill_rgba8 == kOpaqueGreen) saw_green = true;
+            if (r.fill_rgba8 == kOpaqueBlue)  saw_blue = true;
+            if (r.fill_rgba8 == kOpaqueBlack) saw_black = true;
+            if (r.fill_rgba8 == 0u && r.border_rgba8 == kOpaqueBlue && r.border_px >= 1.5f) saw_border_only = true;
+            if (r.fill_rgba8 == kTransparent) saw_transparent = true;
+        }
+        EXPECT_TRUE(saw_green, "Opaque green rect (R=0, A=255) preserved");
+        EXPECT_TRUE(saw_blue, "Opaque blue rect (R=0, A=255) preserved");
+        EXPECT_TRUE(saw_black, "Opaque black rect (R=0, A=255) preserved");
+        EXPECT_TRUE(saw_border_only, "Border-only rect with opaque blue border preserved");
+        EXPECT_TRUE(!saw_transparent, "Transparent rect (R=255, A=0) dropped");
+    }
+
+    // 2. Explicit newline (\n and \r\n) preservation in AeUiDrawList and V3 text bridge
+    {
+        AeUiDrawList dl;
+        dl.clear(640u, 480u, 1.0f);
+        const AeUiRect full_clip{0.0f, 0.0f, 640.0f, 480.0f};
+        dl.push_2d_text_utf8(atlas, 1u, 0, 16.0f, 32.0f, 20.0f, full_clip,
+                             rgba8_pack(255, 255, 255, 255), "AB\nCD\r\nEF");
+        EXPECT_EQ(dl.commands.size(), 6u, "AB\\nCD\\r\\nEF emits 6 glyph quads");
+        if (dl.commands.size() == 6u) {
+            const float y0 = dl.commands[0].rect.y;
+            const float y1 = dl.commands[2].rect.y;
+            const float y2 = dl.commands[4].rect.y;
+            EXPECT_TRUE(y1 > y0 + 10.0f, "Second line advances Y on \\n");
+            EXPECT_TRUE(y2 > y1 + 10.0f, "Third line advances Y on \\r\\n");
+            EXPECT_TRUE(dl.commands[2].rect.x < dl.commands[1].rect.x, "Second line resets X to left margin");
+            EXPECT_TRUE(dl.commands[4].rect.x < dl.commands[3].rect.x, "Third line resets X to left margin");
+        }
+
+        // Verify V3 bridge text callback preserves newlines both with and without wrap/max_w
+        for (uint32_t lf : {0u, 1u}) {
+            UiFrameRecorderBridge bridge;
+            bridge.reset(640u, 480u, 1.0f, &atlas);
+            AeFrameRecorderV3 rec = bridge.makeV3Recorder();
+            const std::string s = "AB\nCD";
+            AeFrame2DTextV3 desc{};
+            desc.elem_id = 1u;
+            desc.x = 20.0f;
+            desc.y = 40.0f;
+            desc.max_w = (lf != 0u) ? 320.0f : 0.0f;
+            desc.max_h = 200.0f;
+            desc.font_px = 20.0f;
+            desc.color_rgba8 = rgba8_pack(255, 255, 255, 255);
+            desc.layout_flags = lf;
+            desc.text_byte_len = static_cast<uint32_t>(s.size());
+            EXPECT_EQ(rec.push_2d_text_utf8(&bridge, &desc, s.data()), 0, "V3 push_2d_text_utf8 succeeds");
+            const auto& cmds = bridge.frame().draw_list.commands;
+            EXPECT_EQ(cmds.size(), 4u, "V3 bridge AB\\nCD emits 4 glyph quads");
+            if (cmds.size() == 4u) {
+                EXPECT_TRUE(cmds[2].rect.y > cmds[0].rect.y + 10.0f, "V3 bridge advances Y after \\n");
+                EXPECT_TRUE(cmds[2].rect.x < cmds[1].rect.x, "V3 bridge resets X after \\n");
+            }
+        }
+    }
+
+    // 3. Dynamic FontAtlas overflow reporting and auto-expansion
+    {
+        const auto all_cps = default_korean_ui_codepoints();
+        std::vector<uint32_t> subset(all_cps.begin(), all_cps.begin() + 1200);
+
+        FontAtlasConfig tight_cfg{};
+        tight_cfg.atlas_width  = 1024u;
+        tight_cfg.atlas_height = 1024u;
+        tight_cfg.em_size_px   = 32.0f;
+        tight_cfg.sdf_px_range = 3.0f;
+        tight_cfg.gutter_px    = 1u;
+        tight_cfg.format       = AtlasFormat::SDF_R8;
+        tight_cfg.curve_subdiv = 4u;
+        tight_cfg.auto_expand  = false;
+
+        FontAtlas overflow_atlas;
+        const bool tight_ok = overflow_atlas.build_from_ttf_file(font_path, subset, tight_cfg);
+        EXPECT_TRUE(!tight_ok, "Fixed 1024x1024 atlas with 1200 glyphs returns false on overflow");
+        EXPECT_TRUE(overflow_atlas.stats().atlas_overflow_count > 0u, "Overflow count > 0 reported");
+        EXPECT_TRUE(!overflow_atlas.stats().source_error.empty(), "Overflow populates source_error");
+
+        FontAtlasConfig grow_cfg = tight_cfg;
+        grow_cfg.auto_expand      = true;
+        grow_cfg.max_atlas_width  = 4096u;
+        grow_cfg.max_atlas_height = 4096u;
+
+        FontAtlas expanded_atlas;
+        const bool grow_ok = expanded_atlas.build_from_ttf_file(font_path, subset, grow_cfg);
+        EXPECT_TRUE(grow_ok, "auto_expand=true packs all 1200 glyphs cleanly");
+        EXPECT_EQ(expanded_atlas.stats().atlas_overflow_count, 0u, "Zero overflow after auto-expansion");
+        EXPECT_TRUE(expanded_atlas.width() > 1024u || expanded_atlas.height() > 1024u, "Atlas dimensions expanded");
+        EXPECT_TRUE(expanded_atlas.stats().packed_glyphs >= 1190u, "All requested glyphs packed after expansion");
+    }
+}
+
 static const char* compiler_tag() noexcept {
 #if defined(__clang__)
     return "clang";
@@ -923,6 +1057,7 @@ int main(int argc, char** argv) {
 
     // 3. Input / Hit-Test / Focus / IME / ActionMapper / Window Focus Lost verification
     test_input_focus_ime_actions(atlas);
+    test_v3_alpha_newline_and_atlas_overflow(font_path, atlas);
 
     // 4. Render & Verify the 3 Showcase Korean UI Scenarios
     const CpuImage badge_img = make_test_badge_image();

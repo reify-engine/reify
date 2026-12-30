@@ -253,6 +253,7 @@ int opVerifyBundle(const WorkerArgs& args) {
     uint64_t contact_without_sound = 0;
     uint32_t hud_overlaps_total = 0;
     uint32_t hud_oob_total = 0;
+    uint64_t hud_active_sample_count = 0;
     double hud_min_contrast = 21.0;
 
     AeStepSummaryV3 prev{};
@@ -329,8 +330,11 @@ int opVerifyBundle(const WorkerArgs& args) {
             HudInspectResult hr = inspectHudSlots(hud_insp, hc);
             hud_overlaps_total += hr.overlap_pairs;
             hud_oob_total += hr.out_of_safe_area;
-            if (hr.active_slots > 0 && hr.min_wcag_contrast < hud_min_contrast) {
-                hud_min_contrast = hr.min_wcag_contrast;
+            if (hr.active_slots > 0u) {
+                hud_active_sample_count += hr.active_slots;
+                if (hr.min_wcag_contrast < hud_min_contrast) {
+                    hud_min_contrast = hr.min_wcag_contrast;
+                }
             }
 
             if (synth_audio && !step.audio_pcm.empty()) {
@@ -1179,7 +1183,8 @@ int opVerifyBundle(const WorkerArgs& args) {
     rj["contact_without_sound"] = static_cast<int64_t>(contact_without_sound);
     rj["hud_overlap_pairs"] = static_cast<int64_t>(hud_overlaps_total);
     rj["hud_out_of_safe_area"] = static_cast<int64_t>(hud_oob_total);
-    rj["hud_min_wcag_contrast"] = hud_min_contrast;
+    rj["hud_active_sample_count"] = static_cast<int64_t>(hud_active_sample_count);
+    rj["hud_min_wcag_contrast"] = (hud_active_sample_count > 0u) ? hud_min_contrast : 0.0;
     rj["expected_audio_frames"] = static_cast<int64_t>(expected_audio_frames);
     rj["expected_prewrite_sha256"] = expected_prewrite_sha256;
     rj["expected_wav_sha256"] = expected_wav_sha256;
@@ -1512,6 +1517,7 @@ int opRun(const WorkerArgs& args) {
     uint64_t contact_without_sound = 0;
     uint32_t hud_overlaps_total = 0;
     uint32_t hud_oob_total = 0;
+    uint64_t hud_active_sample_count = 0;
     double hud_min_contrast = 21.0;
     uint64_t l3_mask_acc = 0;
 
@@ -1591,8 +1597,11 @@ int opRun(const WorkerArgs& args) {
                 HudInspectResult hr = inspectHudSlots(hud_insp, hc);
                 hud_overlaps_total += hr.overlap_pairs;
                 hud_oob_total += hr.out_of_safe_area;
-                if (hr.active_slots > 0 && hr.min_wcag_contrast < hud_min_contrast) {
-                    hud_min_contrast = hr.min_wcag_contrast;
+                if (hr.active_slots > 0u) {
+                    hud_active_sample_count += hr.active_slots;
+                    if (hr.min_wcag_contrast < hud_min_contrast) {
+                        hud_min_contrast = hr.min_wcag_contrast;
+                    }
                 }
 
                 if (collect_audio && !step.audio_pcm.empty()) {
@@ -1724,8 +1733,11 @@ int opRun(const WorkerArgs& args) {
             HudInspectResult hr = inspectHudSlots(hud_insp, hc);
             hud_overlaps_total += hr.overlap_pairs;
             hud_oob_total += hr.out_of_safe_area;
-            if (hr.active_slots > 0 && hr.min_wcag_contrast < hud_min_contrast) {
-                hud_min_contrast = hr.min_wcag_contrast;
+            if (hr.active_slots > 0u) {
+                hud_active_sample_count += hr.active_slots;
+                if (hr.min_wcag_contrast < hud_min_contrast) {
+                    hud_min_contrast = hr.min_wcag_contrast;
+                }
             }
 
             if (collect_audio) {
@@ -1819,7 +1831,8 @@ int opRun(const WorkerArgs& args) {
     rep["contact_without_sound"] = static_cast<int64_t>(contact_without_sound);
     rep["hud_overlap_pairs"] = static_cast<int64_t>(hud_overlaps_total);
     rep["hud_out_of_safe_area"] = static_cast<int64_t>(hud_oob_total);
-    rep["hud_min_wcag_contrast"] = hud_min_contrast;
+    rep["hud_active_sample_count"] = static_cast<int64_t>(hud_active_sample_count);
+    rep["hud_min_wcag_contrast"] = (hud_active_sample_count > 0u) ? hud_min_contrast : 0.0;
     rep["l3_event_mask"] = hexU64(l3_mask_acc);
     rep["final_state_hash_64"] = hexU64(final_state_hash);
     rep["state_chain_sha256"] = state_chain_hex;

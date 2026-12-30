@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag (select the matching tag ref to publish)'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.3.0'
       dry_run:
         description: 'Build, verify, and archive artifacts without publishing a GitHub Release'
         required: false
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 env:
-  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit"
+  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
   REIFY_RELAX_TIMING_GATES: "1"
 
 jobs:
@@ -188,23 +188,49 @@ jobs:
           test ! -e "$SDK_PREFIX"
           cmake --install build-release --prefix "${SDK_PREFIX}"
 
-          # Verify zero runner/host paths inside CMake config, headers, metadata, and binary strings
+          # Verify zero runner/host paths inside CMake config, headers, docs, metadata, and binary/archive strings
           if grep -rnF -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE" \
-              "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/include" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
-            echo "[ERROR] Installed SDK text/CMake metadata contains host runner paths!" >&2
+              "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/include" "${SDK_PREFIX}/docs" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
+            echo "[ERROR] Installed SDK text/CMake/docs metadata contains host runner paths!" >&2
             exit 1
           fi
-          if strings "${SDK_PREFIX}/bin/reify" | grep -F -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE"; then
-            echo "[ERROR] Installed reify binary strings contain host runner paths!" >&2
+          for bin_or_archive in "${SDK_PREFIX}"/bin/* "${SDK_PREFIX}"/lib/*.a "${SDK_PREFIX}"/lib/reify_third_party/*.a; do
+            [ -f "$bin_or_archive" ] || continue
+            if strings "$bin_or_archive" | grep -F -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE"; then
+              echo "[ERROR] Installed binary/archive contains host runner paths: ${bin_or_archive}" >&2
+              exit 1
+            fi
+          done
+
+          # Verify 100% SDK universality: zero bundled regional fonts and zero legacy/internal transition headers
+          if find "${SDK_PREFIX}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) | grep -q .; then
+            echo "[ERROR] Installed SDK must not bundle .ttf/.otf font files!" >&2
+            find "${SDK_PREFIX}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) >&2
             exit 1
           fi
+          for forbidden_hdr in combat_feel.hpp legacy_rules_abi.h rules_v2_adapter.hpp; do
+            if find "${SDK_PREFIX}" -type f -name "$forbidden_hdr" | grep -q .; then
+              echo "[ERROR] Installed SDK contains forbidden legacy header: ${forbidden_hdr}" >&2
+              exit 1
+            fi
+          done
+
+          # Copy root license & provenance notices into SDK root if not already installed by CMake
+          for notice in LICENSE-APACHE LICENSE-MIT COPYRIGHT THIRD_PARTY_NOTICES.md PROVENANCE.tsv; do
+            if [ ! -f "${SDK_PREFIX}/${notice}" ] && [ -f "${notice}" ]; then
+              cp "${notice}" "${SDK_PREFIX}/${notice}"
+            fi
+          done
+
           python3 - "$SDK_PREFIX" "$TAG" <<'PY'
           import json, pathlib, sys, subprocess
           sdk = pathlib.Path(sys.argv[1])
           revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           for rel in ("bin/reify", "bin/ae", "bin/ae_plugin_worker", "include/ae/abi_v3.h",
+                      "include/ae/cut_desc_v1.h", "include/ae/rig_pose_v1.h",
                       "lib/cmake/Reify/ReifyConfig.cmake", "share/reify/SUPPORTED_MODULES.json",
-                      "docs/REIFY_SDK.md", "schemas/modules.schema.json", "REIFY_SDK_VERSION.json"):
+                      "docs/REIFY_SDK.md", "schemas/modules.schema.json", "REIFY_SDK_VERSION.json",
+                      "LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "THIRD_PARTY_NOTICES.md"):
               if not (sdk / rel).is_file():
                   raise SystemExit(f"Missing SDK file {rel}")
           for info in (json.loads((sdk / "REIFY_SDK_VERSION.json").read_text()),

@@ -1,4 +1,5 @@
 #include "ae/world/aepak.hpp"
+#include "ae/core/det_math.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -107,8 +108,8 @@ void appendPropGeometry(const WorldEntity& e,
                         std::vector<PackedVertex>& verts,
                         std::vector<uint32_t>& indices) {
     const uint32_t baseV = static_cast<uint32_t>(verts.size());
-    const float cy = std::cos(e.yaw);
-    const float sy = std::sin(e.yaw);
+    const float cy = ae::core::det_cos(e.yaw);
+    const float sy = ae::core::det_sin(e.yaw);
 
     if (e.kind == EntityKind::PropPillar) {
         // Fluted architectural stone column: 20 radial segments x 9 rings + top/bottom caps
@@ -122,10 +123,10 @@ void appendPropGeometry(const WorldEntity& e,
             for (int s = 0; s < kSeg; ++s) {
                 float u = static_cast<float>(s) / static_cast<float>(kSeg);
                 float ang = u * 2.0f * kPi + e.yaw;
-                float flute = 1.0f - 0.04f * std::sin(ang * 10.0f);
+                float flute = 1.0f - 0.04f * ae::core::det_sin(ang * 10.0f);
                 float rad = e.radius * flare * flute;
-                float nx = std::cos(ang);
-                float nz = std::sin(ang);
+                float nx = ae::core::det_cos(ang);
+                float nz = ae::core::det_sin(ang);
                 verts.push_back({e.x + nx * rad, y, e.z + nz * rad, nx, 0.0f, nz, u, v});
             }
         }
@@ -157,13 +158,13 @@ void appendPropGeometry(const WorldEntity& e,
         for (int la = 0; la < kLat; ++la) {
             float v = static_cast<float>(la) / static_cast<float>(kLat - 1);
             float theta = v * kPi;
-            float st = std::sin(theta), ct = std::cos(theta);
+            float st = ae::core::det_sin(theta), ct = ae::core::det_cos(theta);
             for (int lo = 0; lo < kLon; ++lo) {
                 float u = static_cast<float>(lo) / static_cast<float>(kLon);
                 float phi = u * 2.0f * kPi + e.yaw;
-                float cp = std::cos(phi), sp = std::sin(phi);
+                float cp = ae::core::det_cos(phi), sp = ae::core::det_sin(phi);
                 float nx = st * cp, ny = ct, nz = st * sp;
-                float disp = 1.0f + 0.14f * std::sin(3.0f * phi + p1) * st + 0.09f * std::cos(4.0f * theta + p2);
+                float disp = 1.0f + 0.14f * ae::core::det_sin(3.0f * phi + p1) * st + 0.09f * ae::core::det_cos(4.0f * theta + p2);
                 float rx = e.radius * disp;
                 float ry = (e.height * 0.5f) * disp;
                 verts.push_back({e.x + nx * rx, e.y + ry + ny * ry, e.z + nz * rx, nx, ny, nz, u, v});
@@ -570,7 +571,7 @@ AepakBuildReport buildAepakFile(const GeneratedWorld& world,
             float hx = e.radius * ((e.kind == EntityKind::ColliderWall) ? 1.15f : 1.0f);
             float hy = e.height * 0.5f;
             float hz = e.radius * ((e.kind == EntityKind::ColliderWall) ? 0.55f : 1.0f);
-            float cy = std::cos(e.yaw), sy = std::sin(e.yaw);
+            float cy = ae::core::det_cos(e.yaw), sy = ae::core::det_sin(e.yaw);
             float extX = std::abs(cy) * hx + std::abs(sy) * hz;
             float extZ = std::abs(sy) * hx + std::abs(cy) * hz;
             col.obbCenterX = e.x; col.obbCenterY = e.y + hy; col.obbCenterZ = e.z;

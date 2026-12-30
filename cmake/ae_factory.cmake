@@ -1,7 +1,7 @@
 # cmake/ae_factory.cmake
-# Unified Zero-Bloat Selective Module Registry & Link Factory (P0-01 / R0-Clean).
+# Unified Zero-Bloat Selective Module Registry & Link Factory.
 #
-# Single authoritative registry for all 13 canonical Reify modules (+ optional audio_device, vfx, jit & rt_gfx):
+# Single authoritative registry for all 13 canonical Reify modules (+ optional audio_device, vfx, jit, continuum, consensus & rt_gfx):
 #   core     -> ae_core
 #   sim      -> ae_sim      (DEPENDS core)
 #   physics  -> ae_physics  (DEPENDS core; PRIVATE Jolt Recast Detour DetourCrowd)
@@ -157,6 +157,12 @@ if(REIFY_PRECOMPILED_SDK)
   if(TARGET Reify::ae_jit)
     ae_register_module(NAME jit TARGET ae_jit DEPENDS core)
   endif()
+  if(TARGET Reify::ae_continuum)
+    ae_register_module(NAME continuum TARGET ae_continuum DEPENDS core)
+  endif()
+  if(TARGET Reify::ae_consensus)
+    ae_register_module(NAME consensus TARGET ae_consensus DEPENDS core)
+  endif()
 else()
   ae_register_module(NAME core     TARGET ae_core     SOURCE_DIR "${AE_MODULES_ROOT}/core")
   ae_register_module(NAME sim      TARGET ae_sim      SOURCE_DIR "${AE_MODULES_ROOT}/sim"      DEPENDS core)
@@ -178,6 +184,8 @@ else()
   ae_register_module(NAME audio_device TARGET ae_audio_device FACTORY_FN _ae_factory_audio_device DEPENDS core audio)
   ae_register_module(NAME vfx          TARGET ae_vfx          SOURCE_DIR "${AE_MODULES_ROOT}/vfx" DEPENDS core)
   ae_register_module(NAME jit          TARGET ae_jit          SOURCE_DIR "${AE_MODULES_ROOT}/jit" DEPENDS core)
+  ae_register_module(NAME continuum    TARGET ae_continuum    SOURCE_DIR "${AE_MODULES_ROOT}/continuum" DEPENDS core)
+  ae_register_module(NAME consensus    TARGET ae_consensus    SOURCE_DIR "${AE_MODULES_ROOT}/consensus" DEPENDS core)
 endif()
 
 # Register any future extension slots automatically if present
@@ -338,7 +346,7 @@ function(ae_game)
   message(STATUS "[ae_game] Registered '${G_NAME}' with targets: ${_norm_targets}")
 endfunction()
 
-# Reify v0.2.0 official aliases & out-of-tree C23/C++23 ABI v2 shared game plugin factory
+# Reify v1.0 official aliases & out-of-tree C23/C++23 ABI v2 shared game plugin factory
 function(reify_require_module raw_mod)
   ae_require_module("${raw_mod}")
 endfunction()

@@ -564,14 +564,14 @@ struct BiquadF {
     }
 };
 
-// Spatial panning law for stereo voices.
+// Spatial panning law for stereo voices (v0.1.2).
 enum class PanLaw : uint8_t {
     NaturalSpatial = 0, // Spherical-head diffracted ILD (~0.22 contralateral at +/-90 deg, gL^2+gR^2 == 1)
     EqualPower     = 1, // Classic cos/sin equal-power stereo pan (hard 0.0 contralateral at +/-90 deg)
     Linear         = 2  // Linear balance pan: 0.5*(1-p), 0.5*(1+p)
 };
 
-// Distance attenuation law for 3D voices.
+// Distance attenuation law for 3D voices (v0.1.2).
 enum class DistanceLaw : uint8_t {
     InverseSquarePhysical = 0, // Physical near/far rolloff: 1 / (1 + rolloff*(0.12*r + 0.012*r^2))
     InverseClamped        = 1, // OpenAL/WebAudio inverse distance clamped to [refDistance, maxDistance]

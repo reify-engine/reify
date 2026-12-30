@@ -1,18 +1,19 @@
-# Reify v0.2.0 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
+# Reify v0.3.0 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
 
-> **AI-Only Zero-Source-Edit Guarantee**: External AI agents and automation pipelines build, play, record, replay, diff, fuzz, inspect, and gate games strictly through the **relocatable precompiled SDK** (`<SDK_PREFIX>/include/`, `<SDK_PREFIX>/lib/`, `<SDK_PREFIX>/share/reify/fonts/`, Linux `<SDK_PREFIX>/share/reify/shaders/`, `<SDK_PREFIX>/bin/reify`), **frozen C23/C++23 zero-padding ABIs** (`ae/abi_v3.h`, `ae/scene/scene_abi.h`), **JSON Schemas** (`reify schema`), and **component-isolated selective CMake linking** (`find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)` — requesting only `core` or `core sim geo session` performs zero unrelated probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt, and pure C23 projects can link `Reify::ae_core` / `Reify::core`). **You never need engine source files.**
+> **AI-Only Zero-Source-Edit Guarantee**: External AI agents and automation pipelines build, play, record, replay, diff, fuzz, inspect, and gate games strictly through the **relocatable precompiled SDK** (`<SDK_PREFIX>/include/`, `<SDK_PREFIX>/lib/`, Linux `<SDK_PREFIX>/share/reify/shaders/`, `<SDK_PREFIX>/bin/reify`), **frozen C23/C++23 zero-padding ABIs** (`ae/abi_v3.h`, `ae/scene/scene_abi.h`), **JSON Schemas** (`reify schema`), and **component-isolated selective CMake linking** (`find_package(Reify CONFIG REQUIRED COMPONENTS core sim ui audio)` — requesting only `core` or `core sim geo session` performs zero unrelated probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt, and pure C23 projects can link `Reify::ae_core` / `Reify::core`). **You never need engine source files.**
+> **SDK Universality**: Installed SDKs do **not** bundle language-specific font files (`NanumGothic.ttf` is strictly a repository test-only fixture and is excluded from distributed SDK installs). Core UI keeps only its embedded zero-file ASCII fallback, while games supply any UTF-8 `.ttf` font via `scene_manifest.json` (`font.path`), `--font`, or `$REIFY_FONT_PATH`. Legacy/internal transition headers (`combat_feel.hpp`, `legacy_rules_abi.h`, `rules_v2_adapter.hpp`) are excluded from the public SDK install surface.
 
 ---
 
 ## 1. Relocatable Precompiled SDK Layout
 
-A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocatable with the platform dependencies installed:
+A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-r5-sdk-public`) is 100% self-contained and relocatable (`0` embedded host paths):
 
 ```text
 <SDK_PREFIX>/
 ├── REIFY_SDK_VERSION.json    # Authoritative SDK provenance (`git_commit`, `git_commit_full`, ABI layout hashes, compiler, active modules)
 ├── bin/
-│   ├── reify                 # Official CLI (26 commands: 12 built-in + 14 registered incl. `deadline`, `obligations`, `multiverse`, `prove`, `query-causal`)
+│   ├── reify                 # Official CLI (29 commands: 12 built-in + 17 registered incl. `continuum`, `chrono-crowd`, `consensus`, `deadline`, `obligations`, `multiverse`, `prove`, `query-causal`)
 │   ├── ae                    # Backward-compatible CLI alias
 │   └── ae_plugin_worker      # Isolated sandbox child worker used by `reify run/fuzz/gate` (supports `--version`)
 ├── include/
@@ -20,33 +21,37 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 │       ├── abi_v3.h          # Frozen ABI v3 contract (`0x2aef63a7477ad85e`, 0 implicit padding)
 │       ├── abi_v2.h          # Rational clock, coordinate contract, entity/HUD/contact structs + HUD color conversion helpers
 │       ├── cut_desc_v1.h     # Independent zero-padding relational state & channel boundary descriptor (`ae_cut_v1_entry`, 0 changes to `abi_v3.h`)
+│       ├── rig_pose_v1.h     # Independent zero-padding per-instance DQ skin pose & morph weight sidecar (`ae_rig_pose_v1_entry`, `0xad869175ef14be0f`, 0 changes to `abi_v3.h`)
 │       ├── core/             # `det_math.hpp` (0 libm), `hash.hpp` (`xxh3_64`), `save_format.hpp` (`LSS2`), `diagnostics.hpp` (`reify.diagnostics/1`), `types.hpp`
 │       ├── platform/         # `window.hpp` (SDL3 window/IME/input, ZERO SDL_GPU), `action_map.hpp`, `ui_bridge.hpp`
 │       ├── session/          # `session.hpp` (`SessionV3`, `StepperV3`, `TapeV3`, `replayTapeV3`, `recoverV3`, `proveBranchCausality`)
-│       ├── audio/            # `mixer.hpp`, `dsp_sfx.hpp`, `proc_music.hpp`, `audio_qa.hpp`, `device.hpp` (`AudioRingBuffer`, `TickAudioPipeline`, `FakeSound`, `systemSound`, `Speaker`)
-│       ├── ui/               # `font_atlas.hpp` (`default_sdk_font_path()`, Hangul UTF-8 MSDF/SDF), `layout.hpp`, `draw_cmd.hpp`, `det_util.hpp`, `input_ui.hpp`, `frame_bridge.hpp`, `utf8.hpp`
+│       ├── audio/            # `mixer.hpp`, `dsp_sfx.hpp`, `proc_music.hpp`, `acoustics.hpp`, `room_acoustics.hpp`, `audio_qa.hpp`, `device.hpp` (`AudioRingBuffer`, `TickAudioPipeline`, `FakeSound`, `systemSound`, `Speaker`)
+│       ├── ui/               # `font_atlas.hpp` (embedded zero-file ASCII fallback + UTF-8 TrueType MSDF/SDF), `layout.hpp`, `draw_cmd.hpp`, `det_util.hpp`, `input_ui.hpp`, `frame_bridge.hpp`, `utf8.hpp`
 │       ├── gfx/              # `t1_types.hpp` (`QualityTier` T1/T2/T3), `t1_rhi.hpp`, `t1_renderer.hpp`, `inspect_causal.hpp` (`InspectCapture`, `CausalReverseQuery`), `rhi.hpp`, `scene.hpp`
+│       ├── shade/            # `hot_reload.hpp` (PIMPL-decoupled GLSL->SPIR-V hot-reload & `DeferredPipelineQueue`; compiles cleanly without `shaderc` headers)
 │       ├── geo/              # SDF, glTF 2.0/GLB PBR importer (`gltf_importer.hpp`), `png_loader.hpp` (`loadPngRgba8`), `ktx2_loader.hpp`, `gltf_anim_player.hpp`, `content_asset_cache.hpp` (multiprocess atomic), rigging, mesh export
 │       ├── anim/             # 32/64-bone DQS, inertialization, Foot-Lock IK, XPBD cloth, `kinematics.hpp` (retarget, asymmetric swing-twist, 6-DOF 2-bone IK, phase sockets), `viscera.hpp` (subframe integrator, transition windows, hitstop, 6-DOF inertial impulse, active ragdoll impedance)
 │       ├── scene/            # `scene_abi.h` (`0xdd55abc5503b9d68`), `ground_field.hpp`, `skinned_actor.hpp`, `frame_packet.hpp`, `renderer_bridge.hpp`
-│       ├── sim/              # Snapshot serialization, `parallel_worlds.hpp`, `v3_branch_pool.hpp` (`V3SnapshotBlob`)
-│       ├── physics/          # Deterministic Jolt + Recast/Detour wrapper
+│       ├── sim/              # Snapshot serialization, `parallel_worlds.hpp`, `v3_branch_pool.hpp` (`V3SnapshotBlob`), `chrono.hpp` (reversible integer symplectic subsystem), `eikonal_crowd.hpp` (tile-parallel Eikonal surround crowd)
+│       ├── physics/          # Deterministic Jolt (with atomic dynamic topology rebuild on snapshot restore) + Recast/Detour wrapper
 │       ├── world/            # Procedural worldgen, `.aepak`, streaming
 │       ├── vfx/              # Deterministic 100k SIMD particles, Catmull-Rom ribbons, Reversed-Z decals, WBOIT translucency
 │       ├── jit/              # `jit.hpp`, `reify_ir.hpp`, `kernel_builder.hpp`, `compiler.hpp`, `jit_slab.hpp`, `interpreter.hpp`, `emit_x86_64.hpp`, `emit_arm64.hpp` (Reify-IR v1 + Wavefront AVX2/NEON + Slack)
+│       ├── continuum/        # `continuum.hpp`, `brick_grid.hpp` (Morton 8×8×8 sparse brick grid), `matter_cleave.hpp` (surgical watertight SDF cleave), `elemental_field.hpp` (scriptless KCL multiphysics field)
+│       ├── consensus/        # `consensus.hpp`, `sha256.hpp` (FIPS 180-4 HW/scalar), `sparse_merkle.hpp`, `stateless_arbiter.hpp` (Merkle-Witness), `rollback_timeline.hpp` (rollback netcode & CutDescV1 observer filter)
 │       └── verify/           # Verification library headers (includes `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate, `deadline_analyzer.hpp`, `obligations_verifier.hpp`, `affine_prover.hpp`, `spacetime_ledger.hpp`)
 ├── lib/
-│   ├── libae_*.a             # Precompiled static module archives (16 unified modules incl. `libae_jit.a`, zero-bloat selective linking)
+│   ├── libae_*.a             # Precompiled static module archives (18 unified modules incl. `libae_jit.a`, `libae_continuum.a`, `libae_consensus.a`, zero-bloat selective linking)
 │   ├── reify_third_party/    # Precompiled pinned third-party static libs (SDL3-static, Jolt, Recast, ae_meshopt, fastgltf, ...)
 │   └── cmake/Reify/
-│       ├── ReifyConfig.cmake # Relocatable component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS ...)` entry point (`REIFY_FONT_DIR`, `REIFY_DEFAULT_FONT`, `AE_SHADER_SPV_DIR`)
+│       ├── ReifyConfig.cmake # Relocatable component-isolated `find_package(Reify CONFIG REQUIRED COMPONENTS ...)` entry point (`REIFY_FONT_DIR`, `REIFY_DEFAULT_FONT`, `AE_SHADER_SPV_DIR`)
 │       ├── ReifyTargets.cmake
 │       └── ae_factory.cmake  # `reify_game(...)`, `reify_game_plugin(...)`, `ae_apply_det_flags(...)`
 ├── docs/
 │   ├── REIFY_SDK.md          # Authoritative AI-only SDK reference
-│   ├── CHANGELOG.md          # Version release notes (`v0.2.0`)
+│   ├── CHANGELOG.md          # Version release notes (`v0.3.0`)
 │   ├── UNMEASURED.md         # Measured guarantees vs. unmeasured boundaries
-│   ├── UNMEASURED_v0.2.0.md  # Versioned snapshot identical to UNMEASURED.md
+│   ├── UNMEASURED_v0.3.0.md  # Versioned snapshot identical to UNMEASURED.md
 │   ├── SUPPORTED_MODULES.md  # Auto-generated platform module & external system dependency matrix
 │   ├── SUPPORTED_MODULES.json
 │   └── schemas/              # All Draft 2020-12 `.schema.json` files + `abi.layout.json`
@@ -54,9 +59,8 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 └── share/reify/
     ├── SUPPORTED_MODULES.json # Auto-generated installed module & backend manifest
     ├── examples/
-    │   └── macos_metal_minimal/ # Self-contained macOS Metal + SDL3 Window + FontAtlas + RealtimeMixer example
-    ├── fonts/
-    │   └── NanumGothic.ttf   # Bundled OFL-1.1 Hangul font (SHA-256: 48a28e97b34fc8e5b157657633670cd1b7de126cfc414da65ce9c3d5bc8be733)
+    │   ├── macos_metal_minimal/ # Self-contained macOS Metal + SDL3 Window + FontAtlas + RealtimeMixer example
+    │   └── v3_playable_3d/      # Pure SDK-consumer playable 3D AeGameV3 reference game (physics, continuum cleave, Eikonal crowd, dual rigged actors, live PCM audio, CutDescV1)
     └── shaders/              # Linux Vulkan SDKs only (macOS Apple Silicon SDKs compile embedded MSL directly in `libae_gfx.a`)
         └── gfx/
             ├── src/          # GLSL sources (T1/T2/T3 + local shadow atlas + `*_inspect` channels + shared `t1_common.glsl`)
@@ -66,11 +70,11 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-sdk`) is relocat
 > **Relocatable Assets (`0` Host Path Leaks)**:
 > - **Linux Vulkan SDKs**: Linking `Reify::ae_gfx` automatically sets `AE_SHADER_SPV_DIR` and `AE_SHADER_SRC_DIR` relative to the relocated SDK prefix (`<SDK_PREFIX>/share/reify/shaders/gfx/{spv,src}`); `reify inspect` also resolves `../share/reify/shaders/gfx/spv` relative to the running executable.
 > - **macOS Apple Silicon SDKs**: `T1MetalRenderer` compiles its embedded Metal Shading Language (MSL) pipelines directly inside `libae_gfx.a`, so macOS SDK installs intentionally do not ship a `share/reify/shaders/` directory.
-> - Linking `Reify::ae_ui` automatically sets `AE_DEFAULT_FONT_PATH` to `<SDK_PREFIX>/share/reify/fonts/NanumGothic.ttf`, and `ae::ui::FontAtlas::default_sdk_font_path()` resolves `$REIFY_FONT_PATH` -> `<exe_dir>/../share/reify/fonts/NanumGothic.ttf` -> `AE_DEFAULT_FONT_PATH` -> OS fallbacks on both Linux and macOS without any hardcoded user paths.
+> - **Fonts (Strict SDK Universality)**: Distributed SDKs intentionally do **not** ship `share/reify/fonts/NanumGothic.ttf` (`NanumGothic.ttf` is a repository test-only fixture). `ae::ui::FontAtlas` provides an embedded zero-file ASCII fallback, and games supply any desired UTF-8 `.ttf` font via `scene_manifest.json` (`font.path`), `--font <path.ttf>`, or `$REIFY_FONT_PATH`.
 
 ---
 
-## 2. Selective-Link Module Registry (13 Canonical + 4 Optional; 16 Unified SDK Modules)
+## 2. Selective-Link Module Registry (13 Canonical + 6 Optional; 18 Unified SDK Modules + standalone `rt_gfx`)
 
 External games link **only** the modules they declare (`-ffunction-sections -fdata-sections` + `-Wl,--gc-sections` / `-Wl,-dead_strip`). Unrequested modules emit **0** symbols into the output binary.
 
@@ -86,19 +90,30 @@ External games link **only** the modules they declare (`-ffunction-sections -fda
 | `audio` | `Reify::ae_audio` | `core` | `AE_HAS_AUDIO=1` | Pure CPU deterministic 48 kHz / 128-sample DSP SFX, procedural music, `RealtimeMixer` (144-frame lookahead limiter), LUFS/dBTP QA (0 `libm`) |
 | `audio_device` *(optional)* | `Reify::ae_audio_device` | `core`, `audio` | `AE_HAS_AUDIO_DEVICE=1` | Lock-free SPSC `AudioRingBuffer`, `TickAudioPipeline` (6-6-6-7 tick cadence + 1:1 `cause_event_id`), `FakeSound`, `systemSound()`, hotplug `Speaker` |
 | `world` | `Reify::ae_world` | `core` | `AE_HAS_WORLD=1` | Procedural world generation, `.aepak` container, streaming loader, spatial director |
-| `verify` | `Reify::ae_verify` | `core` | `AE_HAS_VERIFY=1`, `AE_HAS_LIBPNG=1`, `AE_HAS_FASTGLTF=1` | Verification library (`reify` CLI 26 commands, `ae`, `ae_plugin_worker`, `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate, `deadline_analyzer`, `obligations_verifier`, `affine_prover`, `spacetime_ledger`) |
-| `ui` | `Reify::ae_ui` | `core` | `AE_HAS_UI=1`, `AE_DEFAULT_FONT_PATH=...` | Deterministic pure-C++23 TrueType UTF-8 Hangul MSDF/SDF `FontAtlas` (with bundled OFL-1.1 `NanumGothic.ttf`), `UiTree` layout, `AeUiDrawList`, `UiInputState`/`ImeTextBuffer`, `UiFrameRecorderBridge` (0 SDL3 deps, 0 `libm`) |
+| `verify` | `Reify::ae_verify` | `core` | `AE_HAS_VERIFY=1`, `AE_HAS_LIBPNG=1`, `AE_HAS_FASTGLTF=1` | Verification library (`reify` CLI 29 commands, `ae`, `ae_plugin_worker`, `diff`, V3 parallel fuzzer + `ddmin`, `save_migrate` gate, `deadline_analyzer`, `obligations_verifier`, `affine_prover`, `spacetime_ledger`, `continuum`, `chrono-crowd`, `consensus`) |
+| `ui` | `Reify::ae_ui` | `core` | `AE_HAS_UI=1` | Deterministic pure-C++23 TrueType UTF-8 MSDF/SDF `FontAtlas` (embedded zero-file ASCII fallback; games supply any UTF-8 `.ttf`), `UiTree` layout, `AeUiDrawList`, `UiInputState`/`ImeTextBuffer`, `UiFrameRecorderBridge` (0 SDL3 deps, 0 `libm`) |
 | `platform` | `Reify::ae_platform` | `core` | `AE_HAS_PLATFORM=1` | SDL3 OS `Window`, physical input, UTF-8 Korean IME (`imeActive` guard), focus-lost release, Vulkan surface / Metal layer extraction (ZERO `SDL_GPUDevice`), `AeActionMap`, `dispatchHappenToUi` |
 | `session` | `Reify::ae_session` | `core` | `AE_HAS_SESSION=1` | ABI v3 `PluginV3`, `StepperV3`, `SessionV3`, 1 MiB mmap WAL (`Tail`), atomic `SaveV3`, `TapeV3`, `replayTapeV3`, `recoverV3`, `proveBranchCausality` |
 | `vfx` *(optional)* | `Reify::ae_vfx` | `core` | `AE_HAS_VFX=1` | Deterministic 100k SIMD CPU particles (`SIMD == Scalar` 0-bit), Catmull-Rom ribbons, Reversed-Z decals, Linux Vulkan WBOIT render pass, `why_invisible_vfx` |
 | `jit` *(optional)* | `Reify::ae_jit` | `core` | `AE_HAS_JIT=1` | Pure C++23 deterministic silicon compiler (0 external compiler deps): `Reify-IR v1` SSA verifier, `KernelBuilder`, `Reify-Wavefront` SIMD (`x86_64` 8-wide AVX2 / `ARM64` 4-wide NEON + `MAP_JIT` W^X), `Reify-Slack` budget, 0-bit Interpreter == Native parity |
+| `continuum` *(optional)* | `Reify::ae_continuum` | `core` | `AE_HAS_CONTINUUM=1` | Morton `8×8×8` sparse brick grid (`brick_grid.hpp`), watertight surgical SDF matter cleave (`matter_cleave.hpp`), scriptless KCL multiphysics elemental field (`elemental_field.hpp`) |
+| `consensus` *(optional)* | `Reify::ae_consensus` | `core` | `AE_HAS_CONSENSUS=1` | FIPS 180-4 SHA-256 (`sha256.hpp`), depth-16 sparse Merkle tree (`sparse_merkle.hpp`), stateless Merkle-Witness transition arbiter (`stateless_arbiter.hpp`), deterministic rollback timeline & `CutDescV1` observer filter (`rollback_timeline.hpp`) |
 | `rt_gfx` *(optional)* | `Reify::ae_rt_gfx` | *(standalone)* | `AE_RT_GFX_SHADER_DIR=...` | Optional standalone Vulkan 1.4 ray-traced GI static library (Linux Vulkan only) |
+
+### 2.1 Module Maturity & Scope Tiering
+
+To keep architectural boundaries transparent, Reify v0.3.0 explicitly separates **Core Production Modules** (hardened for full game loops and end-to-end verification) from **Standalone / Experimental Primitives** (scoped deterministic algorithms and offline/research tools):
+
+| Tier | Modules / Subsystems | Scope & Operational Limits |
+|---|---|---|
+| **Core Production Modules** | `core`, `sim` (snapshots & `V3SnapshotBlob`), `physics` (`PhysicsWorld` / `NavWorld`), `gfx` (`T1`/`T2`/`T3` Vulkan + Apple Silicon Metal `T1`, `65,536` GPU instance cap), `geo`, `anim` (`DQS`, `kinematics`), `scene`, `audio` (`RealtimeMixer`, `acoustics`), `audio_device`, `world`, `ui`, `platform`, `session`, `vfx`, `verify` (`run`, `play`, `diff`, `fuzz`, `selfplay`, `inspect`, `why-silent`, `why-ignored`, `why-invisible`, `vision-sheet`, `fork-patch`, `gate`, `build`, `schema`) | Production ABI v3 game runtime, deterministic recording/replay, cross-ISA Zone A/B parity, GPU rendering (`T1` on both Linux Vulkan & macOS Metal; `T2`/`T3`/GPU WBOIT/GPU scan on Linux Vulkan), and fail-closed verification gates. |
+| **Standalone / Experimental Primitives** | `jit` (`Reify-IR v1` / Wavefront), `sim::chrono` (`SymplecticReversibleSystem`), `sim::crowd` (`EikonalCrowdWorld`), `continuum` (`MatterVolume`, `ElementalField`), `anim::viscera`, `consensus` (`SparseMerkleTree`, `StatelessWitnessVerifier`, `RollbackTimeline`), `verify` (`deadline`, `obligations`, `prove`, `query-causal`, `multiverse`, `continuum`, `chrono-crowd`, `consensus`) | Self-contained deterministic building blocks with explicit mathematical scope boundaries:<br>• `jit`: bounded SSA numerical kernels (`64 MiB` max state, AVX2/NEON + Interpreter 0-bit parity).<br>• `sim::chrono`: 0-byte history reversal applies **only** to conservative modular `Z / 2^64 Z` integer symplectic dynamics (`TimeDilationBubble` records boundary crossings); general game state requires `LSS2` snapshots.<br>• `sim::crowd`: CPU tile-parallel Eikonal steering/crowd solver (distinct from the `65,536`-instance GPU draw ceiling in `ae::gfx`).<br>• `continuum`: sparse `8×8×8` brick SDF cleavage & finite-volume KCL fields with explicit brick-capacity & CFL guards.<br>• `consensus`: transport-agnostic deterministic state/witness/rollback library (no UDP/socket/encryption transport layer included).<br>• `prove` / `query-causal` / `deadline` / `obligations`: standalone formal/causal analyzers (unverified CLI WCET overrides report `feasible_unverified_wcet`, never `feasible_guaranteed`). |
 
 ---
 
 ## 3. Out-of-Tree CMake Usage (`reify_game_plugin` & `reify_game`)
 
-`reify new-game` generates a clean out-of-tree `CMakeLists.txt` that uses **only** component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS ...)` (zero `REIFY_ENGINE_ROOT` or source-tree fallback branches).
+`reify new-game` generates a clean out-of-tree `CMakeLists.txt` that uses **only** component-isolated `find_package(Reify CONFIG REQUIRED COMPONENTS ...)` (zero `REIFY_ENGINE_ROOT` or source-tree fallback branches).
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)
@@ -116,7 +131,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # Component-isolated discovery: requesting only `core` (or `core sim geo session`) performs
 # ZERO external package probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt!
 # Pure C23 projects (`project(my_c_app LANGUAGES C)`) can also link `Reify::ae_core` / `Reify::core`.
-find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)
+find_package(Reify CONFIG REQUIRED COMPONENTS core sim ui audio)
 
 # 1. Shared ABI v3 plugin -> build/bin/libmy_game.so
 #    Keep MODULES minimal for zero bloat (e.g. `core` or `core sim ui audio`).
@@ -158,11 +173,11 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 
 | Command | Key Flags | Purpose & Output |
 |---|---|---|
-| `reify --version` | *(none)* | Prints `Reify 0.2.0`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
+| `reify --version` | *(none)* | Prints `Reify 0.3.0`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
 | `reify abi` | *(none)* | Live ABI introspection JSON (`abi_version: 3`, `abi_v3_layout_hash`, `scene_abi_layout_hash`, all struct `sizeof`/`alignof`/`offsets`). |
 | `reify --list-commands` | *(none)* | Lists all built-in and `CliCommandRegistry`-registered subcommands as structured JSON (`reify.cli_commands/1`). |
 | `reify schema` | `[--out <dir>]` / `--validate <file.json> --schema <name>` | Dumps all JSON Schemas (Draft 2020-12: `game.spec`, `policy`, `bundle`, `gate.verdict`, `abi.layout`, `modules`, `scene_manifest`) OR validates a JSON document against the single entry-point schema validator (`exit 0` on pass, `exit 1` with `SCHEMA_VIOLATION` / `issues` on failure). |
-| `reify new-game` | `--name <id> --out <dir> [--modules 'core;sim;ui;audio']` | Scaffolds minimal ABI v3 project (`CMakeLists.txt` with pure component-isolated `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core sim ui audio)` — zero unrelated package probes, `src/game_v3.cpp`, honest `policy.json`, `game.spec.json`, `verify.py`). Generated `game.spec.json` and `policy.json` pass `reify schema --validate` with 0 edits and 0 violations; first run passes `reify build` + `verify.py`. |
+| `reify new-game` | `--name <id> --out <dir> [--modules 'core;sim;ui;audio']` | Scaffolds minimal ABI v3 project (`CMakeLists.txt` with pure component-isolated `find_package(Reify CONFIG REQUIRED COMPONENTS core sim ui audio)` — zero unrelated package probes, `src/game_v3.cpp`, honest `policy.json`, `game.spec.json`, `verify.py`). Generated `game.spec.json` and `policy.json` pass `reify schema --validate` with 0 edits and 0 violations; first run passes `reify build` + `verify.py`. |
 | `reify modules` | `[--sdk <prefix>]` | Registered via `CliCommandRegistry`. Emits module registry, dependency DAG, platform/backend info, and installed SDK capabilities strictly conforming to `modules.schema.json`. |
 | `reify build` | `--project <dir> [--sdk <prefix>] [--build-dir <dir>] [--config Release] [--jobs 4] [--cflags <f>] [--cxxflags <f>] [--ldflags <f>] [--c-compiler <cc>] [--cxx-compiler <cxx>] [--force]` | Accurate content-fingerprinted incremental CMake+Ninja build against the precompiled SDK (`v2` fingerprint hashes plugin sources, transitive local `#include` headers, SDK `ae/abi_v3.h` & referenced engine public headers, compiler version & compile/link flags, and linked engine `.a` libraries). Emits `reify-build/v1` JSON with `cache_hit`, `recompiled_count`, `rebuild_reason`, and `fingerprint`. |
 | `reify play` | `--game <lib.so> [--record <tape.aei3>] [--replay <tape.aei3>] [--resume-save <save.lss2>] [--save-out <save.lss2>] [--assets <manifest.json>] [--tier T1\|T2\|T3] [--ticks <n>] [--seed <u64>] [--speed <num/den>] [--config <file>] [--data-pack <file>] [--out <wal_dir>] [--width 1280] [--height 720] [--late-ms 8] [--headless-window] [--no-gpu] [--validate] [--inject-key '<tick>:<key>[:<action>]']... [--inject-mouse '<tick>:<x>,<y>,<button>[,down\|up\|click\|move]']... [--inject-cmd '<tick>:<action>[:<hex_or_int_payload>]']...` | Real-time playable runtime (`SessionV3` generation-tagged read-only committed snapshot pairs + SDL3 `Window` + unified `AeActionMap` + per-frame `T1Renderer`/`UiFrameRecorderBridge` + `TickAudioPipeline`). Always distinguishes **`"mode": "realtime"`** (OS window), **`"mode": "headless_realtime"`** (`--headless-window`), **`"mode": "replay"`** (`--replay`), and **`"mode": "save_wal_replay"`** (`--resume-save <save.lss2> --replay <wal.aei3>`, atomic `LSS2` restore + `.aei3` WAL tail canonical replay with 0-bit parity against continuous runs and 0-byte mutation on corrupt/foreign saves or WALs). Reports honest per-frame & device telemetry: `frames_rendered`, `frames_presented` (`0` when offscreen headless), `audio_backend` (`"system_speaker"` \| `"headless_ring"` \| `"none"`), `audio_frames_queued`, `audio_frames_consumed`, `asset_binding` (`"MANIFEST_VERIFIED"` \| `"FALLBACK_UNIT_CUBE"` \| `"UI_ONLY"`), `paused`, `advanced_ticks`, and `final_frame_sha256`. `--headless-window --speed 0/1` without resume exits deterministically (`rc 0`, `paused: true`, `advanced_ticks: 0`). Plugin `create_v3()` failures immediately print structured error JSON + `stderr` diagnostics and exit non-zero. |
@@ -176,11 +191,14 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 | `reify why-ignored` | `--game <lib.so> [--tape <.aei3>] [--tick <t>] [--command-id <u32>] [--key <name>] [--mouse <x,y[,btn]>] [--speed <num/den>] [--seed <u64>] [--config <f>] [--data-pack <f>] [--unfocused] [--ime-active] [--ui-rect <id,x,y,w,h>] [--ui-focused]` | Registered via `CliCommandRegistry`. Reverse causal 7-stage input fate tracer (`InputFateRing`, 256 fixed POD slots, 0 heap allocs when disabled and 0 allocs in tick loop when enabled). Emits deterministic single-line `reify.why_ignored/1` JSON identifying `WINDOW_UNFOCUSED`, `IME_COMPOSING_GUARD`, `UNBOUND_INPUT`, `CONSUMED_BY_UI`, `QUEUED_WHILE_PAUSED`, `PLUGIN_REJECTED_COMMAND`, `ACCEPTED_NO_STATE_DIFF` (direct & counterfactual 0-bit diff), or `APPLIED_STATE_CHANGED`. |
 | `reify gate` | `--policy <policy.json> --policy-sha <sha256> --bundle <bundle.json> --out <fresh_dir> [--gates <G1,G2,...>] [--config <f>] [--data-pack <f>] [--timeout-ms <ms>] [--mem-limit-mb <mb>]` | Independent zero-TOCTOU verifier inside isolated child `ae_plugin_worker`. Runs single entry-point Draft 2020-12 JSON Schema validation against canonical `policy.schema.json` and `bundle.schema.json` (`additionalProperties: false`), immediately rejecting unregistered gate names (`UNKNOWN_GATE`) and zero-check/empty obligations (`ZERO_CHECKS_REJECT`) while marking unexecuted gates `"not_run"` and reporting per-gate `checks_run`. Forwards bundle/CLI `config_bytes` & `data_pack_bytes` to independent replay, fuzzing, selfplay, and `G_SAVE_MIGRATE`. |
 | `reify plan` | `--spec <game.spec.json> [--prev-hashes <file.json>] [--sdk <prefix>] [--config Release] [--cflags <f>] [--cxxflags <f>] [--ldflags <f>] [--c-compiler <cc>] [--cxx-compiler <cxx>]` | Topological module DAG & v2 SHA-256 invalidation planner covering transitive local headers, `ae/abi_v3.h` & engine public headers, compiler/flags, and linked engine libraries. |
-| `reify deadline` | `--spec <spec.json> \| --game <lib.so> --tape-a <a.aei3> (--tape-b <b.aei3> \| --branch-tick <t> --alt-action <a>) [--horizon <n>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Latest-feasible-decision deadline back-calculator (`reify.deadline/1`) computing `L_safe` and `L_limit` across deterministic branch forks via `ae/cut_desc_v1.h` (`0%` aesthetic/value scoring). |
-| `reify obligations` | `--spec <spec.json> \| --game <new.so> [--old-game <old.so>] --history-a <a.aei3> --history-b <b.aei3> --policy-tape <p.aei3> [--out <out.json>]` | Registered via `CliCommandRegistry`. Future-distinction save-pair hyperproperty verifier & deterministic greedy set-cover (`reify.obligations/1`, `0%` value scoring). |
+| `reify deadline` | `--spec <spec.json> \| --game <lib.so> (--tape-a <a.aei3> --tape-b <b.aei3> \| --branch-tick <t> --alt-action <a>) [--ticks <n>] [--state-cmax-ns <ns>] [--wcet-cert <cert.json>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Latest-feasible-decision deadline back-calculator (`reify.deadline/1`) computing `L_safe` and `L_limit` across deterministic branch forks via `ae/cut_desc_v1.h` (`0%` aesthetic/value scoring); unverified CLI overrides (`--state-cmax-ns`, unsigned `--wcet-cert`) clear `wcet_proved` and report `feasible_unverified_wcet` (`guaranteed: false`), while negative or inverted WCET bounds fail closed (`rc != 0`). |
+| `reify obligations` | `--spec <spec.json> \| --game <new.so> [--old-game <old.so>] --history-a <a.aei3> --history-b <b.aei3> --policy-tape <p.aei3> [--public-mask <off:len>] [--exclude-keep-channel <ch>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Future-distinction save-pair hyperproperty verifier & deterministic greedy set-cover (`reify.obligations/1`, `0%` value scoring). Defaults to public observation channels (`PublicView`, `FrameDraw`, `AudioPcm` + `ae_cut_v1_entry` public fields; never unmasked raw full-state bytes), keeps `AudioPcm`/`FrameDraw` in `keep` channels unless explicitly excluded, and rejects empty pairs or missing `trace_b`. |
 | `reify multiverse` | `[--spec <spec.json> \| --batch-bin <batch.rfmb>] [--variants <N>] [--universes <M>] [--ticks <T>] [--backend auto\|wavefront\|scalar\|interpreter\|portable_simd] [--threads <K>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Compiles and executes `N` `Reify-IR v1` code variants × `M` parallel universes using `ae::jit` (`Reify-Wavefront` AVX2/NEON + `Reify-Slack` budget, `reify.multiverse/1`), guaranteeing 0-bit parity between native JIT and reference interpreter. |
-| `reify prove` | `(--model <name> \| --spec <file.json>) [--max-boxes <n>] [--domain <lo:hi,...>] [--out <cert.json>]` | Registered via `CliCommandRegistry`. Runs cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous formal verification (`reify.prove/1`), emitting verifiable proof certificates (`PROVEN` / `COUNTEREXAMPLE` / `UNKNOWN`). |
-| `reify query-causal` | `(--ledger <file.aelg> \| --input <file.json> \| --demo-multiverse) [--onset <p>] [--within-ticks <d>] [--target <p>] [--window <W>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Sub-millisecond temporal causal queries, `O(1)` pre-window sensitivity rankings, and parallel-universe bifurcation maps on binary columnar spacetime ledgers (`.aelg`, `reify.query_causal/1`). |
+| `reify prove` | `(--model <name> \| --spec <file.json>) [--max-boxes <n>] [--domain <lo:hi,...>] [--out <cert.json>]` | Registered via `CliCommandRegistry`. Runs cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous formal verification (`reify.prove/1`), rejecting `--model` combined with custom constraints and emitting full-precision (`%.17g`) proof certificates (`PROVED` exit `0` / `VIOLATED` exit `1` / `UNDETERMINED` exit `2`). |
+| `reify query-causal` | `(--ledger <file.aelg> \| --input <file.json> \| --demo-multiverse) [--onset <p>] [--min-lag <k>] [--within-ticks <d>] [--target <p>] [--window <W>] [--out <out.json>]` | Registered via `CliCommandRegistry`. Sub-millisecond temporal causal queries (`--min-lag 0` supports same-tick co-occurrence; unknown predicates fail closed with `rc != 0`), variance-safe `O(1)` pre-window sensitivity rankings, and parallel-universe bifurcation maps on binary columnar spacetime ledgers (`.aelg`, `reify.query_causal/1`), reporting both `compressed_stream_bytes` and `total_resident_ram_bytes`. |
+| `reify continuum` | `(--cleave-check \| --field-chain \| --field-check \| --all) [--spec <spec.json>] [--threads <K>] [--out <report.json>]` | Registered via `CliCommandRegistry`. Verifies surgical watertight SDF cleavage (`brick_cap_exhausted`, vertex-pinch manifoldness, centroid-shifted inertia), 5-stage scriptless KCL elemental multiphysics chain (`--field-chain` with `--field-check` alias), and cross-thread/cross-ISA determinism (`reify.continuum/1`). |
+| `reify chrono-crowd` | `(--verify-reversal \| --verify-crowd) [--bodies <N>] [--agents <N>] [--ticks <T>] [--grid <W>] [--threads <K>] [--seed <u64>] [--out <report.json>]` | Registered via `CliCommandRegistry`. Verifies zero-byte-history reversible integer symplectic time reversal (`ae::sim::chrono`, scoped to conservative integer symplectic dynamics) and tile-parallel Eikonal geodesic surround crowds (`ae::sim::crowd`, `reify.chrono_crowd/1`). |
+| `reify consensus` | `(--self-test \| --tamper-audit \| --rollback-sim) [--pages <N>] [--dirty-k <K>] [--ticks <T>] [--seed <u64>] [--out <report.json>]` | Registered via `CliCommandRegistry`. Runs stateless Merkle-Witness verification, cryptographic tamper audit, and deterministic rollback netcode + `CutDescV1` observer visibility projection (`reify.consensus/1`). |
 
 ---
 
@@ -190,15 +208,19 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 - **Scene ABI Layout Hash**: `0xdd55abc5503b9d68` (`implicit_padding_bytes: 0`, frozen).
 - Every ABI v3 plugin exports a single C symbol: `extern "C" const AeGameV3* ae_game_v3_entry(void);`.
 
-### 5.1 Tick Indexing Contract: `AeInputEventV3.tick` (0-based) vs `AeStepSummaryV3.tick` (1-based)
+### 5.1 Tick Indexing & `ae_clock_event_sample` Contract: `AeInputEventV3.tick` (0-based) vs `AeStepSummaryV3.tick` (1-based)
 
 > **CRITICAL**: Do NOT confuse input scheduling ticks with post-step summary ticks!
 > - **`AeInputEventV3.tick` is 0-based (pre-step)**: an input scheduled at `tape.tick = T` is delivered into the `step_v3()` invocation that advances state from tick `T` to tick `T + 1`.
 > - **`AeStepSummaryV3.tick` is 1-based (post-step)**: that exact `step_v3()` call increments state and outputs `step_summary.tick = T + 1`.
+> - **`ae_clock_event_sample(&clk, tick, subsample)` (`ae/abi_v2.h`) takes a 0-based `tick`**:
+>   - `ae_clock_event_sample_checked(&clk, tick, subsample, &out)` computes `audio_epoch_sample + tick * samples_per_tick + subsample` (overflow-checked).
+>   - `ae_clock_output_sample_checked(&clk, tick, subsample, &out)` adds `clk->audio_lookahead_frames` to the event sample.
+>   - Thus at 60 Hz / 48 kHz (`samples_per_tick = 800`, `audio_epoch_sample = 0`): `tick = 0` maps to sample **`0`** (start of the first tick), `tick = 8` maps to sample **`6400`** (start of tick 8), and passing the post-step 1-based `state->tick` (e.g. `9`) gives the end-of-tick sample cursor **`7200`**.
 > - **Concrete Worked Example (`tape.tick = 8`)**:
 >   1. `--inject-key '8:A'` (or a tape entry with `ev.tick = 8`, `ev.command_id = 1`) is delivered to `step_v3()` when `state->tick == 8`.
 >   2. `step_v3()` processes `ev`, advances `state->tick` to **`9`**, and emits `step_summary.tick = 9`.
->   3. Any causal audio event emitted during/after this step binds `cause_event_id = (9ULL << 32) | command_id` (and at 60 Hz / 48 kHz = 800 samples/tick, input tick `8` aligns with sample `8 * 800 = 6400`, while post-step summary tick `9` ends at sample `9 * 800 = 7200`).
+>   3. Any causal audio event emitted during/after this step binds `cause_event_id = (9ULL << 32) | command_id` (and `ae_clock_event_sample(&clk, 8, 0) == 6400` marks the start of that tick, while `ae_clock_event_sample(&clk, 9, 0) == 7200` marks the end-of-step `audio_sample_cursor`).
 >   4. `proveBranchCausality` comparing a tape with `'8:A'` vs `'8:D'` therefore reports 0-based `firstStateDiffTick == 8` (`summaries[8].tick == 9`).
 
 ### 5.2 Color Byte-Order Contract: `ae::ui::rgba8_pack` vs `AeHudSlotV2`
@@ -229,7 +251,7 @@ Two color packing orders exist across frozen ABI structs — always use the buil
 
 ---
 
-## 6. Engine Subsystems
+## 6. Wave R2, R3, R4 & R5 Engine Subsystems
 
 ### 6.1 Versioned Save/Load/Migrate (`LSS2`, `ae/core/save_format.hpp`) & `save_migrate` Gate
 - **`LSS2` Binary Container**: **`96`-byte** little-endian fixed header (`kSaveLss2Header == 96`, `magic = "LSS2"`, `format_version = 2`, `total_size`, `header_size = 96`, `state_schema_version`, `game_id_hash`, `config_hash`, `data_pack_hash`, `seed`, `tick`, `state_hash_64`, `elapsed_ms`, `flags`, `payload_xxh3_64`, `header_xxh3_64`) followed by length-prefixed `game_identity` UTF-8 and opaque plugin state payload (plus backward-compatible `LSS1` reader).
@@ -251,13 +273,15 @@ Two color packing orders exist across frozen ABI structs — always use the buil
 - **`GltfAnimPlayer`**: deterministic `det_math`-only keyframe TRS sampler (`AnimSamplePose`) feeding directly into 32-bone DQS (`ae::anim`).
 - **`ContentAssetCache`**: SHA-256 content-addressed disk/memory cache (`CacheAssetKind`, `CacheLookupResult`, `CacheMetrics`) preventing duplicate asset transcode/upload across runs.
 
-### 6.4 Bundled OFL-1.1 Hangul Font & `ae::ui::FontAtlas::default_sdk_font_path()`
-- Every SDK installs `NanumGothic.ttf` (OFL-1.1, SHA-256 `48a28e97b34fc8e5b157657633670cd1b7de126cfc414da65ce9c3d5bc8be733`) at `<SDK_PREFIX>/share/reify/fonts/NanumGothic.ttf`.
-- Call `ae::ui::FontAtlas::default_sdk_font_path()` (zero arguments, zero hardcoded user HOME paths) on Linux and macOS to locate the bundled font automatically:
+### 6.4 Universal Font Loading (`ae::ui::FontAtlas`)
+- **Strict SDK Universality**: Installed SDKs do **not** bundle `NanumGothic.ttf` (which remains strictly a repository test-only fixture). `ae::ui::FontAtlas` includes a zero-file embedded ASCII fallback so pure SDK consumers work out of the box with zero external font files.
+- For full Unicode/CJK/Hangul typography, games supply any `.ttf` font file via `scene_manifest.json` (`"font": { "path": "assets/MyFont.ttf" }`), CLI `--font <path.ttf>`, or environment variable `$REIFY_FONT_PATH`:
   ```cpp
   ae::ui::FontAtlas atlas;
-  const std::string font_path = ae::ui::FontAtlas::default_sdk_font_path();
-  atlas.build_from_ttf_file(font_path, codepoints, fcfg);
+  const std::string font_path = ae::ui::FontAtlas::default_sdk_font_path(); // resolves $REIFY_FONT_PATH -> OS fallback
+  if (!font_path.empty()) {
+      atlas.build_from_ttf_file(font_path, codepoints, fcfg);
+  }
   ```
 
 ### 6.5 Tiered Vulkan Renderer (`T1` / `T2` / `T3`) + 6-Channel Inspect + Causal Pixel Reverse Query
@@ -360,6 +384,22 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
 "$SDK/bin/reify" play --game build/bin/libmy_game.so --headless-window --ticks 60 --speed 0/1
 ```
 - **Unified `AeActionMap` (Zero Implicit `action 1` Fallback)**: Both the live window loop and `--inject-key`/`--inject-mouse` use the exact same `AeActionMap`. Unmapped SDL keys emit `0` events (never a synthetic `action 1`).
+  - **Default `reify play` `AeActionMap` Bindings**:
+    | Key / Event | Action ID | Source ID | Press `v[0..3]` | Notes |
+    |---|---|---|---|---|
+    | `A` / `Left` | `1` | `0` | `{-1, 0, tag, 0}` | `emitOnRelease=true`, live 2D directional axis group `1` |
+    | `D` / `Right` | `2` | `0` | `{+1, 0, tag, 0}` | `emitOnRelease=true`, live 2D directional axis group `1` |
+    | `W` / `Up` | `1` | `0` | `{0, +1, tag, 0}` | `emitOnRelease=true`, live 2D directional axis group `1` |
+    | `S` / `Down` | `2` | `0` | `{0, -1, tag, 0}` | `emitOnRelease=true`, live 2D directional axis group `1` |
+    | `Space` | `7` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true` |
+    | `Enter` | `8` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true` |
+    | `Escape` | `9` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true`, `bypassImeGuard=true` |
+    | `E` / `Q` | `4` / `6` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true` |
+    | `LeftShift` / `RightShift` | `14` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true` |
+    | `Tab` / `R` | `15` / `16` | `0` | `{1, 0, 0, 0}` | `emitOnRelease=true` |
+    | `1` / `2` / `3` | `1` / `2` / `3` | `0` | `{1..3, 0, 0, 0}` | `emitOnRelease=true` |
+    | `MouseLeft` / `MouseRight` / `MouseMiddle` | `10` / `11` / `12` | `1` | `{1..3, 0, x_milli, y_milli}` | `emitOnRelease=true` |
+    | Text Commit / Pointer Motion / Wheel | `5` / `13` / `17` | `0` / `1` / `1` | UTF-8 payload / `(x,y)` / `(wx,wy)` | `bindTextCommit`, `bindPointerMotion`, `bindWheel` |
 - **`--inject-key '<tick>:<key>[:<action>]'`**: Standard keyboard tokens `A`, `D`, `W`, `S`, `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `E`, `Q`, `1`, `2`, `3`, plus mouse button tokens `MOUSE_LEFT` (`MouseLeft`), `MOUSE_RIGHT` (`MouseRight`), `MOUSE_MIDDLE` (`MouseMiddle`) (optional `:action_id` suffix overrides the mapped `AeActionMap` action id).
 - **`--inject-mouse '<tick>:<x>,<y>,<button>[,down|up|click|move]'`**: Injects real SDL3 mouse button/motion events at pixel coordinates `(x, y)` with `<button>` in `{left|MOUSE_LEFT, right|MOUSE_RIGHT, middle|MOUSE_MIDDLE, move|none}`. Normalized window coordinates are recorded deterministically into `ev.v[2]` and `ev.v[3]` in milli-units (`[0..1000]`).
 - **`--inject-cmd '<tick>:<action>[:<hex_or_int_payload>]'`**: Injects a direct `AeInputEventV3` with arbitrary `action` id and either:
@@ -410,7 +450,7 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
   Pure C++23 RFC 1950/1951 Inflate + RFC 2083 decoder (`0` external deps, `0` `libm` calls, supports Gray/RGB/Indexed PLTE+tRNS/Gray+Alpha/RGBA8/16 and Adam7). Companion `decodePngRgba8()`, `encodePngRgba8()`, and `writePngRgba8()` are provided in the same header.
 - **Multiprocess Atomic `ContentAssetCache` (`ae/geo/content_asset_cache.hpp`)**: Writes to hidden process/thread-unique temp files (`.<hash>.tmp.<pid>.<tid>.<nonce>` with `O_CREAT|O_EXCL`), flushes with `fsync`, and publishes via atomic `rename`, validating and reusing any concurrent winner on contention (`0` partial reads, `0` corrupt files, `0` leftover `.tmp` files across concurrent processes).
 
-### 6.11 Rendering, Input & Audio Live-Control APIs (Local Shadow Atlas, Custom Metal Shaders, Zero-Implicit-Sun, Mouse Wheel, Live Audio Voices, macOS Metal Example)
+### 6.11 Local Shadow Atlas, Custom Metal Shaders, Zero-Implicit-Sun, Mouse Wheel, Live Audio Voices & macOS Metal Example
 
 1. **Unified Clustered Local Light Shadow Atlas (`ae/gfx/t1_types.hpp`, `ae/gfx/t1_metal.hpp`, `ae/gfx/t1_renderer.hpp`)**:
    - Both macOS `T1MetalRenderer` and Linux Vulkan `T1Renderer` (`QualityTier::T1`, `T2`, `T3`) render a deterministic single-pass `4096×4096` `D32_FLOAT` shadow atlas (`T1_LOCAL_SHADOW_ATLAS_RES = 4096`, `8×8` grid of `512×512` tiles = `T1_LOCAL_SHADOW_MAX_VIEWS = 64` views; configurable via `local_shadow_atlas_res`, `local_shadow_tile_res`, `max_local_shadow_views` on `T1MetalConfig` / `T1RendererConfig`).
@@ -498,12 +538,12 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
 6. **Self-Contained macOS Interactive Metal SDK Example (`<SDK_PREFIX>/share/reify/examples/macos_metal_minimal/`)**:
    - Ships ready to copy and build out-of-tree against an installed macOS SDK (`cmake -S . -B build -DCMAKE_PREFIX_PATH=<SDK_PREFIX>`): wires `ae::platform::Window` (`vulkanSurface = false`, `createMetalLayer()`, `Happen::Wheel`), `T1MetalRenderer` (shadow-casting Point & Spot lights + optional `PostTonemapBeforeUi` custom full-screen pass), `ae::ui::FontAtlas::default_sdk_font_path()`, and `ae::audio::Speaker` + `RealtimeMixer` live looping `VoiceHandle` control, plus `--headless-frames <N>` and `--mute` CLI flags.
 
-### 6.12 Platform Trackpad & Real-Time Audio Shaping APIs (Trackpad Indicator, Zipper-Free $C^3$ Smoothing, Spatial Laws, Live LPF/Reverb, Start Offset)
+### 6.12 Platform & Audio API Additions (Trackpad Indicator, Zipper-Free $C^3$ Smoothing, Spatial Laws, Live LPF/Reverb, Start Offset)
 
 1. **`ae::platform::Happen` Trackpad vs Discrete Mouse Wheel Indicator (`ae/platform/window.hpp`)**:
    - Added `enum class WheelDevice : uint8_t { Mouse = 0, Trackpad = 1 };` and `Happen::{wheelTrackpad, wheelDevice}` populated on every `Happen::Wheel` event.
    - On macOS, hooks Cocoa `scrollWheel:` directly on the window view to read `[NSEvent hasPreciseScrollingDeltas]`, distinguishing continuous pixel/trackpad scroll from discrete notched mouse wheels even when both produce `wheelY == 1.0f`. Cross-platform non-Cocoa backends use `SDL_TOUCH_MOUSEID` with fractional-delta fallback.
-   - Extended `Window::injectMouseWheel(...)` overloads with `bool trackpad = false` (default `false`).
+   - Extended `Window::injectMouseWheel(...)` overloads with `bool trackpad = false` (default `false`, 100% source-compatible with existing callers).
 
 2. **`ae::audio::RealtimeMixer` Continuous $C^3$ Zipper-Free Parameter Smoothing (`ae/audio/common.hpp`, `ae/audio/mixer.hpp`)**:
    - Replaced single-block linear ramp-then-hold parameter stepping with a continuous cross-block 4-pole cascaded 1-pole per-sample smoother (`SmoothParam`, $C^3$-smooth, strictly monotonic, zero overshoot, zero `libm` calls, denormal-safe), initialized directly to initial values at `t = 0` for instant zero-lag attacks.
@@ -520,7 +560,7 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
    - Live wet send control via `bool set_voice_reverb_send(VoiceHandle h, float reverb_send) noexcept` (clamped `[0.0f, 2.0f]`, smoothed per-sample into the early-reflection + FDN room bus).
    - Initial buffer playback offset via `VoiceStartParams::startOffset = 0u` (wraps modulo `frame_count` when `loop == true`, clamps to `frame_count` when `loop == false`).
 
-### 6.13 Area Lights, 8-Bone Skinning, Morph Targets & Vulkan Custom Shaders APIs
+### 6.13 Graphics, 8-Bone Skinning, Morph Targets & Vulkan Custom Shaders API Additions
 
 1. **16,384 Bindless Material Textures & Explicit Resource Diagnostics (`ae/gfx/t1_types.hpp`, `ae/gfx/t1_metal.hpp`, `ae/gfx/t1_renderer.hpp`)**:
    - Raised `T1_MAX_BINDLESS_TEXTURES` to `16384u` on both macOS Metal (Tier-2 Argument Buffer) and Linux Vulkan (`VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT` + `PARTIALLY_BOUND_BIT`).
@@ -600,9 +640,9 @@ Inject exact-tick keyboard, mouse, and parameterized action commands directly in
      Active morph targets (`abs(w_m) > 1e-7`) are evaluated in single-pass GPU compute **immediately before** 8-bone DQS into the unified deformed `ReifyVertex` buffer, so CSM shadows, local 64-tile PCSS shadows, PBR / `CustomBsdf`, translucent passes, and `vision-sheet` / `why-invisible` automatically reflect facial/blendshape deformations with zero duplicate passes.
    - **glTF 2.0 / GLB Import (`ae::geo::importGltfFile`)**: Automatically parses optional `JOINTS_1` + `WEIGHTS_1` (joint 8-weight sum normalization + bounds checks) and primitive `targets` (`POSITION`, `NORMAL`, `TANGENT` + mesh default `weights`), remapping them losslessly through `meshoptimizer` and binding them directly in `scene_manifest` skinned GLB loading.
 
-### 6.14 Reify v0.1.4 Pure Mathematical Kinematics API Additions (`ae/anim/kinematics.hpp`)
+### 6.14 Pure Mathematical Kinematics API (`ae/anim/kinematics.hpp`)
 
-All five v0.1.4 kinematics primitives live in `ae::anim` (`#include "ae/anim/kinematics.hpp"`, linked via `ae_anim`), use zero `libm` transcendental calls (`ae::core::det_math` / `ae::anim::det*` only), perform zero heap allocations in hot-path solvers, and guarantee 0-bit cross-ISA determinism (`x86_64` Clang 18 / GCC 13 == `ARM64` AppleClang).
+All five kinematics primitives live in `ae::anim` (`#include "ae/anim/kinematics.hpp"`, linked via `ae_anim`), use zero `libm` transcendental calls (`ae::core::det_math` / `ae::anim::det*` only), perform zero heap allocations in hot-path solvers, and guarantee 0-bit cross-ISA determinism (`x86_64` Clang 18 / GCC 13 == `ARM64` AppleClang).
 
 1. **Root-Motion Trajectory, Contact-Phase Intervals & Proportional Limb Retargeting (`MotionClip`, `RetargetProfile`, `Retargeter`, `retargetPose`)**:
    - `MotionClip` stores deterministic root trajectory samples (`RootMotionSample`: `timeSec`, 3D `position`, `yawRad`), end-effector contact-phase windows (`ContactPhaseInterval`: `effectorBone`, `[tStartSec, tEndSec]`, $C^1$ `blendInSec`/`blendOutSec` ramps, `localAnchorOffset`), and up-to-64-bone `MotionClipKeyframe` poses.
@@ -630,7 +670,7 @@ All five v0.1.4 kinematics primitives live in `ae::anim` (`#include "ae/anim/kin
      - `max_frame_snap_m_per_tick` / `max_angular_snap_rad_per_tick`: frame-to-frame linear/angular velocity discontinuity spikes.
    - `reify inspect --sheet motion-strip` emits an optional non-breaking read-only `"kinematic_diagnostics"` object in `vision_sheet.json` (`"read_only": true`) whenever skinned pose tracks are inspected. Per Reify core-purity rules, these metrics are strictly observational telemetry and never add pass/fail thresholds to `reify gate`.
 
-### 6.15 Reify v0.2.0 Subsystems (`cut_desc_v1.h`, `ae::anim::viscera`, `ae::jit`, Formal & Causal CLI)
+### 6.15 Cut/Viscera/JIT/Formal & Causal CLI Subsystems (`cut_desc_v1.h`, `ae::anim::viscera`, `ae::jit`)
 
 1. **Zero-Padding Relational State & Boundary Descriptor (`ae/cut_desc_v1.h`, `ae_core`)**:
    - Exposes optional plugin symbol `ae_cut_v1_entry` (`AE_CUT_DESC_VERSION_1`) describing typed state fields (`AeStateFieldDescV1`), causal channels (`AeCutChannelKindV1`), and observation ports without modifying frozen `ae/abi_v3.h` (`0` bytes changed, layout hash `0x2aef63a7477ad85e`).
@@ -648,25 +688,74 @@ All five v0.1.4 kinematics primitives live in `ae::anim` (`#include "ae/anim/kin
    - 100% pure C++23 with **zero** external compiler/JIT dependencies (no LLVM, Cranelift, AsmJit, or WASM).
    - `Reify-IR v1` (`reify_ir.hpp`), C++23 `KernelBuilder` (`kernel_builder.hpp`), static SSA verifier (`verifier.cpp`), single-slab W^X `JitCodeSlab` (`mprotect` on Linux x86_64; `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on Apple Silicon ARM64), `Reify-Wavefront` native SIMD (`x86_64` 8-wide AVX2 / `ARM64` 4-wide NEON), and `Reify-Slack` budget tracking.
    - `CompiledBatch::compile()` + `runMultiverse()` guarantee 0-bit identical state hashes across `Interpreter`, `PortableSimd`, `NativeScalar`, and `NativeWave`, and across `x86_64` Clang 18 / GCC 13 and `ARM64` AppleClang.
-   - Consumed cleanly via `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core jit)` with zero GPU/PNG/OpenSSL package probes (`Threads` only).
+   - Consumed cleanly via `find_package(Reify CONFIG REQUIRED COMPONENTS core jit)` with zero GPU/PNG/OpenSSL package probes (`Threads` only).
 
 4. **Formal Verification & Algebraic Spacetime Causal Tools (`ae/verify/{deadline_analyzer,obligations_verifier,affine_prover,spacetime_ledger}.hpp`)**:
-   - `reify deadline` (`deadline_analyzer.hpp`): Binary-searches latest feasible decision ticks (`L_safe`, `L_limit`) against deterministic branch forks with zero value scoring.
+   - `reify deadline` (`deadline_analyzer.hpp`): Back-calculates latest feasible decision ticks (`L_safe`, `L_limit`) against deterministic branch forks with zero value scoring and positive WCET provenance checks.
    - `reify obligations` (`obligations_verifier.hpp`): Verifies future-distinction save-pair hyperproperties across history pairs and policy tapes with deterministic greedy set-cover.
-   - `reify prove` (`affine_prover.hpp`): Cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous interval prover emitting verifiable `PROVEN` / `COUNTEREXAMPLE` / `UNKNOWN` JSON certificates.
+   - `reify prove` (`affine_prover.hpp`): Cross-ISA 0-bit ULP Affine Smear Branch-and-Prune continuous interval prover emitting verifiable `PROVED` (exit `0`) / `VIOLATED` (exit `1`) / `UNDETERMINED` (exit `2`) JSON certificates.
    - `reify query-causal` (`spacetime_ledger.hpp`): Columnar binary spacetime ledger (`.aelg`) supporting sub-millisecond temporal onset queries, `O(1)` pre-window sensitivity rankings, and parallel-universe bifurcation maps.
+
+### 6.16 Reify v0.3.0 Subsystems (`ae_continuum`, `ae_consensus`, `ae::sim::{chrono,crowd}`, `rig_pose_v1.h`)
+
+1. **Continuum Substrate (`ae_continuum`, `Reify::ae_continuum` / `Reify::continuum`, `reify continuum`)**:
+   - Morton-ordered `8×8×8` sparse brick grid (`brick_grid.hpp`), watertight surgical SDF matter cleavage with connected-component separation & exact mass/inertia calculation (`matter_cleave.hpp`), and scriptless KCL electrical/thermal/phase-change elemental multiphysics (`elemental_field.hpp`).
+2. **Stateless Merkle-Witness Consensus & Rollback Netcode (`ae_consensus`, `Reify::ae_consensus` / `Reify::consensus`, `reify consensus`)**:
+   - FIPS 180-4 SHA-256 (`sha256.hpp`), depth-16 sparse Merkle state tree (`sparse_merkle.hpp`), 3-stage fail-closed `TransitionWitnessPacket` stateless arbiter (`stateless_arbiter.hpp`), deterministic rollback timeline (`rollback_timeline.hpp`), and `CutDescV1`-driven `ObserverViewFilter` enforcing zero secret-page leakage.
+3. **Reversible Integer Symplectic Time Field & Tile-Parallel Eikonal Crowd (`ae::sim::chrono`, `ae::sim::crowd`, `reify chrono-crowd`)**:
+   - **`ae::sim::chrono` (`ae/sim/chrono.hpp`)**: Modular `Z / 2^64 Z` integer symplectic shear integrator with spatial `TimeDilationField` bubbles (`Sphere`/`Box`) and `ElasticSpring` couplings achieving `history_bytes() == 0` bit-exact time reversal **within its conservative integer symplectic subsystem** (arbitrary lossy/irreversible game logic still uses explicit `LSS2` snapshots or WAL tapes).
+   - **`ae::sim::crowd` (`ae/sim/eikonal_crowd.hpp`)**: Deterministic tile-parallel Eikonal geodesic field + 8-sector anisotropic surround crowd (`1T == 8T == 16T` 0-bit identical).
+4. **Per-Instance Rig Pose & Morph Sidecar (`ae/rig_pose_v1.h`, `0xad869175ef14be0f`) & Full-Stack Runtime Hardening**:
+   - Optional plugin symbol `ae_rig_pose_v1_entry` lets multiple 3D instances share one skinned `mesh_id` while submitting independent Dual-Quaternion bone palettes and morph weights across Vulkan (`T1Renderer`) and Apple Silicon Metal (`T1MetalRenderer`) in `reify play`, `reify inspect`, and `reify vision-sheet`.
+   - `PhysicsWorld::restore_snapshot` supports atomic dynamic topology rebuild (zero bytes mutated on reject) across dynamically spawned/removed bodies and characters; `TickAudioPipeline` mixes live plugin `synth_audio_block` PCM alongside cue events; `reify play` handles continuous held-key release (`WASD` / diagonal release) cleanly and resolves relative `--game` paths on both Linux and macOS.
+
+### 6.17 Additional Public Module APIs (`ae::physics`, `ae::vfx`, `ae::world`, `ae::acoustics`, `ae::shade`)
+
+1. **Deterministic Physics & Navigation (`ae/physics/physics_world.hpp`, `ae/physics/nav_world.hpp`, `ae_physics`)**:
+   - **Strict Header Isolation**: Zero Jolt or Recast/Detour headers are exposed to game translation units; all bodies/characters use generation-tagged 8-byte POD handles (`BodyHandle`, `CharHandle`) and zero-padding POD structs (`BodyTransform`, `SweepHit`, `SurfaceHit`, `PhysicsContactEvent`, `PhysicsWorldConfig`).
+   - **`PhysicsWorld`**: Call `init_physics_runtime()` once at process startup, initialize via `world.init(cfg)`, populate static geometry (`add_static_box`, `add_static_triangle_mesh`, `add_static_convex_hull`, `add_static_heightfield`, `try_build_perimeter_walls`), dynamic/kinematic bodies (`add_dynamic_box`, `add_dynamic_sphere`, `add_kinematic_box`, `remove_body`), and characters (`add_character`, `remove_character`, `try_set_character_velocity`), then step deterministically via `try_step(dt)` and inspect deterministic sorted contacts via `poll_contact_events()` / `contact_events()` or multi-hit queries via `raycast_all()` / `query_surface_multi()` / `cast_capsule_sweep()`.
+   - **`NavWorld`**: Bake Recast/Detour navigation meshes via `bake_from_mesh(verts_xyz, num_verts, tris_ijk, num_tris, cfg)`, initialize deterministic `dtCrowd` via `init_crowd(max_agents)`, manage agents (`add_agent`, `set_agent_target`, `step_crowd(dt)`), and fingerprint navmesh/crowd states via `navmesh_hash_64()` / `compute_crowd_hash()`.
+   - **Recommended Deterministic Snapshot Pattern**:
+     ```cpp
+     // Bind navmesh fingerprint so snapshot validation fails closed against topology/navmesh mismatches
+     physics.set_bound_navmesh_hash(nav.navmesh_hash_64());
+
+     // Capture unified Schema v4 snapshot (Jolt Layer A bodies + CharacterVirtual + desired_vel + dtCrowd)
+     ae::physics::PhysicsSnapshot snap{};
+     bool saved = physics.save_snapshot(snap, &nav);
+
+     // Atomic restore: allow_topology_rebuild=true rebuilds added/removed bodies/characters atomically
+     // with 0-bit parity; any corruption or navmesh mismatch leaves live physics & nav 100% unmodified.
+     bool restored = physics.restore_snapshot(snap, &nav, /*allow_topology_rebuild=*/true);
+     ```
+
+2. **Deterministic CPU SIMD VFX (`ae/vfx/vfx_sim.hpp`, `vfx_types.hpp`, `vfx_renderer.hpp`, `vfx_why.hpp`, `ae_vfx`)**:
+   - `ParticleSystemSoA`: 100,000-particle SoA pool (`add_emitter`, `update_emitter`, `trigger_burst`, `set_force_field`, `step(dt, num_threads, pool)`) with 0 runtime heap allocations per tick, 0 `libm` calls, `SIMD == Scalar` and `1T == 8T` 0-bit parity, and `state_xxh3()` fingerprinting.
+   - Includes 256 Catmull-Rom/Hermite spline ribbon trails with automatic teleport discontinuity cuts, 4,096 OBB projected decals with causal provenance tags, Linux Vulkan WBOIT render pass (`vfx_renderer.hpp`), and `why_invisible_vfx` diagnostics (`vfx_why.hpp`).
+
+3. **Procedural World Generation, `.aepak` Packaging & Streaming (`ae/world/{world_gen,aepak,streamer,spatial_index}.hpp`, `ae_world`)**:
+   - `WorldGenConfig` / `GeneratedWorld` / `ZoneData` generate deterministic multi-archetype worlds (`ZoneArchetype::{Dungeon, Terraced, OutdoorArena}`) with heightfield sampling (`trySampleHeightLocal`), portal ramps, entity placement, and automated topology/slope/occlusion QA (`WorldTopologyQaReport`, `topologyHash`).
+   - `.aepak` container serialization (`aepak.hpp`), spatial query index (`spatial_index.hpp`), and chunk streaming (`streamer.hpp`) provide deterministic world persistence and streaming.
+
+4. **Physical Contact & Room Acoustics (`ae/audio/acoustics.hpp`, `ae/audio/room_acoustics.hpp`, `ae_audio`)**:
+   - Namespace `ae::acoustics`: 64-byte POD `AcousticMaterial` (`tryMakeAcousticMaterial`, `makeMaterialSteel`/`Stone`/`Glass`/`Ceramic`/`Wood`/`Soil`/`Rubber`), Hertzian contact pulse excitation, dual-body 16-mode coupled-form modal resonator bank, stick-slip scrape/roll friction, 64-slot zero-allocation `MicroGrainPool`, and physics bridge (`physics_contact_bridge.hpp`, mapping `PhysicsContactEvent` -> `AcousticContactEvent`).
+   - `RoomAcousticsProcessor` (`room_acoustics.hpp`): 24-tap Image-Source Early Reflections + dynamic Eyring-Sabine 8-channel unitary Hadamard FDN (`trySetRoom`, `processBlock`, `renderImpulseResponse`, `computeEyringSabineRt60`, `measureSchroederRt60`) with zero FFT, zero `libm`, and zero heap allocations in `processBlock`.
+
+5. **In-Process Shader Hot-Reload (`ae/shade/hot_reload.hpp`, `ae_gfx`)**:
+   - `ae::shade::ShaderHotReloader` compiles GLSL sources in-process to SPIR-V (`compile_glsl(name, source, ShaderStage::Compute)`), tracks transitive `#include` SHA-256 content dependencies, analyzes static SPIR-V metrics (`analyze_spirv`), and safely swaps compute `VkPipeline`s via frame-fenced `DeferredPipelineQueue`.
+   - The public header `ae/shade/hot_reload.hpp` uses PIMPL and guards Vulkan/shaderc declarations so external macOS and Linux SDK consumers can `#include "ae/shade/hot_reload.hpp"` cleanly without `shaderc` headers installed.
 
 ---
 
-## 7. 4-Zone Determinism Support Matrix
+## 7. 4-Zone Determinism Support Matrix (Wave R4-A Verified)
 
 Reify enforces explicit, measured determinism boundaries across architectures and subsystems rather than making blanket claims:
 
 | Zone | Scope & Modules | Guarantee | Measured Cross-ISA / Platform Status |
 |---|---|---|---|
 | **Zone A (Bit-Exact Cross-ISA)** | `core` (`det_math`, `xxh3_64`, `LSS2`, `cut_desc_v1`), `sim` (`1T == 8T`, `V3SnapshotBlob`), `ui` (`FontAtlas`, `UiTree`), `audio` (`DSP`, `RealtimeMixer`), `scene` (`GroundField`), `anim` (`DQS`, `kinematics`, `viscera`), `session` (`StepperV3`, `TapeV3`), `jit` (`Reify-IR v1` Wavefront/Interpreter), `verify` (`affine_prover`, `spacetime_ledger`, `deadline`, `obligations`) | **0-bit identical** across compilers (Clang 18, GCC 13, AppleClang), thread counts, and CPUs (zero `libm` transcendentals, `-fno-fast-math -ffp-contract=off`) | Linux x86_64 (Clang 18 / GCC 13) == macOS ARM64 (Apple M4 Max) **0-bit verified**; `_WIN32` POSIX header isolation audited (0 unguarded POSIX headers; native Windows hardware execution Not measured) |
-| **Zone B (Bounded Physics/Nav Cross-ISA)** | `physics` (Jolt rigid-body/mesh/convex/heightfield + Recast/Detour navmesh) | **0-bit identical** on same ISA + compiler; bounded deterministic parity across x86_64 <-> ARM64 | 600-tick cross-ISA Jolt + Recast parity suite verified: same-ISA 0-bit match; cross-ISA drift bounded within explicit tolerance thresholds |
-| **Zone C (Same-GPU Deterministic Real Render)** | `gfx` (`T1`/`T2`/`T3` Vulkan renderer + Apple Silicon native Metal `T1` backend, 6-channel `InspectCapture`, `CausalReverseQuery`) | **0-bit identical** across repeated renders on the same GPU/driver (`3x` repeat verified); cross-GPU differences bounded by `G4` MAE/PSNR | NVIDIA RTX PRO 6000 Vulkan 1.4 (`T1`/`T2`/`T3` + 6-channel inspect) & Apple M4 Max native Metal `T1`: `0` Validation errors/warnings, 3x repeat 0-bit match |
+| **Zone B (Bounded Physics/Nav Cross-ISA)** | `physics` (Jolt rigid-body/mesh/convex/heightfield + Recast/Detour navmesh) | **0-bit identical** on same ISA + compiler; bounded deterministic parity across x86_64 <-> ARM64 | 600-tick cross-ISA Jolt + Recast parity suite verified (`r4a-arm64-physics-win32`): same-ISA 0-bit match; cross-ISA drift bounded within explicit tolerance thresholds |
+| **Zone C (Same-GPU Deterministic Real Render)** | `gfx` (`T1`/`T2`/`T3` Vulkan renderer + Apple Silicon native Metal `T1` backend `R4-B`, 6-channel `InspectCapture`, `CausalReverseQuery`) | **0-bit identical** across repeated renders on the same GPU/driver (`3x` repeat verified); cross-GPU differences bounded by `G4` MAE/PSNR | NVIDIA RTX PRO 6000 Vulkan 1.4 (`T1`/`T2`/`T3` + 6-channel inspect) & Apple M4 Max native Metal `T1` (`R4-B`, merged in `r5-merged`): `0` Validation errors/warnings, 3x repeat 0-bit match |
 | **Zone D (OS / Wall-Clock Boundary)** | `platform` (SDL3 OS window, IME, focus), `audio_device` (`Speaker` hotplug), wall-clock pacing (`SessionV3`) | Non-deterministic OS timing is **strictly quarantined** at the input/ring boundary; once normalized into `TapeV3` (`.aei3`) + `TickAudioPipeline`, replay re-enters **Zone A (0-bit)** | Headless `--headless-window --inject-key` + `--record`/`--replay` 0-bit verified across all 5 hashes |
 
 ---
@@ -680,7 +769,7 @@ Reify enforces explicit, measured determinism boundaries across architectures an
 - Disabled capability gates automatically report `"skipped_by_capability"`.
 - **`G3` Pure Genre-Neutral Separation**: Declaring `"rigged_character"` evaluates genre-neutral motion continuity (`cancel_continuity_um <= max_cancel_um`) without requiring biped foot-slide (`ik_foot_slide_um`) or fighting-game (`hitstop_cancel_error`) fields—non-biped/non-fighting rigged games pass `G3` without genre pollution (games needing foot or combat rules enforce them via `custom_invariants`). Declaring `"audio"` without `"rigged_character"` evaluates ONLY genre-neutral audio sample-time sync (`contact_sample_offset_max`, plus `G5` LUFS/dBTP/clip/prewrite provenance) with zero combat-genre `"damage > 0 requires contact SFX"` assumptions—non-combat games with resource/score deductions and 0 audio events are never falsely rejected. Pure 2D / card / board games with `["custom_invariants", "text_ui", "audio"]` pass `G1` + `G3` + `G5` with `G2` skipped.
 - Policy numeric sanity bounds are hard-enforced (`max_rgb_mae8 <= 32`, `max_penetration_mm <= 50`, `min_area_ratio in [0.01, 1.0]`, `max_area_ratio in [1.0, 10.0]`, `max_cancel_um <= 5000`, `max_sample_offset <= 480`), `G1.min_ticks >= 1`, `ae.policy/2` requires a non-empty `capabilities` array, and zero-gate policies (all gates skipped) fail closed (`gate.no_gates_executed`, `exit 1`, `0` receipts).
-- **Genre-neutral verification**. Evaluate grounding, lighting and composition separately using `reify inspect`, `reify.inspect_pixel/1` and `reify diff`.
+- **Pure Core Design Boundary (Removal of `G_GROUND`)**: `G_GROUND` (scene-semantic foot-grounding scoring) was permanently removed to preserve engine core purity and genre neutrality; AI game-building agents verify grounding, lighting, and framing directly via `reify inspect` 6-channel capture, causal reverse query (`reify.inspect_pixel/1`), `reify diff`, and rendered frames. `policy.schema.json` enforces `"additionalProperties": false`, so any legacy `G_GROUND` policy (`ae.policy/ground-1`, `"G_GROUND"` property, `"ground_contact"` capability) or `ae.ground_bundle/1` bundle is unconditionally **Fail-Closed rejected (`exit 1`, `0` receipts)**.
 
 ### Bundle Artifact Keys Reference (`ae.bundle/3` `artifacts` object)
 
@@ -693,7 +782,7 @@ Reify enforces explicit, measured determinism boundaries across architectures an
 | `data_pack_bytes` | Optional (pinned if present) | Immutable data-pack binary passed to `create_v3`, fuzzing, selfplay, and `G_SAVE_MIGRATE` |
 | `legacy_save` | `"save_migrate"` enabled | Older-schema `LSS2` (96B header) or `LSS1` save migrated and checked for tick/state integrity |
 | `reference_save` | Required with `"save_migrate"` unless `input_tape` covers `[0..legacy_saved_tick)` with matching `seed` | Native current-schema save (matching `game_id`, `config`, `data_pack`, `tick`, `seed`) for 0-bit post-migrate baseline verification; omitting both valid `reference_save` and full-prefix `input_tape` fails closed (`save_migrate.baseline_unverifiable`) |
-| `frame_actual` | `"3d_scene"` enabled | Rendered frame (`.png` / `.aeraw`) verified against `frame_ref`, `frame_repeat`, and the flat/gradient rejection rule |
+| `frame_actual` | `"3d_scene"` enabled | Rendered frame (`.png` / `.aeraw`) verified against `frame_ref`, `frame_repeat`, and flat/gradient CE-1 |
 | `frame_ref` | `"3d_scene"` enabled | Pinned reference frame (`.png` / `.aeraw`) verified against `G4.pinned_ref_frame_sha256` |
 | `frame_repeat` | `"3d_scene"` enabled | Repeat-rendered frame (`.png` / `.aeraw`) required to match `frame_actual` 0-bit |
 | `mesh_aemesh` | `"3d_scene"` enabled | Geometry asset (`.aemesh` / `.glb` / `.gltf`) verified for manifoldness, triangle count, skinning |
@@ -769,19 +858,94 @@ Every GPU-capable CLI subcommand (`reify inspect`, `reify vision-sheet`, `reify 
 - `"NO_3D_DRAWS"` / `"UI_ONLY"` / `"CPU_ONLY_NO_GPU"` / `"NONE"`: no 3D GPU meshes were bound.
 
 ### Permanent Adversarial Counterexample Rules (Always Enforced by `reify gate`)
-- Solid/linear-gradient frames rejected (`visual.degenerate_flat_or_gradient_frame`) even when MAE == 0.
-- Low-poly cube below `G2.min_triangles` rejected (`mesh.min_triangles_violation`).
-- Self-copied `frame_ref` rejected against `G4.pinned_ref_frame_sha256` (`visual.ref_frame_pin_mismatch`).
-- Out-of-bounds policy thresholds rejected (`policy.*_out_of_bounds`).
-- **Strict Fail-Closed Policy/Bundle Schema (`additionalProperties: false`)**: Any unknown policy/bundle key fails closed with `exit 1` and `0` receipts (`policy.additional_property_rejected`, `policy.unsupported_version`, `policy.unknown_capability`, `bundle.unsupported_version`).
+- **CE-1**: Solid/linear-gradient frames rejected (`visual.degenerate_flat_or_gradient_frame`) even when MAE == 0.
+- **CE-2**: Low-poly cube below `G2.min_triangles` rejected (`mesh.min_triangles_violation`).
+- **CE-4**: Self-copied `frame_ref` rejected against `G4.pinned_ref_frame_sha256` (`visual.ref_frame_pin_mismatch`).
+- **CE-7**: Out-of-bounds policy thresholds rejected (`policy.*_out_of_bounds`).
+- **Strict Fail-Closed Policy/Bundle Schema (`additionalProperties: false`)**: Any unknown policy/bundle key (including removed legacy `G_GROUND` policies, `ae.policy/ground-1`, `"ground_contact"` capability, or `ae.ground_bundle/1`) fails closed with `exit 1` and `0` receipts (`policy.additional_property_rejected`, `policy.unsupported_version`, `policy.unknown_capability`, `bundle.unsupported_version`).
 
 ---
 
-## 9. End-to-End Blind Agent Quickstart (Zero Engine Source Required)
+## 9. Complete Installed Public Header Index (`include/ae/**`)
+
+Every public header installed into `<SDK_PREFIX>/include/ae/**` is accounted for in this contract (excluding legacy/internal headers stripped at install time: `combat_feel.hpp`, `legacy_rules_abi.h`, `rules_v2_adapter.hpp`). Headers already detailed in Sections 5–8 are complemented by the module index below:
+
+- **`ae_core` (`Reify::core`)**:
+  - `ae/core/arena.hpp` — 64-byte aligned bump/linear arena allocator (`Arena`).
+  - `ae/core/canonical_timeline.hpp` — deterministic tick/timestamp ordering and timeline cursor helpers.
+  - `ae/core/cow_arena.hpp` — `CowRadixArena` zero-syscall 4 KiB sparse copy-on-write page snapshots with generation-tagged `SnapshotId` handles.
+  - `ae/core/fixed_math.hpp` — Q16.16 / Q32.32 fixed-point arithmetic and overflow-safe saturating helpers.
+  - `ae/core/ground_pass_encoding.hpp` — deterministic ground/surface pass attribute bit-packing helpers.
+  - `ae/core/le_codec.hpp` — bounds-checked little-endian binary reader/writer (`LeReader` / `LeWriter`).
+  - `ae/core/prng.hpp` — cross-ISA deterministic PCG/SplitMix64 PRNG streams.
+  - `ae/core/thread_pool.hpp` — deterministic bounded-worker thread pool (`shared_deterministic_pool`, `kThreadPoolMaxWorkers = 64`).
+- **`ae_sim` (`Reify::sim`)**:
+  - `ae/sim/snapshot.hpp` — deterministic binary state snapshot ring and hash-verified save/restore helpers.
+  - `ae/sim/spatial.hpp` — deterministic broad-phase grid / spatial hash queries.
+  - `ae/sim/state_explorer.hpp` — `StateSpaceExplorer` parallel branch exploration with safe scratch plugin lifecycle cleanup.
+  - `ae/sim/world_view.hpp` — read-only typed projection views over simulation state buffers.
+- **`ae_physics` (`Reify::physics`)**:
+  - `ae/physics/state_recorder.hpp` — deterministic Jolt physics snapshot/replay recorder with persistent `BodyID` mapping.
+- **`ae_anim` (`Reify::anim`)**:
+  - `ae/anim/anim_math.hpp` — deterministic quaternion, dual-quaternion, and TRS matrix primitives (`0` `libm` calls).
+  - `ae/anim/ik_ground.hpp` — deterministic foot/surface IK target projection helpers.
+  - `ae/anim/inertialize.hpp` — dead-blending / inertialization pose transition filters.
+  - `ae/anim/motion.hpp` — `MotionClip` keyframe sampling, root motion extraction, and clip playback cursors.
+  - `ae/anim/motion_sheet.hpp` — motion-strip diagnostic keyframe extraction and velocity continuity metrics.
+  - `ae/anim/runtime.hpp` — unified animation state machine / pose evaluation runtime.
+  - `ae/anim/skeleton.hpp` — `Skeleton` hierarchy, bind-pose inverse matrices, and descendant forward kinematics.
+- **`ae_audio` (`Reify::audio`)**:
+  - `ae/audio/acoustics_sheet.hpp` — deterministic audio impulse/room-acoustics diagnostic sheet generators.
+- **`ae_geo` (`Reify::geo`)**:
+  - `ae/geo/bc7_encoder.hpp` — deterministic CPU BC7 block compression.
+  - `ae/geo/cpu_renderer.hpp` — reference deterministic CPU software rasterizer for mesh/UI unit diagnostics.
+  - `ae/geo/dual_contour.hpp` — sparse-brick Dual Contouring (`8x8x8` bricks, QEF solver, watertight extraction).
+  - `ae/geo/geo_op.hpp` — orthogonal sculpting CSG/mesh operation DAG (`GeoOp`).
+  - `ae/geo/glb_export.hpp` — deterministic binary glTF 2.0 (`.glb`) exporter.
+  - `ae/geo/manifold_retopo.hpp` — watertight manifold validation, edge-collapse decimation, and retopology.
+  - `ae/geo/qa_gate.hpp` — deterministic mesh manifoldness, triangle count, and bounding-box QA evaluators.
+  - `ae/geo/rigging.hpp` — deterministic skin-weight normalization, bone-palette validation, and morph target builders.
+  - `ae/geo/sdf_graph.hpp` — declarative signed-distance-field evaluation DAG.
+  - `ae/geo/surf_program.hpp` — deterministic procedural surface/PBR texture synthesis programs.
+  - `ae/geo/uv_pbr.hpp` — deterministic UV unwrapping (`xatlas`) and PBR channel baking.
+- **`ae_gfx` (`Reify::gfx`)**:
+  - `ae/gfx/gpu_suballocator.hpp` — GPU TLSF suballocator for buffer/staging arenas.
+  - `ae/gfx/rhi_metal_abi.hpp` — Apple Silicon Metal T1 RHI ABI structures and command descriptors.
+  - `ae/gfx/rhi_vulkan.hpp` — Linux Vulkan RHI device, queue, buffer, and image wrappers.
+  - `ae/gfx/sweep_renderer.hpp` — multi-view batched GPU sweep renderer (`reify sweep`).
+  - `ae/gfx/why_invisible.hpp` — GPU submission audit & occlusion/frustum root-cause classifier (`reify why-invisible`).
+  - `ae/hud/sdf_hud.hpp` — SDF HUD overlay layout and GPU command bridge (`ae_gfx` HUD primitives).
+- **`ae_ui` (`Reify::ui`)**:
+  - `ae/ui/ksx1001.hpp` — KS X 1001 Hangul codepoint range and glyph-set tables for user-supplied fonts.
+  - `ae/ui/ui_qa.hpp` — HUD overlap, safe-area margin, and WCAG 2.1 contrast ratio evaluators.
+- **`ae_world` (`Reify::world`)**:
+  - `ae/world/world_gen.hpp` — deterministic chunked world and procedural terrain/placement generators.
+- **`ae_verify` (`Reify::verify`)**:
+  - `ae/audit_stats.hpp` — deterministic statistical summaries and latency percentiles for verification reports.
+  - `ae/diff.hpp` — multi-channel causal diff engine (`reify diff`, including `ae_rig_pose_v1` comparison).
+  - `ae/fd_io.hpp` — POSIX/cross-platform safe file-descriptor pipe and atomic write helpers.
+  - `ae/fuzzer_v3_mt.hpp` — multithreaded deterministic ABI v3 fuzzer (`1T == 8T == 32T`) and `ddmin` shrinker.
+  - `ae/json.hpp` — deterministic strict JSON parser/serializer (`ae::Json`).
+  - `ae/sandbox.hpp` — OS resource-bounded worker process sandbox launcher (`--timeout-ms`, `--mem-limit-mb`).
+  - `ae/scaffolder.hpp` — `reify new-game` clean project generator (`Reify v0.3.0`).
+  - `ae/verify.hpp` — core verification runner, plugin loader, and `reify gate` policy/bundle evaluators.
+  - `ae/verify/anomaly_scanner.hpp` — GPU/CPU rendering anomaly scanner (`reify scan`).
+  - `ae/verify/cli_parse.hpp` — strict range-checked CLI & JSON integer/float argument parsers.
+  - `ae/verify/cli_registry.hpp` — self-registering CLI subcommand registry (`CliCommandRegistrar`).
+  - `ae/verify/fork_patch.hpp` — snapshot fork-and-patch visual/state diff engine (`reify fork-patch`).
+  - `ae/verify/scene_manifest_gfx.hpp` — `reify.scene_manifest/1` GPU asset binding, Metal/Vulkan tier validation, and unified `reify.inspect_pixel/1` JSON builders.
+  - `ae/verify/sdk_build_fingerprint.hpp` — SDK version, ABI hash, and Git commit fingerprint metadata.
+  - `ae/verify/sweep_cli.hpp` — `reify sweep` CLI entrypoints and batch manifest runners.
+  - `ae/verify/vision_sheet.hpp` — `reify vision-sheet` multi-angle/motion-strip diagnostic sheet builder.
+  - `ae/verify/why_causal_cli.hpp` — `reify why` causal trace CLI helper.
+  - `ae/verify/why_invisible.hpp` — `reify why-invisible` CLI driver and JSON report emitter.
+
+---
+
+## 10. End-to-End Blind Agent Quickstart (Zero Engine Source Required)
 
 ```sh
-SDK=/path/to/reify-sdk
-EXT=$(if [ "$(uname -s)" = Darwin ]; then echo dylib; else echo so; fi)
+SDK=/path/to/reify-r5-sdk-public
 
 # 1. Inspect frozen ABI v3 layout & JSON schemas directly from the SDK binary
 "$SDK/bin/reify" abi
@@ -796,10 +960,10 @@ EXT=$(if [ "$(uname -s)" = Darwin ]; then echo dylib; else echo so; fi)
 "$SDK/bin/reify" build --project /tmp/my_game --sdk "$SDK" --jobs 4
 
 # 4. Run real-time session with CLI key injection, record .aei3 tape, and verify 0-bit replay
-"$SDK/bin/reify" play --game "/tmp/my_game/build/bin/libmy_game.$EXT" \
+"$SDK/bin/reify" play --game /tmp/my_game/build/bin/libmy_game.so \
   --headless-window --ticks 24 --seed 20261227 --inject-key '8:A' \
   --record /tmp/my_game/play.aei3
-"$SDK/bin/reify" play --game "/tmp/my_game/build/bin/libmy_game.$EXT" \
+"$SDK/bin/reify" play --game /tmp/my_game/build/bin/libmy_game.so \
   --headless-window --replay /tmp/my_game/play.aei3
 
 # 5. Run capability-driven verification & sealed `reify gate` receipt generation (first run PASS!)
@@ -809,6 +973,6 @@ python3 /tmp/my_game/verify.py \
   --out-dir /tmp/my_game/verify_out
 
 # 6. Inspect real Vulkan 6-channel capture + pixel causal reverse query (default 320x180; or --no-gpu diagnostics)
-"$SDK/bin/reify" inspect --game "/tmp/my_game/build/bin/libmy_game.$EXT" \
+"$SDK/bin/reify" inspect --game /tmp/my_game/build/bin/libmy_game.so \
   --tier T1 --tick 4 --pixel 40,38 --out /tmp/my_game/inspect_out
 ```

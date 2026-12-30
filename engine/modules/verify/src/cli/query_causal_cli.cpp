@@ -146,7 +146,7 @@ void printQueryCausalUsage() {
     std::cout
         << "Usage: reify query-causal (--ledger <file.aelg> | --input <file.json> | --demo-multiverse)\n"
         << "                          [--universes <U>] [--ticks <T>] [--seed <u64>]\n"
-        << "                          [--onset <pred>] [--within-ticks <delta>] [--target <pred>]\n"
+        << "                          [--onset <pred>] [--min-lag <L>] [--within-ticks <delta>] [--target <pred>]\n"
         << "                          [--onset-mode edge|all] [--window <W>] [--target-col <name|idx>]\n"
         << "                          [--negate-target] [--ref-universe <u32>] [--max-hits <n>]\n"
         << "                          [--write-ledger <out.aelg>] [--out <report.json>]\n";
@@ -165,6 +165,7 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
     std::string onset_pred     = "stamina_zero";
     std::string target_pred    = "heavy_damage";
     u32         within_ticks   = 12u;
+    u32         min_lag        = 1u;
     bool        edge_only      = true;
     u32         window_ticks   = 30u;
     std::string target_col_str = "hp_delta";
@@ -191,7 +192,8 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
         else if (a == "--seed")           demo_seed         = parseStrictU64(nextVal("--seed"), "--seed");
         else if (a == "--onset")          onset_pred        = nextVal("--onset");
         else if (a == "--target")         target_pred       = nextVal("--target");
-        else if (a == "--within-ticks")   within_ticks      = parseStrictU32(nextVal("--within-ticks"), "--within-ticks", 1u);
+        else if (a == "--min-lag")        min_lag           = parseStrictU32(nextVal("--min-lag"), "--min-lag", 0u);
+        else if (a == "--within-ticks")   within_ticks      = parseStrictU32(nextVal("--within-ticks"), "--within-ticks", 0u);
         else if (a == "--onset-mode") {
             const std::string m = nextVal("--onset-mode");
             if (m == "edge") edge_only = true;
@@ -241,15 +243,30 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
         throw std::runtime_error("query-causal: --ref-universe out of range");
     }
 
+    if (min_lag > within_ticks) {
+        throw std::runtime_error("query-causal: --min-lag (" + std::to_string(min_lag) +
+                                 ") exceeds --within-ticks (" + std::to_string(within_ticks) + ")");
+    }
+    if (lg.findPredicate(onset_pred) == nullptr) {
+        throw std::runtime_error("query-causal: unknown onset predicate: " + onset_pred);
+    }
+    if (lg.findPredicate(target_pred) == nullptr) {
+        throw std::runtime_error("query-causal: unknown target predicate: " + target_pred);
+    }
+
     const u32 target_col = resolveColumnIndex(lg, target_col_str);
 
     CausalQuerySpec qspec{};
     qspec.onset_predicate  = onset_pred;
     qspec.target_predicate = target_pred;
     qspec.within_ticks     = within_ticks;
+    qspec.min_lag          = min_lag;
     qspec.edge_only        = edge_only;
 
     const CausalQueryResult qres  = lg.queryCausal(qspec);
+    if (!qres.ok) {
+        throw std::runtime_error("query-causal: " + qres.error_message);
+    }
     const SensitivityReport srep  = lg.computeSensitivityO1(qres.hits, window_ticks, target_col, negate_target);
     const BifurcationMap    bmap  = lg.findAllBifurcations(ref_universe);
     const LedgerStorageStats stat = lg.storageStats();
@@ -271,19 +288,22 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
     doc["quant_scale"] = static_cast<int64_t>(lg.quantScale());
 
     Json st = Json::object();
-    st["raw_aos_bytes"]     = stat.raw_aos_bytes;
-    st["rle_delta_bytes"]   = stat.rle_delta_bytes;
-    st["escape_bytes"]      = stat.escape_bytes;
-    st["checkpoint_bytes"]  = stat.checkpoint_bytes;
-    st["index_bytes"]       = stat.index_bytes;
-    st["prefix_sum_bytes"]  = stat.prefix_sum_bytes;
-    st["escape_count"]      = stat.escape_count;
-    st["compression_ratio"] = stat.compression_ratio;
-    doc["storage_stats"]    = std::move(st);
+    st["raw_aos_bytes"]            = stat.raw_aos_bytes;
+    st["rle_delta_bytes"]          = stat.rle_delta_bytes;
+    st["escape_bytes"]             = stat.escape_bytes;
+    st["checkpoint_bytes"]         = stat.checkpoint_bytes;
+    st["index_bytes"]              = stat.index_bytes;
+    st["prefix_sum_bytes"]         = stat.prefix_sum_bytes;
+    st["compressed_stream_bytes"]  = stat.compressed_stream_bytes;
+    st["total_resident_ram_bytes"] = stat.total_resident_ram_bytes;
+    st["escape_count"]             = stat.escape_count;
+    st["compression_ratio"]        = stat.compression_ratio;
+    doc["storage_stats"]           = std::move(st);
 
     Json cq = Json::object();
     cq["onset_predicate"]  = onset_pred;
     cq["target_predicate"] = target_pred;
+    cq["min_lag"]          = static_cast<int64_t>(min_lag);
     cq["within_ticks"]     = static_cast<int64_t>(within_ticks);
     cq["onset_mode"]       = edge_only ? "edge" : "all";
     cq["hit_count"]        = static_cast<int64_t>(qres.hits.size());
@@ -301,18 +321,26 @@ int handleQueryCausalCommand(const CliCommandContext& ctx) {
     doc["causal_query"] = std::move(cq);
 
     Json sens = Json::object();
-    sens["window_ticks"]        = static_cast<int64_t>(srep.window_ticks);
-    sens["target_column"]       = lg.columnNames()[target_col];
-    sens["samples_used"]        = srep.samples_used;
-    sens["sensitivity_hash_64"] = ae::hexU64(srep.sensitivity_hash_64);
+    sens["window_ticks"]                = static_cast<int64_t>(srep.window_ticks);
+    sens["target_column"]               = lg.columnNames()[target_col];
+    sens["samples_used"]                = srep.samples_used;
+    sens["has_counterfactual_baseline"] = srep.has_counterfactual_baseline;
+    sens["non_hit_control_count"]       = static_cast<int64_t>(srep.non_hit_control_count);
+    sens["ranking_rule"]                = "zero_var_abs_delta_desc_then_abs_z_desc_then_abs_pearson_desc";
+    sens["sensitivity_hash_64"]         = ae::hexU64(srep.sensitivity_hash_64);
     Json rarr = Json::array();
     for (const auto& cs : srep.ranked) {
         Json c = Json::object();
-        c["column_index"]    = static_cast<int64_t>(cs.col_index);
-        c["column_name"]     = cs.col_name;
-        c["pearson_corr"]    = cs.pearson_corr;
-        c["mean_pre_window"] = cs.mean_pre_window;
-        c["mean_delta_rate"] = cs.mean_delta_rate;
+        c["column_index"]              = static_cast<int64_t>(cs.col_index);
+        c["column_name"]               = cs.col_name;
+        c["pearson_corr"]              = cs.pearson_corr;
+        c["counterfactual_z"]          = cs.has_counterfactual_z ? Json(cs.counterfactual_z) : Json(nullptr);
+        c["counterfactual_mean_delta"] = cs.has_counterfactual_delta ? Json(cs.counterfactual_mean_delta) : Json(nullptr);
+        if (!cs.counterfactual_z_reason.empty()) {
+            c["counterfactual_z_reason"] = cs.counterfactual_z_reason;
+        }
+        c["mean_pre_window"]           = cs.mean_pre_window;
+        c["mean_delta_rate"]           = cs.mean_delta_rate;
         rarr.push(std::move(c));
     }
     sens["ranking"] = std::move(rarr);

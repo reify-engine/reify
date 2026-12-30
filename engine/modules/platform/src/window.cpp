@@ -195,6 +195,7 @@ struct Window::Impl {
     bool                         headless = false;
     bool                         focused = true;
     bool                         imeActive = false;
+    bool                         relativeMouse = false;
     std::vector<SDL_Gamepad*>    pads;
     float                        stick[2][2]{};
     std::function<void()>        draw;
@@ -317,8 +318,11 @@ struct Window::Impl {
                 return true;
 
             case SDL_EVENT_MOUSE_MOTION:
-                h.kind      = Happen::Point;
-                h.imeActive = isImeActive();
+                h.kind          = Happen::Point;
+                h.imeActive     = isImeActive();
+                h.relX          = e.motion.xrel;
+                h.relY          = e.motion.yrel;
+                h.relativeMouse = relativeMouse;
                 place(e.motion.x, e.motion.y, h);
                 return true;
 
@@ -713,6 +717,24 @@ void Window::whileDragging(std::function<void()> draw) {
     m->draw = std::move(draw);
 }
 
+bool Window::setRelativeMouseMode(bool enabled) {
+    if (!m || !m->w) return false;
+    if (SDL_SetWindowRelativeMouseMode(m->w, enabled)) {
+        m->relativeMouse = SDL_GetWindowRelativeMouseMode(m->w);
+        return m->relativeMouse == enabled;
+    }
+    if (m->headless) {
+        m->relativeMouse = enabled;
+        return true;
+    }
+    return false;
+}
+
+bool Window::relativeMouseMode() const {
+    if (!m) return false;
+    return m->relativeMouse;
+}
+
 bool Window::startTextInput(int x, int y, int w, int h, int cursor) {
     if (!m || !m->w) return false;
     SDL_Rect area{x, y, std::max(1, w), std::max(1, h)};
@@ -801,9 +823,12 @@ bool Window::createVulkanSurface(void* vkInstance,
 bool Window::injectKey(std::string_view buttonName, bool down) {
     int sc = codeOf(kKeys, buttonName);
     if (sc < 0) {
-        if (buttonName == "LShift") sc = SDL_SCANCODE_LSHIFT;
-        else if (buttonName == "LCtrl") sc = SDL_SCANCODE_LCTRL;
-        else if (buttonName == "LAlt") sc = SDL_SCANCODE_LALT;
+        if (buttonName == "LShift" || buttonName == "LeftShift") sc = SDL_SCANCODE_LSHIFT;
+        else if (buttonName == "RightShift") sc = SDL_SCANCODE_RSHIFT;
+        else if (buttonName == "LCtrl" || buttonName == "LeftCtrl") sc = SDL_SCANCODE_LCTRL;
+        else if (buttonName == "RightCtrl") sc = SDL_SCANCODE_RCTRL;
+        else if (buttonName == "LAlt" || buttonName == "LeftAlt") sc = SDL_SCANCODE_LALT;
+        else if (buttonName == "RightAlt") sc = SDL_SCANCODE_RALT;
     }
     if (sc < 0) return false;
     SDL_Event e{};
@@ -831,13 +856,62 @@ bool Window::injectMouseButton(std::string_view buttonName, bool down, float px_
 }
 
 bool Window::injectMouseMotion(float px_x, float px_y) {
+    return injectMouseMotion(px_x, px_y, 0.0f, 0.0f);
+}
+
+bool Window::injectMouseMotion(float px_x, float px_y, float rel_x, float rel_y) {
     SDL_Event e{};
     e.type             = SDL_EVENT_MOUSE_MOTION;
     e.motion.timestamp = SDL_GetTicksNS();
     e.motion.windowID  = SDL_GetWindowID(m->w);
     e.motion.x         = px_x;
     e.motion.y         = px_y;
+    e.motion.xrel      = rel_x;
+    e.motion.yrel      = rel_y;
     return SDL_PushEvent(&e);
+}
+
+bool Window::injectGamepadButton(std::string_view buttonName, bool down) {
+    const int btn = codeOf(kPads, buttonName);
+    if (btn < 0) return false;
+    SDL_Event e{};
+    e.type              = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+    e.gbutton.timestamp = SDL_GetTicksNS();
+    e.gbutton.button    = static_cast<Uint8>(btn);
+    e.gbutton.down      = down;
+    return SDL_PushEvent(&e);
+}
+
+bool Window::injectGamepadAxis(std::string_view stickName, float x, float y) {
+    auto toS16 = [](float v) noexcept -> Sint16 {
+        const float c = std::clamp(v, -1.0f, 1.0f);
+        const float scaled = c * 32767.0f;
+        return static_cast<Sint16>(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    };
+    auto pushAxis = [&](SDL_GamepadAxis axis, Sint16 val) -> bool {
+        SDL_Event e{};
+        e.type            = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        e.gaxis.timestamp = SDL_GetTicksNS();
+        e.gaxis.axis      = static_cast<Uint8>(axis);
+        e.gaxis.value     = val;
+        return SDL_PushEvent(&e);
+    };
+    if (stickName == "PadLeft") {
+        // Pre-populate both axes so the single emitted event reflects (x, y) cleanly.
+        m->stick[0][0] = std::clamp(x, -1.0f, 1.0f);
+        return pushAxis(SDL_GAMEPAD_AXIS_LEFTY, toS16(y));
+    }
+    if (stickName == "PadRight") {
+        m->stick[1][0] = std::clamp(x, -1.0f, 1.0f);
+        return pushAxis(SDL_GAMEPAD_AXIS_RIGHTY, toS16(y));
+    }
+    if (stickName == "PadLeftTrigger") {
+        return pushAxis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, toS16(std::clamp(x, 0.0f, 1.0f)));
+    }
+    if (stickName == "PadRightTrigger") {
+        return pushAxis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, toS16(std::clamp(x, 0.0f, 1.0f)));
+    }
+    return false;
 }
 
 bool Window::injectMouseWheel(float wheel_x, float wheel_y,

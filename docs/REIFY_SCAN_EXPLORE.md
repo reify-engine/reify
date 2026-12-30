@@ -61,6 +61,6 @@ reify explore --game <lib.so> [--seed <u64>] [--threads <T>]
   - `TARGET_REACHABILITY` (`target_witness.aei3`): shortest input sequence reaching `--target-outcome` / `--target-l3` / `AE_EXEC_FINISHED`.
 
 ## 3. Schemas
-- Embedded in `engine/modules/verify/src/cli/schemas.cpp` and synced 0-line diff with:
+- Embedded in `engine/modules/verify/src/cli/schemas.cpp` and synced zero-diff with:
   - `engine/modules/verify/schemas/scan.schema.json`
   - `engine/modules/verify/schemas/explore.schema.json`

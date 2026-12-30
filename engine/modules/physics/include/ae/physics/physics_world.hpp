@@ -234,6 +234,8 @@ public:
 
     CharHandle add_character(core::Vec3 pos, core::f32 radius, core::f32 half_height,
                              core::f32 mass = 80.0f) noexcept;
+    bool       remove_body(BodyHandle h) noexcept;
+    bool       remove_character(CharHandle ch) noexcept;
     [[nodiscard]] bool try_set_character_velocity(CharHandle ch, core::Vec3 vel) noexcept;
     void               set_character_velocity(CharHandle ch, core::Vec3 vel) noexcept;
     [[nodiscard]] bool try_get_character_position(CharHandle ch, core::Vec3& out) const noexcept;
@@ -304,10 +306,14 @@ public:
     void                    set_bound_navmesh_hash(core::u64 navmesh_hash_64) noexcept;
     [[nodiscard]] core::u64 bound_navmesh_hash() const noexcept;
 
-    // Schema v3 unified snapshot (includes Jolt bodies, CharacterVirtual + desired_vel, optional dtCrowd NavWorld,
-    // and navmesh_hash_64 binding). Pre-flight validated 1-pass restore leaves world state 100% unchanged on failure.
+    // Schema v4 unified Layer A snapshot (includes Layer A Jolt bodies, deterministic Jolt BodyID allocator state,
+    // CharacterVirtual + desired_vel, optional dtCrowd NavWorld, navmesh_hash_64 binding, and creation descriptors).
+    // Layer B visual-only bodies are excluded from Layer A snapshots; topology rebuilds reconstruct the exact
+    // Layer A snapshot topology atomically (clearing any non-snapshotted Layer B bodies) and optimize broad phase.
+    // When allow_topology_rebuild == false, topology diffs are rejected atomically with 0-bit mutation.
     [[nodiscard]] bool save_snapshot(PhysicsSnapshot& out, const NavWorld* nav = nullptr) const noexcept;
-    [[nodiscard]] bool restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav = nullptr) noexcept;
+    [[nodiscard]] bool restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav = nullptr,
+                                        bool allow_topology_rebuild = true) noexcept;
     // Legacy backup-then-restore path preserved solely for A/B rollback acceleration benchmarking.
     [[nodiscard]] bool restore_snapshot_legacy_backup(const PhysicsSnapshot& in, NavWorld* nav = nullptr) noexcept;
 
@@ -315,6 +321,7 @@ public:
     [[nodiscard]] core::u64   compute_layer_a_hash() const noexcept;
     [[nodiscard]] core::u64   compute_topology_hash() const noexcept;
     [[nodiscard]] core::u64   tick() const noexcept;
+    // Count of live non-static Layer A bodies (dynamic + kinematic gameplay bodies).
     [[nodiscard]] core::usize layer_a_body_count() const noexcept;
     [[nodiscard]] core::usize character_count() const noexcept;
 

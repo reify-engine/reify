@@ -1,5 +1,5 @@
-// Comprehensive P0-03 & P0-04 verification:
-//   - Official libxxhash 0.8.2 XXH3_64bits / XXH3_64bits_withSeed 100% bit-exact parity (8/8 Astra + 520+ boundary cases)
+// Comprehensive & verification:
+//   - Official libxxhash 0.8.2 XXH3_64bits / XXH3_64bits_withSeed 100% bit-exact parity (8/8 audit + 520+ boundary cases)
 //   - det_math Zero-UB non-finite / subnormal / large-angle (+/-1e6, +/-FLT_MAX) & 0-bit Scalar == AVX2 parity
 //   - PCG64 deterministic stream isolation
 //   - LayerAWorld explicit LE serialization, padding-invariance, and 1-bit field mutation sensitivity
@@ -31,7 +31,7 @@ int main() {
     using Xxh3SeedFn = u64 (*)(const void*, usize, u64);
 
     void* xxh_lib = dlopen("libxxhash.so.0", RTLD_NOW | RTLD_LOCAL);
-    int astra_8_matches = 0;
+    int zero_vec_8_matches = 0;
     int extra_matches = 0;
     int extra_total = 0;
     u64 empty_hash = xxh3_64("", 0, 0);
@@ -55,19 +55,19 @@ int main() {
             std::fprintf(stderr, "FAIL: libxxhash symbols missing\n");
             all_ok = false;
         } else {
-            // Exact 8 Astra audit vectors: seed=0, all-zero buffers
-            const usize astra_lens[8] = {0, 1, 4, 16, 17, 128, 241, 1024};
+            // Exact 8 zero-buffer reference vectors: seed=0, all-zero buffers
+            const usize zero_vec_lens[8] = {0, 1, 4, 16, 17, 128, 241, 1024};
             std::vector<u8> zeros(1024, 0u);
-            for (usize len : astra_lens) {
+            for (usize len : zero_vec_lens) {
                 const u64 got = xxh3_64(zeros.data(), len, 0);
                 const u64 ref = ref_xxh3(zeros.data(), len);
-                std::printf("XXH3_ASTRA len=%zu ae=0x%016llx libxxhash=0x%016llx match=%s\n",
+                std::printf("XXH3_ZERO_VEC len=%zu ae=0x%016llx libxxhash=0x%016llx match=%s\n",
                             len,
                             static_cast<unsigned long long>(got),
                             static_cast<unsigned long long>(ref),
                             (got == ref) ? "true" : "false");
                 if (got == ref) {
-                    ++astra_8_matches;
+                    ++zero_vec_8_matches;
                 } else {
                     std::fprintf(stderr, "FAIL: XXH3 zero len=%zu got=0x%016llx ref=0x%016llx\n",
                                  len, static_cast<unsigned long long>(got), static_cast<unsigned long long>(ref));
@@ -175,7 +175,7 @@ int main() {
     }
     if (math_mismatches != 0) all_ok = false;
 
-    // Spot-check mathematical accuracy on Astra's exact failing cases
+    // Spot-check mathematical accuracy on audit's exact failing cases
     const f32 sin_1e6     = det_sin(1e6f);
     const f32 sin_flt_max = det_sin(bits_to_f32(0x7F7FFFFFu));
     const f32 sin_sub     = det_sin(bits_to_f32(0x00000001u));
@@ -258,7 +258,7 @@ int main() {
         "{\"test\":\"test_core_det\","
         "\"xxh3_empty\":\"0x%016llx\","
         "\"libxxhash_loaded\":%s,"
-        "\"xxh3_astra_8_match\":%d,"
+        "\"xxh3_zero_vec_8_match\":%d,"
         "\"xxh3_extra_match\":%d,"
         "\"xxh3_extra_total\":%d,"
         "\"math_edge_and_sweep_count\":%zu,"
@@ -275,7 +275,7 @@ int main() {
         "\"ok\":%s}\n",
         static_cast<unsigned long long>(empty_hash),
         libxxhash_loaded ? "true" : "false",
-        astra_8_matches, extra_matches, extra_total,
+        zero_vec_8_matches, extra_matches, extra_total,
         n_vals, ay_in.size(), math_mismatches,
         sin_1e6, sin_flt_max,
         accuracy_ok ? "true" : "false",

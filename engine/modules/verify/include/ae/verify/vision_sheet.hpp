@@ -29,6 +29,7 @@ struct VisionSheetCliOptions {
     float       phase_override        = 0.0f;
     bool        studio_light_override = false;
     bool        validate              = false;
+    bool        no_gpu                = false;
 };
 
 // Parse "--ticks <t0..t1>" (also accepts "<t0-t1>" or "<t0,t1>"). Throws std::runtime_error on invalid syntax.

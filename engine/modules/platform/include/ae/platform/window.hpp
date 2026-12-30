@@ -14,7 +14,7 @@ namespace ae::platform {
 // Monotonic steady clock in nanoseconds (shared with ae::session and ae::audio).
 int64_t nowNs() noexcept;
 
-// Wheel input source classification populated on Happen::Wheel.
+// Wheel input source classification populated on Happen::Wheel (v0.1.2).
 enum class WheelDevice : uint8_t {
     Mouse    = 0, // Discrete notched physical mouse wheel
     Trackpad = 1  // Continuous precision trackpad / multi-touch scroll
@@ -53,6 +53,9 @@ struct Happen {
     int32_t     wheelStepsY  = 0;
     float       mouseX        = 0.0f; // Cursor position in window points (Point/Wheel/mouse Button)
     float       mouseY        = 0.0f;
+    float       relX          = 0.0f; // Relative pointer motion delta in window points (unclamped)
+    float       relY          = 0.0f;
+    bool        relativeMouse = false; // True when relative mouse mode is active on the source window
     bool        wheelFlipped  = false; // True if OS reported natural/flipped direction (already normalized)
     bool        wheelTrackpad = false; // True for continuous trackpad/precision scroll, false for discrete mouse wheel
     WheelDevice wheelDevice   = WheelDevice::Mouse;
@@ -106,6 +109,10 @@ public:
     void   restore();
     void   whileDragging(std::function<void()> draw);
 
+    // Relative pointer mode (SDL_SetWindowRelativeMouseMode) for unbounded 3D/free-look cameras.
+    bool setRelativeMouseMode(bool enabled);
+    bool relativeMouseMode() const;
+
     // UTF-8 / Korean IME control (SDL_StartTextInput / SDL_StopTextInput / SDL_SetTextInputArea)
     bool startTextInput(int x, int y, int w, int h, int cursor = 0);
     bool stopTextInput();
@@ -128,6 +135,9 @@ public:
     bool injectKey(std::string_view buttonName, bool down);
     bool injectMouseButton(std::string_view buttonName, bool down, float px_x, float px_y);
     bool injectMouseMotion(float px_x, float px_y);
+    bool injectMouseMotion(float px_x, float px_y, float rel_x, float rel_y);
+    bool injectGamepadButton(std::string_view buttonName, bool down);
+    bool injectGamepadAxis(std::string_view stickName, float x, float y);
     bool injectMouseWheel(float wheel_x, float wheel_y,
                           float px_x = 0.0f, float px_y = 0.0f,
                           bool flipped = false,

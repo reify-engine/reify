@@ -24,27 +24,27 @@
 
 ## The Spark — Why Take the Mouse Out of the Engine?
 
-Crack open a modern `30 GB` game engine and almost everything inside was shaped around two biological constraints: human eyes refreshing at `60 Hz`, and a human wrist clicking a mouse at `2 Hz`. Viewports, translation gizmos, inspector docks, node graphs, forgiving floating-point math — forty years of genuinely great ergonomic furniture built so human hands can sculpt a `3D` world.
+Crack open a modern `30 GB` game engine and almost everything inside was shaped around two human constraints: eyes refreshing at `60 Hz` and a wrist clicking a mouse at `2 Hz`. Viewports, translation gizmos, inspector docks, node graphs, and forgiving floating-point math are genuinely great ergonomic tools built so human hands can sculpt a `3D` world.
 
-Watching an AI coding agent try to build a game through that furniture is quietly comical. We take software that thinks natively in state machines and memory layouts, and ask it to nudge viewport gizmos — or squint at a PNG screenshot like an art appraiser trying to guess whether a character's boot sank `5 cm` into the stairs. When we actually tested vision-only inspection across `36` spotless frames, a top model earnestly reported imaginary visual bugs on `17` of them.
+Asking an AI coding agent to build a game through that furniture adds friction at every step. Software that reasons natively in state machines, memory layouts, and exit codes ends up guessing from PNG screenshots whether a mesh clipped a wall or a cue dropped.
 
 > *What if no human ever opens the engine — and humans only open the finished game?*
 
 ---
 
-## The Concept — 208 Bytes on One Side, 120 fps on the Other
+## The Concept — 208 Bytes on One Side, a Native Window on the Other
 
-That small, slightly stubborn inversion is the whole premise of Reify. We stripped out every authoring window, gizmo, and inspector panel (`0%` human GUI), and resisted putting any LLM, prompt router, or agent framework inside (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`+ cut_desc_v1.h`) and a `26`-command `reify` CLI; downstream, a human player gets a native OS window, `Vulkan` or `Metal` rendering, and `48 kHz` spatial audio.
+That inversion is the whole premise of Reify **`v0.3.0`**. Every authoring window, gizmo, and inspector panel is removed (`0%` human GUI), and zero LLMs, prompt routers, or agent frameworks live inside the engine (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`ae/abi_v3.h`, layout hash `0x2aef63a7477ad85e`, plus optional zero-padding sidecars `ae/cut_desc_v1.h` and `ae/rig_pose_v1.h`) and a **`29`-command `reify` CLI** across **`18` selective-link CMake modules**; downstream, a human player opens a native OS window with `Vulkan` (Linux) or `Metal` (macOS Apple Silicon) rendering and `48 kHz` audio.
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
-                                    ▼  208-byte C ABI v3 · 26 CLI Commands · JSON Schemas
+                                    ▼  208-byte C ABI v3 · 29 CLI Commands · JSON Schemas
   ┌─────────────────────────────────┴───────────────────────────────────────┐
-  │  Reify C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit Drift)   │
-  │  ae::jit Wavefront · ULP prove · spacetime ledger · sandboxed `gate`    │
+  │  Reify v0.3.0 C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit)  │
+  │  15 Core Modules + 3 Standalone/Experimental Modules · sandboxed `gate` │
   └─────────────────────────────────┬───────────────────────────────────────┘
-                                    ▼  Vulkan 1.3/1.4 · Metal · 48 kHz Audio
-             Human Player  (native window · 60–120+ fps · keyboard / IME)
+                                    ▼  Vulkan 1.3/1.4 (Linux) · Metal (macOS) · 48 kHz Audio
+             Human Player  (native OS window · keyboard / mouse / gamepad / IME)
 ```
 
 ---
@@ -53,32 +53,43 @@ That small, slightly stubborn inversion is the whole premise of Reify. We stripp
 
 ### 1. Causality Over Screenshots
 
-Playing twenty questions with a vision model over rendered PNGs is an expensive way to debug physics. When a mesh vanishes, a sound cue goes quiet, or a key press does nothing in Reify, the agent asks the pipeline for physical causality directly (`reify why-invisible`, `why-silent`, `why-ignored`, `fork-patch`, `query-causal`):
+Guessing physics defects from rendered PNGs is slow and unreliable. When a mesh vanishes, a sound cue goes quiet, or a key press does nothing in Reify, the agent queries physical causality directly (`reify why-invisible`, `why-silent`, `why-ignored`, `fork-patch`, `scan`, `query-causal`):
 
 ```sh
 reify why-invisible --game "$GAME" --target entity:42 --tier T1 --tick 1 --assets ./scene.json
 # -> entity 42: 0 visible pixels — occluded 100% by entity 99 (1.54 m closer to camera)
 ```
 
-No squinting, no guessing — `reify query-causal` even queries `.aelg` spacetime ledgers for onset causality, sensitivity, and universe bifurcations, and when probes are off during normal play, they cost strictly **`0 bytes`** of memory and **`0 ms`** on the frame clock.
+In `v0.3.0`, `reify play`, `reify inspect`, `reify why-invisible`, and `reify vision-sheet` observe real GPU pixels (`gpu_pixels_observed=true`) natively on **both** Linux Vulkan and macOS Apple Silicon Metal (on macOS, `inspect` captures 4 GPU channels: `rgba8`, `depth`, `object_id`, `shadow_mask`; Vulkan adds `Normal`, `Contact`, `Overdraw` and `inspect_6ch_sheet.png`). When diagnostic probes are off during normal play, they cost **`0 bytes`** of memory and **`0 ms`** on the frame clock.
 
 ### 2. Exit Codes Over Polite Prompts
 
-Before writing Reify, we ran **`1,397` blind coding sessions** (`Opus 5.6` and `GPT-6.3 Astra`). Building a playable combat simulation from a blank folder was the easy part (`0/19` errors). Multi-session edits were the cliff: whenever an architectural rule lived in an unread corner of the spec, agents broke it **`44/44` times** — and never once mentioned they hadn't read the whole file.
-
-Asking an agent to "please be careful" stops working by session `2`. Instead, `reify gate` runs in an isolated sandbox, `reify deadline` and `reify obligations` enforce `cut_desc_v1.h` timing and save-pair hyperproperties, `reify prove` certifies continuous bounds via ULP affine branch-and-prune, and `reify gate` shrinks a `158`-tick bug down to a **`5`-tick counterexample in `< 1 ms`**.
+Prompt reminders degrade across multi-session edits; mechanical gates do not. `reify gate` evaluates a policy and bundle inside an isolated sandbox (`ae_plugin_worker`), fails closed on ABI/replay/invariant/audio/HUD violations, shrinks failing fuzz traces to minimal counterexamples, and writes a **SHA-256 tamper-evident receipt (`receipt.sha256`)** alongside `report.json` (plain SHA-256 digest verification — no asymmetric cryptographic signing is claimed).
 
 ### 3. Time as a Value You Can Fork
 
-Standard `<cmath>` (`libm`) quietly disagrees by a bit or two between `x86_64` and Apple Silicon, turning cross-machine bug replays into ghost stories. Reify bans `libm` across **`157` simulation files**, giving **`0-bit` drift** across `4` toolchains (`x86_64` Clang 18 / GCC 13 / ASan+UBSan == `ARM64` AppleClang) whether you run on `1` thread or `32`.
+Standard `<cmath>` (`libm`) can diverge by 1–2 ULPs across `x86_64` and `ARM64`. Reify enforces `0` `libm` transcendental calls across **`237` Zone A source files** (`bash tools/lint_det_math.sh`) and compiles with `-ffp-contract=off -fno-fast-math` (`-mno-fma` on `x86_64`), delivering **`0-bit` drift** across `4` toolchains (`x86_64` Clang 18 Release == GCC 13 Release == Clang 18 ASan+UBSan == Apple M4 Max `ARM64` AppleClang 21 Release, **`19/19` cross-ISA hash checks, `0` mismatches**).
 
-Once time stops drifting, it behaves like an immutable value you can branch and compile. Copy-on-write arenas fork **`4,096` parallel timelines (`1.89 µs` switch)**, while `ae::jit` (`Reify-IR v1` + `Reify-Wavefront` AVX2/NEON + `Reify-Slack`, `0` LLVM deps) runs `reify multiverse` across `8,192` universes with `0-bit` cross-ISA parity.
+Copy-on-write state arenas fork parallel timelines (`1.89 µs` branch switch and `3.40M ticks/s` headless CPU throughput on AMD EPYC 9B45 48 vCPU, Clang 18 Release, `32 MiB` state, `4,096` timelines), enabling `reify explore` BFS reachability/softlock proofs and `reify diff` causal regression localization.
 
-### 4. Assets Optional (`0` Bytes Welcome)
+### 4. Assets Optional & 100% SDK Universality (`0` Bundled Fonts)
 
-Have `GLB` characters, `KTX2` textures, and `TTF` fonts? Load them the ordinary way. Starting in an empty folder with no Blender install and no `.wav` packs? Deterministic math and physics kernels synthesize watertight `3D` meshes, `256-byte` procedural surfaces, physics-solved locomotion (`ae::motion`, `ae::anim::kinematics`, `ae::anim::viscera`), contact-driven `48 kHz` room acoustics, and `100,000` particles straight from plain parameters.
+- **Bring your own assets or start from `0` bytes**: Load `GLB` characters (8-bone skinning, 64 morph targets, per-instance `ae/rig_pose_v1.h` poses), `KTX2`/`PNG` textures, and any UTF-8 `.ttf` font via `reify.scene_manifest/1` — or synthesize meshes (`ae::geo::op`), `256-byte` procedural PBR surfaces (`ae::surf`), clip-free locomotion (`ae::motion`, `ae::anim::kinematics`), standalone `48 kHz` deterministic modal/FDN room DSP (`ae::acoustics` — external WAV/OGG/MP3 file decoding is not bundled in `v0.3.0`), and `100,000`-particle deterministic VFX (`ae::vfx`) straight from C++ parameters.
+- **100% SDK Universality**: Prebuilt SDKs bundle **`0` regional `.ttf` fonts** (`NanumGothic.ttf` is strictly a repository test-only fixture and is excluded from distributed SDK installs). `ae::ui::FontAtlas` includes a built-in zero-file ASCII fallback, and games supply any UTF-8 `.ttf` font via `--font <path.ttf>`, `scene_manifest.json` (`font.path`), or `$REIFY_FONT_PATH`.
 
-To keep ourselves honest, we handed a fresh agent session nothing but the installed public SDK and a broken game hiding `5` compound bugs — `0` engine source reads and `0` human hints across `46` tool calls. Using the CLI probes and `reify gate`, it diagnosed and fixed all `5` and minted a signed passing receipt in **`12 min 36 s`**.
+---
+
+## Module Architecture (`18` Selective-Link CMake Modules)
+
+Request only what you use (`find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)` probes `Threads` only — `0` GPU, audio, physics, or PNG dependencies):
+
+- **Core Production Modules (`15`)**: `core`, `sim`, `session`, `physics` (Jolt v5.7.0 + Recast/Detour), `gfx` (Linux Vulkan 1.3/1.4 + macOS Metal T1), `geo`, `anim`, `scene`, `audio` (standalone deterministic 48 kHz mixer & `ae::acoustics` DSP), `audio_device` (`miniaudio`), `ui`, `platform` (`SDL3` window/input/gamepad/IME), `verify`, `vfx`, `world` (plus optional Linux Vulkan `rt_gfx`).
+  - Note on `ae::sim::crowd` (inside `sim`): the tile-parallel deterministic Eikonal flow-field solver scales to `100,000` CPU agents (`1T == 8T == 16T` 0-bit parity), while the GPU T1 renderer defaults to `2,048` instances per frame (`--max-instances` ceiling: `65,536`).
+- **Standalone / Experimental Primitives (`3` modules + optional verification tools)**:
+  - `jit` (`ae::jit`, `reify multiverse`): pure C++23 `Reify-IR v1` SSA verifier + native AVX2/NEON `Reify-Wavefront` JIT (`0` LLVM dependencies).
+  - `continuum` (`ae::continuum`, `reify continuum`): Morton `8x8x8` sparse SDF `MatterVolume` surgical cleavage & 5-stage KCL `ElementalField`.
+  - `consensus` (`ae::consensus`, `reify consensus`): transport-agnostic in-memory rollback state kernel (`RollbackTimeline`), compact `SessionAnchor` Merkle-Witness verifier (`StatelessWitnessVerifier`), and `CutDescV1` observer secret-state filter. **No OS socket or network transport layer is bundled.**
+  - Additional standalone primitives: `reify prove` (ULP affine branch-and-prune), `reify query-causal` (`.aelg` spacetime ledger queries), `ae::sim::chrono` (exact zero-byte reversal strictly for conservative modular `Z / 2^64 Z` integer symplectic systems — not arbitrary lossy game logic), and `ae::anim::viscera`.
 
 ---
 
@@ -94,7 +105,7 @@ brew install reify-engine/tap/reify
 curl -fsSL https://reify-engine.dev/install.sh | sh
 ```
 
-Scaffold a plugin, build it in under `1 s`, record a deterministic run, and pass the gate:
+Scaffold a plugin, build it, record a deterministic run, and pass `verify.py` (which mints `report.json` + `receipt.sha256`):
 
 ```sh
 reify new-game --name my_game --out ./my_game --modules 'core;sim;ui;audio'
@@ -108,9 +119,9 @@ python3 ./my_game/verify.py
 <summary>Prefer building from source? (C++23, CMake 3.24+, Ninja)</summary>
 
 ```sh
-git clone --branch v0.2.0 https://github.com/reify-engine/reify.git && cd reify
+git clone --branch v0.3.0 https://github.com/reify-engine/reify.git && cd reify
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DAE_ENABLED_MODULES='core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit' \
+  -DAE_ENABLED_MODULES='core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus' \
   -DAE_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$HOME/.reify"
 cmake --build build --target install
 export PATH="$HOME/.reify/bin:$PATH"
@@ -118,28 +129,27 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 </details>
 
-A README is a front door, not a reference manual — so we put the full specs where both agents and humans can read them without friction:
-
 - **For AI Agents (zero HTML, single fetch)**: `curl -fsSL https://reify-engine.dev/llms.txt` — or pull the entire CLI, schema, and C ABI contract in one shot via [`llms-full.txt`](https://reify-engine.dev/llms-full.txt).
-- **For Humans**: Browse all `26` CLI commands (including `deadline`, `obligations`, `multiverse`, `prove`, `query-causal`), the selective `16`-module CMake guide (`COMPONENTS core` or `core jit` links `0` GPU, audio, or physics libraries), and `C23 / C++23 / Rust / Zig` `ABI v3` bindings at **[reify-engine.dev/docs](https://reify-engine.dev/docs/)** (or [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) offline).
+- **For Humans**: Browse all **`29` CLI commands**, the **`18`-module** CMake guide, and `C23 / C++23 / Rust / Zig` `ABI v3` bindings at **[reify-engine.dev/docs](https://reify-engine.dev/docs/)** (or [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) offline).
 
 ---
 
-## What Reify Isn't (Yet)
+## Measured Evidence & What Reify Isn't (Yet)
 
-Reify is **`v0.2.0`** — a small, stubborn wrench built for one specific job, and very far from doing everything:
+Reify is **`v0.3.0`** — every measured claim attaches hardware, workload, and sample count, and every unmeasured domain is explicitly disclosed in [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md):
 
-- **Not a visual editor for human artists**: If your workflow revolves around viewport gizmos, timelines, and material graphs, Unreal, Unity, and Godot are genuinely wonderful tools shaped by decades of craft — use them! Reify will stay `0%` human authoring GUI permanently.
-- **Not an AI wrapper or an art critic**: Reify ships `0%` embedded LLMs and `0%` aesthetic scoring (`"visual_quality": "not_measured"`). It can prove a frame has zero NaNs and a jump never clips a wall; whether the sunset is moving or the jump feels joyful is still up to you and your agent.
-- **Modest `v0.2.0` platform footprint**: Tested hard on Linux `x86_64` (`Vulkan 1.3/1.4` offscreen, `68/68` CTest suites across Clang 18 / GCC 13 / ASan+UBSan) and macOS Apple Silicon (native `Metal` + live windowing + `MAP_JIT` NEON, 4-way 0-bit parity). Native Windows (`MSVC` / `DX12`), mobile, consoles, Linux desktop windowing, and physical speaker-to-microphone room acoustics are **not built or measured yet** ([`docs/UNMEASURED_v0.2.0.md`](docs/UNMEASURED_v0.2.0.md)).
-- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`) and real-time frame rendering live on separate clocks and are never conflated in our numbers.
+- **Verified Linux `x86_64` Matrix**: `GCP g4-standard-48` (AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, offscreen headless Vulkan 1.4, all 18 modules) — **`74/74` CTest PASS** across `Clang 18.1.3 Release` (`117.77 s`), `GCC 13.3.0 Release` (`118.42 s`), and `Clang 18.1.3 ASan+UBSan` (`282.71 s`, `0` engine leaks, `0` UB). Offscreen `1080p` Vulkan frame GPU `p50 1.271 ms` (`0.157 ms` CPU submit `p50`).
+- **Verified macOS `ARM64` Matrix**: Apple M4 Max (`16`-core `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, all 18 modules) — native Metal `reify play`, `reify inspect` (4 GPU channels), `reify why-invisible`, and `reify vision-sheet`; `600/600` live `CAMetalLayer` WSI frames (`0` dropped, `0` NaN/Inf); `24/24` `ae_v03_playable_example_sdk_test` PASS; `19/19` 4-way 0-bit cross-ISA hash matches against Linux `x86_64`.
+- **Not a visual editor, AI wrapper, or art critic**: `0%` human authoring GUI permanently, `0%` embedded LLMs, and `0%` aesthetic scoring (`"visual_quality": "not_measured"`).
+- **Explicitly unmeasured in `v0.3.0`**: Native Windows (`MSVC` / `DX12`), mobile (`iOS`/`Android`), consoles, Linux desktop X11/Wayland WSI swapchain presentation, physical speaker-to-microphone room acoustics, external WAV/OGG/MP3 decoding, OS network sockets, and cross-model AI productivity A/B studies ([`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)).
+- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`, AMD EPYC 9B45, Clang 18 Release, `32 MiB` state) and real-time GPU frame rendering (`1.271 ms` GPU `p50` at `1080p` offscreen, RTX PRO 6000) live on separate clocks and are never conflated.
 
 ---
 
 ## Links & License
 
 - **Website & Docs** — [reify-engine.dev](https://reify-engine.dev) · [Docs & CLI Reference](https://reify-engine.dev/docs/) · [`llms.txt`](https://reify-engine.dev/llms.txt) · [`llms-full.txt`](https://reify-engine.dev/llms-full.txt)
-- **Repository Specs** — [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.2.0.md`](docs/UNMEASURED_v0.2.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+- **Repository Specs** — [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 - **Community** — [GitHub Discussions](https://github.com/reify-engine/reify/discussions) · [Issues](https://github.com/reify-engine/reify/issues) · [X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)
 
 Created by **[Moonsun Kim (@moonsunkim)](https://github.com/moonsunkim)** · **[X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)** — dual-licensed under **[Apache-2.0](LICENSE-APACHE)** or **[MIT](LICENSE-MIT)**.

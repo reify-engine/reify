@@ -187,6 +187,7 @@ struct T1C11RasterOut {
     float4 prev_unjit_clip;
     uint   mat_idx         [[flat]];
     uint   object_id       [[flat]];
+    uint   draw_idx        [[flat]];
     uint   inst_flags      [[flat]];
     float4 inst_tint       [[flat]];
 };
@@ -242,6 +243,7 @@ vertex T1C11RasterOut t1_c11_raster_vert(
     out.prev_unjit_clip = prev_unjit;
     out.mat_idx         = (meta.material_override != T1_INVALID_INDEX) ? meta.material_override : v.material_index;
     out.object_id       = meta.object_id;
+    out.draw_idx        = slot;
     out.inst_flags      = meta.flags;
     out.inst_tint       = ae_unpack_tint(meta.tint_rg_f16, meta.tint_ba_f16);
     return out;
@@ -262,6 +264,7 @@ constant bool kC11FilterCustomSlot [[function_constant(1)]];
 constant bool kC11HasDoubleSided   [[function_constant(3)]];
 constant bool kC11HasSurfProgram   [[function_constant(4)]];
 constant bool kC11HasMicroDetail   [[function_constant(6)]];
+constant bool kC11InspectMode      [[function_constant(7)]];
 
 fragment T1C11GbufOut t1_c11_raster_frag(
     T1C11RasterOut                    in                   [[stage_in]],
@@ -398,7 +401,7 @@ fragment T1C11GbufOut t1_c11_raster_frag(
     out.albedo_metal = float4(albedo, metal);
     out.normal_rough = float4(N, rough);
     out.emissive_ao  = float4(emissive, t1_pack_emissive_ao_aux_ex(ao, clearcoat, sss, sheen, cast_sh, recv_sh, is_terrain, false));
-    out.object_id    = in.object_id;
+    out.object_id    = kC11InspectMode ? ((in.draw_idx + 1u) & 0x7FFFFFFFu) : in.object_id;
     out.depth_copy   = in.position.z;
     out.octn_flags   = t1_pack_octn_flags(N, fl8);
     out.motion_uv    = motion_uv;
@@ -673,6 +676,7 @@ vertex T1C11RasterOut t1_c11_trans_vert(
     out.prev_unjit_clip = float4(0.0f);
     out.mat_idx         = (meta.material_override != T1_INVALID_INDEX) ? meta.material_override : v.material_index;
     out.object_id       = meta.object_id;
+    out.draw_idx        = slotIndex;
     out.inst_flags      = meta.flags;
     out.inst_tint       = ae_unpack_tint(meta.tint_rg_f16, meta.tint_ba_f16);
     return out;
@@ -1258,6 +1262,62 @@ kernel void t1_c11_ui_overlay_main(
     for (uint i = ov_beg; i < ov_end; ++i) apply_ui_cmd(cmds[i], fp, dst, uUiTextures);
     dst.a = 1.0f;
     uColorImage.write(dst, gid);
+}
+
+kernel void t1_c11_ui_overlay_inspect_main(
+    constant T1FrameUbo&                 ubo            [[buffer(0)]],
+    device const T1UiDrawCmdGpu*         cmds           [[buffer(1)]],
+    device const uint*                   uiTileData     [[buffer(2)]],
+    array<texture2d<float>, 16>          uUiTextures    [[texture(0)]],
+    texture2d<float, access::read_write> uColorImage    [[texture(16)]],
+    texture2d<uint,  access::write>      uInspectUiId   [[texture(17)]],
+    texture2d<uint,  access::write>      uInspectUiHits [[texture(18)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint2 dims = uint2(uColorImage.get_width(), uColorImage.get_height());
+    if (gid.x >= dims.x || gid.y >= dims.y) return;
+    uint count = ubo.flags_pad.w;
+    if (count == 0u) {
+        uInspectUiId.write(uint4(0u, 0u, 0u, 0u), gid);
+        uInspectUiHits.write(uint4(0u, 0u, 0u, 0u), gid);
+        return;
+    }
+    uint tiles_x = uiTileData[0], tiles_y = uiTileData[1];
+    uint num_tiles = tiles_x * tiles_y;
+    uint tx = min(gid.x / T1_UI_TILE_SIZE, tiles_x - 1u);
+    uint ty = min(gid.y / T1_UI_TILE_SIZE, tiles_y - 1u);
+    uint tile_id = ty * tiles_x + tx;
+    uint tile_cnt = min(uiTileData[4u + tile_id * 2u], T1_UI_TILE_MAX_CMDS);
+    uint packed_ov = uiTileData[4u + tile_id * 2u + 1u];
+    uint ov_beg = packed_ov & 0xFFFFu;
+    uint ov_end = min(packed_ov >> 16u, count);
+    if (tile_cnt == 0u && ov_beg >= ov_end) {
+        uInspectUiId.write(uint4(0u, 0u, 0u, 0u), gid);
+        uInspectUiHits.write(uint4(0u, 0u, 0u, 0u), gid);
+        return;
+    }
+    float2 fp = float2(gid) + 0.5f;
+    float4 dst = uColorImage.read(gid);
+    uint top_ui_id = 0u;
+    uint ui_hits   = 0u;
+    uint list_base = 4u + num_tiles * 2u + tile_id * T1_UI_TILE_MAX_CMDS;
+    for (uint k = 0u; k < tile_cnt; ++k) {
+        uint idx = uiTileData[list_base + k];
+        if (apply_ui_cmd(cmds[idx], fp, dst, uUiTextures)) {
+            top_ui_id = 0x80000000u | ((idx + 1u) & 0x7FFFFFFFu);
+            ++ui_hits;
+        }
+    }
+    for (uint i = ov_beg; i < ov_end; ++i) {
+        if (apply_ui_cmd(cmds[i], fp, dst, uUiTextures)) {
+            top_ui_id = 0x80000000u | ((i + 1u) & 0x7FFFFFFFu);
+            ++ui_hits;
+        }
+    }
+    dst.a = 1.0f;
+    uColorImage.write(dst, gid);
+    uInspectUiId.write(uint4(top_ui_id, 0u, 0u, 0u), gid);
+    uInspectUiHits.write(uint4(ui_hits, 0u, 0u, 0u), gid);
 }
 
 struct PresentOut {

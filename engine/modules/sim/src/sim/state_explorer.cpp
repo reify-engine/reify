@@ -426,6 +426,15 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
         res.error_message = "StateSpaceExplorer: create_v3 failed with code " + std::to_string(rc_create);
         return res;
     }
+    struct RootBufGuard {
+        const AeGameV3* api  = nullptr;
+        void*           data = nullptr;
+        ~RootBufGuard() {
+            if (api && api->destroy && data) {
+                api->destroy(data);
+            }
+        }
+    } root_guard{api, root_buf.data()};
 
     core::CowRadixArena arena;
     const core::u32 pages_per_state = static_cast<core::u32>((state_bytes + core::kCowPageBytes - 1u) >> core::kCowPageShift);
@@ -446,7 +455,6 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
     if (!computeDedupKey(api, root_buf.data(), state_bytes, root_summary, opts,
                          root_entities, root_masked, root_key, root_merkle64, root_dedup_err)) {
         arena.releaseSnapshot(root_snap);
-        api->destroy(root_buf.data());
         res.error_message = root_dedup_err;
         return res;
     }
@@ -493,6 +501,7 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
         std::vector<AeEntityObsRecord> entities;
         std::vector<core::u8>          masked_state;
         core::SnapshotId               last_parent_snap = core::kCowInvalidId;
+        bool                           touched          = false;
     };
     std::vector<WorkerScratch> workers(res.num_threads);
     const core::u32 entity_cap = std::max<core::u32>(api->max_entities, 16u);
@@ -500,6 +509,19 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
         w.work_buf.alloc(state_bytes, state_align);
         w.entities.resize(entity_cap);
     }
+    struct WorkerScratchGuard {
+        const AeGameV3*             api = nullptr;
+        std::vector<WorkerScratch>& workers;
+        ~WorkerScratchGuard() {
+            if (!api || !api->destroy) return;
+            for (auto& w : workers) {
+                if (w.touched && w.work_buf.data() != nullptr) {
+                    api->destroy(w.work_buf.data());
+                    w.touched = false;
+                }
+            }
+        }
+    } worker_guard{api, workers};
 
     bool frontier_truncated = false;
     bool stopped_early      = false;
@@ -531,6 +553,7 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
             const ExploreAction& act  = opts.action_space[a_idx];
 
             arena.restoreFullState(parent.snap_id, ws.work_buf.data());
+            ws.touched = true;
 
             AeInputEventV3 ev = act.event;
             ev.tick           = static_cast<core::u64>(depth);
@@ -632,7 +655,6 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
                     nodes[nid].snap_id = core::kCowInvalidId;
                 }
             }
-            api->destroy(root_buf.data());
             res.error_message = std::move(fatal_error);
             return res;
         }
@@ -958,8 +980,6 @@ StateExploreResult StateSpaceExplorer::explore(const AeGameV3* api, const StateE
         res.found_target = true;
         res.findings.push_back(std::move(f));
     }
-
-    api->destroy(root_buf.data());
 
     const auto t_end = Clock::now();
     res.elapsed_ms     = std::chrono::duration<double, std::milli>(t_end - t_start).count();

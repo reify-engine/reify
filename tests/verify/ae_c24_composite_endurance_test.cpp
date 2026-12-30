@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
         return true;
     };
 
-    // P0-A / P1-1: Fail closed if plugin declares AE_CAP_BIT_CUSTOM_INVARIANTS without check_invariants;
+    // Fail closed if plugin declares AE_CAP_BIT_CUSTOM_INVARIANTS without check_invariants;
     // permit standard undeclared plugins (!declaresCustomInvariants && !hasCheckInvariantsHook).
     if (declaresCustomInvariants && !hasCheckInvariantsHook) {
         sum.invariant_violations = 1u;
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
         ev.action = static_cast<uint32_t>((t % 4u) + 1u);
         stepper.stepCommittedInto(stepEvs, emptyPayload, hostSpeed, stepOut);
 
-        // P0-A: When check_invariants is present, execute it EVERY tick with canonical first-step prev=nullptr!
+        // When check_invariants is present, execute it EVERY tick with canonical first-step prev=nullptr!
         if (hasCheckInvariantsHook) {
             invBuf[0] = '\0';
             const AeStepSummaryV3* prevPtr = (t == 1u) ? nullptr : &prevPluginSummary;
@@ -402,7 +402,7 @@ int main(int argc, char** argv) {
         lastHash = h;
         chainSha.update(&h, sizeof(h));
 
-        // P0-4: Execute composite simulation invariant audit EVERY tick
+        // Execute composite simulation invariant audit EVERY tick
         invBuf[0] = '\0';
         if (!sim.checkInvariants(invBuf, sizeof(invBuf))) {
             ++sum.invariant_violations;

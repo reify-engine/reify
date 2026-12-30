@@ -109,6 +109,14 @@ public:
     ~TickAudioPipeline();
 
     void reset(uint64_t seed = 20261227ULL, bool enableMusic = true);
+    void resetAtTick(uint64_t seed, uint64_t baseTick, bool enableMusic = true);
+
+    // Configure rational simulation clock (e.g., 1/30s @ 48kHz -> 1600 frames/tick).
+    // Returns false if sampleHz != 48000, blockFrames != kDeviceBlockFrames, or samples/tick is non-integer.
+    bool configureClock(uint32_t tickNum,
+                        uint32_t tickDen,
+                        uint32_t sampleHz = 48000u,
+                        uint32_t blockFrames = kDeviceBlockFrames) noexcept;
 
     // Schedules an ABI v3 audio event with explicit 1:1 cause_event_id attribution.
     ScheduleStatus submitEvent(const AeAudioEventV3& ev,
@@ -123,9 +131,12 @@ public:
                                   float reverbSend = 0.25f);
 
     // Advances exactly 1 simulation tick (800 samples @ 60Hz -> 6,6,6,7 blocks of 128 samples).
-    // Renders blocks through RealtimeMixer::renderBlock() (with 144-sample lookahead limiter)
+    // Renders blocks through RealtimeMixer::renderBlock() (with 144-sample lookahead limiter),
+    // mixes optional plugin synth_audio_block stereo PCM preserving exact 6-6-6-7 remainder cadence,
     // and pushes stereo f32 frames into AudioRingBuffer while updating deterministic PCM SHA-256.
-    uint32_t advanceTick(std::vector<float>* outTickPcm = nullptr);
+    uint32_t advanceTick(std::vector<float>* outTickPcm = nullptr,
+                         const float* pluginStereoPcm = nullptr,
+                         uint32_t pluginFrames = 0u);
 
     RealtimeMixer&       mixer() noexcept { return mixer_; }
     const RealtimeMixer& mixer() const noexcept { return mixer_; }
@@ -167,6 +178,8 @@ private:
     RealtimeMixer                  mixer_;
     AudioRingBuffer                ring_;
     AeRationalClock                clock_{};
+    AeRationalClock                configuredClock_{};
+    bool                           hasConfiguredClock_ = false;
     uint64_t                       totalTicks_       = 0;
     uint64_t                       totalBlocks_      = 0;
     uint64_t                       totalSamples_     = 0;
@@ -180,6 +193,8 @@ private:
     size_t                         causalLogWritePos_ = 0;
     uint64_t                       totalCausalEvents_ = 0;
     uint64_t                       causalLogEvicted_  = 0;
+    std::vector<float>             pluginPcmQueue_;
+    size_t                         pluginPcmReadPos_  = 0;
 };
 
 // -----------------------------------------------------------------------------

@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
                 return bmp;
             };
 
-            // (i) P0-1: 64-bit G4 wrap-around (2^32 on nan_pixels and 2^32-1 + 1 on repeat_frame_mismatches) -> REJECT
+            // (i) 64-bit G4 wrap-around (2^32 on nan_pixels and 2^32-1 + 1 on repeat_frame_mismatches) -> REJECT
             {
                 Json evWrap = ev;
                 evWrap["G4"]["nan_pixels"] = static_cast<int64_t>(4294967296LL);
@@ -832,7 +832,7 @@ int main(int argc, char** argv) {
                 require(!rj.at("receipt_written").asBool(), "[4b-i2] no receipt");
             }
 
-            // (ii) P0-2: Omitted l3_event_mask (no silent fallback) & empty G2/G4/G5 & no-G3-block-or-evidence -> REJECT
+            // (ii) Omitted l3_event_mask (no silent fallback) & empty G2/G4/G5 & no-G3-block-or-evidence -> REJECT
             {
                 Json evNoMask = ev;
                 evNoMask["G1"].asObject().erase("l3_event_mask");
@@ -867,7 +867,7 @@ int main(int argc, char** argv) {
                 require(r.rc == 1, "[4b-ii] missing G3 evidence with audio capability must exit 1: " + r.out);
             }
 
-            // (iii) P0-3: Unconditional root evidence object & run_id match even on text_ui-only policy
+            // (iii) Unconditional root evidence object & run_id match even on text_ui-only policy
             {
                 Json pUiOnly = Json::object();
                 pUiOnly["version"]      = "ae.policy/2";
@@ -893,7 +893,7 @@ int main(int argc, char** argv) {
                 require(rId.rc == 1, "[4b-iii] mismatched run_id on text_ui policy must exit 1: " + rId.out);
             }
 
-            // (iv) P0-5 & P1-1: Iteration ceilings + capability-required policy blocks + audio-only without min_wcag_contrast
+            // (iv) Iteration ceilings + capability-required policy blocks + audio-only without min_wcag_contrast
             {
                 Json pWrap = pol;
                 pWrap["G1"]["min_ticks"] = static_cast<int64_t>(4294967297LL);

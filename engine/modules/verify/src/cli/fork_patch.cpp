@@ -21,6 +21,12 @@
 #include "ae/gfx/t1_types.hpp"
 #endif
 
+#if defined(AE_CLI_HAS_RUNTIME)
+#include "ae/ui/font_atlas.hpp"
+#include "ae/ui/layout.hpp"
+#include "ae/ui/utf8.hpp"
+#endif
+
 #include <png.h>
 #include <zlib.h>
 
@@ -828,7 +834,21 @@ VisualDiffStats buildSurgicalDiffSheet2x2(
     const double denom = static_cast<double>(st.bbox.total_pixels) * 3.0;
     st.mae_rgb8 = (denom > 0.0) ? (sum_abs_rgb / denom) : 0.0;
     const double mse = (denom > 0.0) ? (sum_sq_rgb / denom) : 0.0;
-    st.psnr_db = (mse > 1e-9) ? (10.0 * std::log10((255.0 * 255.0) / mse)) : 99.0;
+    auto detLog10Pos = [](double x) noexcept -> double {
+        uint64_t bits = 0u;
+        std::memcpy(&bits, &x, sizeof(bits));
+        int e2 = static_cast<int>((bits >> 52u) & 0x7FFu) - 1023;
+        bits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52u);
+        double m = 1.0;
+        std::memcpy(&m, &bits, sizeof(m));
+        if (m > 1.4142135623730950488) { m *= 0.5; ++e2; }
+        const double u = (m - 1.0) / (m + 1.0);
+        const double u2 = u * u;
+        double t = u, s = u;
+        for (int k = 3; k <= 15; k += 2) { t *= u2; s += t / static_cast<double>(k); }
+        return (2.0 * s + static_cast<double>(e2) * 0.69314718055994530942) * 0.43429448190325182765;
+    };
+    st.psnr_db = (mse > 1e-9) ? (10.0 * detLog10Pos((255.0 * 255.0) / mse)) : 99.0;
 
     // 2px neutral divider cross between the 4 panels
     for (uint32_t x = 0u; x < sw; ++x) {
@@ -889,12 +909,61 @@ bool parseShaderSlotName(const std::string& name, ae::gfx::T1ShaderSlot& out_slo
 bool populateRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
                                   uint32_t w, uint32_t h,
                                   uint64_t tick, uint32_t tick_hz,
+                                  const SceneManifest* manifest,
                                   const SceneManifestBindResult* bind_res,
+                                  ae::gfx::T1Renderer& renderer,
+                                  SkinnedMeshSlotPool& slot_pool,
+                                  const ProbedRigPoseV1* rig_pose,
+                                  const void* state_buf,
+                                  const void* prev_state_buf,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                  const ae::ui::FontAtlas* ui_atlas,
+#endif
                                   bool studio_light_override,
                                   bool& out_studio_light_applied,
                                   ae::gfx::T1FrameRecorder& rec,
                                   std::string& out_error) {
     rec.reset(w, h);
+    if (manifest) {
+        (void)applyManifestUiCausalToRecorder(*manifest, rec);
+    }
+#if defined(AE_CLI_HAS_RUNTIME)
+    if (ui_atlas) {
+        rec.set_text_expander([ui_atlas, w, h](
+            const AeFrame2DTextV3& desc, const char* utf8,
+            std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+            ae::ui::AeUiDrawList dl;
+            dl.clear(w, h, 1.0f);
+            const ae::ui::AeUiRect clip{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+            const float fontPx = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
+            dl.push_2d_text_utf8(*ui_atlas, desc.elem_id, 10, desc.x, desc.y + fontPx, fontPx, clip, desc.color_rgba8,
+                                 std::string_view(utf8 ? utf8 : "", desc.text_byte_len));
+            for (const auto& c : dl.commands) {
+                ae::gfx::T1UiDrawCmdGpu gc{};
+                gc.kind          = c.kind;
+                gc.flags         = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
+                gc.texture_id    = 0u;
+                gc.color_rgba8   = c.color_rgba8;
+                gc.rect[0]       = c.rect.x;
+                gc.rect[1]       = c.rect.y;
+                gc.rect[2]       = c.rect.w;
+                gc.rect[3]       = c.rect.h;
+                gc.clip_rect[0]  = c.clip_rect.x;
+                gc.clip_rect[1]  = c.clip_rect.y;
+                gc.clip_rect[2]  = c.clip_rect.w;
+                gc.clip_rect[3]  = c.clip_rect.h;
+                gc.uv_rect[0]    = c.uv_rect.x;
+                gc.uv_rect[1]    = c.uv_rect.y;
+                gc.uv_rect[2]    = c.uv_rect.w;
+                gc.uv_rect[3]    = c.uv_rect.h;
+                gc.sdf_px_range  = c.sdf_px_range;
+                gc.extra[0]      = static_cast<float>(ui_atlas->width());
+                gc.extra[1]      = static_cast<float>(ui_atlas->height());
+                outCmds.push_back(gc);
+            }
+        });
+    }
+#endif
     if (frame.has_camera) {
         AeFrameCameraV3 cam = frame.camera;
         if (cam.aspect <= 1e-4f) cam.aspect = static_cast<float>(w) / static_cast<float>(std::max(1u, h));
@@ -960,13 +1029,20 @@ bool populateRecorderFromCaptured(const CapturedFrameCommandsV3& frame,
         }
     }
 
-    if (bind_res && bind_res->ok) {
-        if (bind_res->atmosphere_applied) rec.set_atmosphere(bind_res->atmosphere);
-        std::string pose_err;
-        (void)applyManifestSkinPosesToRecorder(
-            *bind_res, rec, tick, tick_hz, "", false, 0.0f, nullptr, false, &pose_err);
-        if (!pose_err.empty()) {
-            out_error = "skinned pose sampling failed: " + pose_err;
+    if (bind_res && bind_res->ok && bind_res->atmosphere_applied) {
+        rec.set_atmosphere(bind_res->atmosphere);
+    }
+    const bool need_rig = (bind_res && bind_res->ok) || (rig_pose && rig_pose->present);
+    if (need_rig) {
+        SceneManifestBindResult empty_bind{};
+        const auto rrep = applyUnifiedRigPosesToVulkanRecorder(
+            bind_res ? *bind_res : empty_bind,
+            renderer, slot_pool, rec,
+            (rig_pose && rig_pose->present) ? rig_pose : nullptr,
+            state_buf, prev_state_buf, 1.0, tick, tick_hz,
+            "", false, 0.0f, nullptr, false);
+        if (!rrep.ok) {
+            out_error = "rig pose apply failed: " + rrep.error_message;
             return false;
         }
     }
@@ -1274,6 +1350,46 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
     }
     if (!opts.no_gpu && diff_res.has_captured_render_frames) {
         const auto t_ren0 = Clock::now();
+        std::vector<std::string> collected_texts;
+        for (const auto& t : diff_res.before_render_frame.texts) {
+            if (!t.utf8.empty()) collected_texts.push_back(t.utf8);
+        }
+        for (const auto& t : diff_res.after_render_frame.texts) {
+            if (!t.utf8.empty()) collected_texts.push_back(t.utf8);
+        }
+
+#if defined(AE_CLI_HAS_RUNTIME)
+        ae::ui::FontAtlas ui_atlas;
+        bool has_ui_atlas = false;
+        bool fallback_atlas_built = false;
+        // Overlap CPU TTF MSDF glyph rasterization with the background Vulkan init thread (0 ms critical-path cost).
+        if (opts.assets_manifest_path.empty() && !collected_texts.empty()) {
+            const std::string fpath = !opts.font_path.empty()
+                ? opts.font_path
+                : ae::ui::FontAtlas::default_sdk_font_path();
+            if (!fpath.empty()) {
+                std::vector<uint32_t> cps;
+                cps.push_back(0x20u);
+                for (const auto& s : collected_texts) {
+                    for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
+                        if (cp >= 0x20u) cps.push_back(cp);
+                    }
+                }
+                std::sort(cps.begin(), cps.end());
+                cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+                ae::ui::FontAtlasConfig fcfg{};
+                fcfg.atlas_width      = 256u;
+                fcfg.atlas_height     = 256u;
+                fcfg.em_size_px       = 24.0f;
+                fcfg.auto_expand      = true;
+                fcfg.max_atlas_width  = 4096u;
+                fcfg.max_atlas_height = 4096u;
+                fcfg.format           = ae::ui::AtlasFormat::MSDF_RGB8;
+                fallback_atlas_built = ui_atlas.build_from_ttf_file(fpath, cps, fcfg);
+            }
+        }
+#endif
+
         if (gpu_init_thread.joinable()) gpu_init_thread.join();
         if (!gpu_dev_ok) {
             out.exit_code     = 2;
@@ -1289,6 +1405,7 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
             return out;
         }
 
+        SceneManifest manifest{};
         SceneManifestBindResult bind_res{};
         bool has_manifest = false;
         if (!opts.assets_manifest_path.empty()) {
@@ -1299,7 +1416,13 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
                 out.error_message = mp.error_message;
                 return out;
             }
-            bind_res = bindSceneManifestToT1Renderer(mp.manifest, renderer, opts.font_path, {}, nullptr);
+            manifest = std::move(mp.manifest);
+#if defined(AE_CLI_HAS_RUNTIME)
+            bind_res = bindSceneManifestToT1Renderer(manifest, renderer, opts.font_path, collected_texts, &ui_atlas);
+            has_ui_atlas = bind_res.font_loaded;
+#else
+            bind_res = bindSceneManifestToT1Renderer(manifest, renderer, opts.font_path, collected_texts, nullptr);
+#endif
             if (!bind_res.ok) {
                 out.exit_code     = 1;
                 out.error_code    = bind_res.error_code.empty() ? "MANIFEST_BIND_FAILED" : bind_res.error_code;
@@ -1311,12 +1434,59 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
         } else {
             registerFallbackMeshesAndPalette(renderer, diff_res.before_render_frame, diff_res.after_render_frame);
             asset_binding = "FALLBACK_UNIT_CUBE";
+#if defined(AE_CLI_HAS_RUNTIME)
+            if (fallback_atlas_built) {
+                has_ui_atlas = renderer.upload_ui_font_atlas_rgb8(
+                    0u, ui_atlas.pixels().data(),
+                    ui_atlas.width(), ui_atlas.height(), "fork_patch_font_msdf");
+            }
+#endif
+        }
+
+        const GamePlugin& effective_after_plug = has_shader ? before_plug : after_plug;
+        const ProbedRigPoseV1 rig_before = probeRigPoseV1FromSymbol(before_plug.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+        const ProbedRigPoseV1 rig_after  = has_shader
+            ? rig_before
+            : probeRigPoseV1FromSymbol(after_plug.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+        SkinnedMeshSlotPool slot_pool;
+
+        AlignedStateBuffer before_st(std::max<size_t>(16u, before_plug.stateBytes()), std::max<size_t>(16u, before_plug.stateAlign()));
+        AlignedStateBuffer before_pv(std::max<size_t>(16u, before_plug.stateBytes()), std::max<size_t>(16u, before_plug.stateAlign()));
+        AlignedStateBuffer after_st(std::max<size_t>(16u, effective_after_plug.stateBytes()), std::max<size_t>(16u, effective_after_plug.stateAlign()));
+        AlignedStateBuffer after_pv(std::max<size_t>(16u, effective_after_plug.stateBytes()), std::max<size_t>(16u, effective_after_plug.stateAlign()));
+        const void* before_st_ptr = nullptr;
+        const void* before_pv_ptr = nullptr;
+        const void* after_st_ptr  = nullptr;
+        const void* after_pv_ptr  = nullptr;
+        if (!diff_res.before_render_state.empty() && diff_res.before_render_state.size() == before_plug.stateBytes()) {
+            std::memcpy(before_st.data(), diff_res.before_render_state.data(), before_plug.stateBytes());
+            before_st_ptr = before_st.data();
+        }
+        if (!diff_res.before_render_prev_state.empty() && diff_res.before_render_prev_state.size() == before_plug.stateBytes()) {
+            std::memcpy(before_pv.data(), diff_res.before_render_prev_state.data(), before_plug.stateBytes());
+            before_pv_ptr = before_pv.data();
+        }
+        if (!diff_res.after_render_state.empty() && diff_res.after_render_state.size() == effective_after_plug.stateBytes()) {
+            std::memcpy(after_st.data(), diff_res.after_render_state.data(), effective_after_plug.stateBytes());
+            after_st_ptr = after_st.data();
+        }
+        if (!diff_res.after_render_prev_state.empty() && diff_res.after_render_prev_state.size() == effective_after_plug.stateBytes()) {
+            std::memcpy(after_pv.data(), diff_res.after_render_prev_state.data(), effective_after_plug.stateBytes());
+            after_pv_ptr = after_pv.data();
         }
 
         ae::gfx::T1FrameRecorder rec_before, rec_after;
         std::string rec_err;
         if (!populateRecorderFromCaptured(diff_res.before_render_frame, pw, ph, render_tick,
-                                          before_plug.tickHz(), has_manifest ? &bind_res : nullptr,
+                                          before_plug.tickHz(),
+                                          has_manifest ? &manifest : nullptr,
+                                          has_manifest ? &bind_res : nullptr,
+                                          renderer, slot_pool,
+                                          (rig_before.present && before_st_ptr) ? &rig_before : nullptr,
+                                          before_st_ptr, before_pv_ptr ? before_pv_ptr : before_st_ptr,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                          has_ui_atlas ? &ui_atlas : nullptr,
+#endif
                                           opts.studio_light_override, studio_light_applied,
                                           rec_before, rec_err)) {
             out.exit_code     = 2;
@@ -1325,8 +1495,15 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
             return out;
         }
         if (!populateRecorderFromCaptured(diff_res.after_render_frame, pw, ph, render_tick,
-                                          (has_shader ? before_plug : after_plug).tickHz(),
+                                          effective_after_plug.tickHz(),
+                                          has_manifest ? &manifest : nullptr,
                                           has_manifest ? &bind_res : nullptr,
+                                          renderer, slot_pool,
+                                          (rig_after.present && after_st_ptr) ? &rig_after : nullptr,
+                                          after_st_ptr, after_pv_ptr ? after_pv_ptr : after_st_ptr,
+#if defined(AE_CLI_HAS_RUNTIME)
+                                          has_ui_atlas ? &ui_atlas : nullptr,
+#endif
                                           opts.studio_light_override, studio_light_applied,
                                           rec_after, rec_err)) {
             out.exit_code     = 2;
@@ -1468,11 +1645,11 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
         j["sheet_height"]              = static_cast<int64_t>(opts.panel_height * 2u);
     } else {
         j["pixel_diff_bbox"]           = Json(nullptr);
-        j["mae_rgb8"]                  = 0.0;
-        j["psnr_db"]                   = 99.0;
-        j["changed_object_id_pixels"]  = static_cast<int64_t>(0);
-        j["changed_depth_pixels"]      = static_cast<int64_t>(0);
-        j["color_only_changed_pixels"] = static_cast<int64_t>(0);
+        j["mae_rgb8"]                  = Json(nullptr);
+        j["psnr_db"]                   = Json(nullptr);
+        j["changed_object_id_pixels"]  = Json(nullptr);
+        j["changed_depth_pixels"]      = Json(nullptr);
+        j["color_only_changed_pixels"] = Json(nullptr);
         j["sheet_path"]                = Json(nullptr);
         j["sheet_sha256"]              = Json(nullptr);
         j["sheet_width"]               = static_cast<int64_t>(0);

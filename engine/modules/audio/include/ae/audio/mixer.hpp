@@ -53,7 +53,7 @@ struct VoiceStartParams {
     uint64_t    causeEventId    = 0u;
     uint32_t    cueId           = 0u;
     uint64_t    sourceTick      = 0u;
-    // Live voice shaping & spatial parameters:
+    // v0.1.2 live voice shaping & spatial parameters (all defaulted for v0.1.1 compatibility):
     float       lpfCutoffHz     = 20000.0f; // 2-pole Cytomic TPT SVF LPF cutoff [40, 20000] Hz (>=19900 = unity bypass)
     size_t      startOffset     = 0u;       // Initial playback sample offset (wraps mod size if loop, clamps if one-shot)
     PanLaw      panLaw          = PanLaw::NaturalSpatial;
@@ -184,7 +184,7 @@ public:
     void setRoomPositionPolicy(RoomPositionPolicy policy) noexcept { roomPositionPolicy_ = policy; }
     RoomPositionPolicy roomPositionPolicy() const noexcept { return roomPositionPolicy_; }
 
-    // Mixer-level default spatial law & parameter smoothing configuration.
+    // Mixer-level default spatial law & parameter smoothing configuration (v0.1.2).
     bool trySetDefaultSpatialParams(const VoiceSpatialParams& params) noexcept;
     void setDefaultSpatialParams(const VoiceSpatialParams& params) noexcept;
     VoiceSpatialParams defaultSpatialParams() const noexcept { return defaultSpatialParams_; }
@@ -265,7 +265,11 @@ public:
                                          uint32_t flags, bool isSpatial);
 
     // Render one 128-sample block with ZERO heap allocations or frees.
-    void renderBlock(float* outL, float* outR);
+    // Optional pre-limiter stereo bus (externalPreLimiterL/R, length kBlock) is summed into the
+    // master bus BEFORE the DC blocker and 4x oversampled True-Peak limiter stage.
+    void renderBlock(float* outL, float* outR,
+                     const float* externalPreLimiterL = nullptr,
+                     const float* externalPreLimiterR = nullptr);
 
     MixerBenchStats stats() const { return stats_; }
     ProceduralMusicEngine& music() { return music_; }

@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Bundled SDK FontAtlas (NanumGothic.ttf)
+    // 3. Optional runtime FontAtlas (built-in ASCII fallback if no external .ttf is configured)
     std::vector<uint32_t> ascii;
     for (uint32_t cp = 0x20u; cp <= 0x7Eu; ++cp) ascii.push_back(cp);
     ae::ui::FontAtlas fontAtlas;
@@ -475,7 +475,7 @@ float4 eval_custom_fullscreen(
         writeTranslateMat4(cubeInst.prev_transform, emitterPos.x, 0.0f, emitterPos.z);
         v3.push_instance_3d(&recorder, &cubeInst);
 
-        const std::string hud = std::string("Reify v0.2.0 Metal Minimal | WASD: Move | Wheel(") +
+        const std::string hud = std::string("Reify v0.3.0 Metal Minimal | WASD: Move | Wheel(") +
                                 (lastTrackpad ? "Trackpad" : "Mouse") +
                                 ") | L: LPF | R: Reverb | M: Mute | P: Post";
         AeFrame2DTextV3 td{};

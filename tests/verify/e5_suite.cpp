@@ -1,9 +1,9 @@
-// tests/e5_suite.cpp — Wave 2 Track D Comprehensive Verification Harness (P0-10, P0-11, P0-12):
+// tests/e5_suite.cpp — Wave 2 Track D Comprehensive Verification Harness :
 //   1. Explicit C23/C++23 ABI zero-padding, bad-ABI rejection, and dlerror UTF-8 safety unit test
 //   2. Atomic hot-reload latency (<50ms) & `rollback_preserves_old_instance` unit test (3 failure modes)
 //   3. 656B binary pipe roundtrip determinism proof
 //   4. CLI `schema`, `plan`, `run --sandbox`, `fuzz --sandbox` (including crash-plugin isolation!)
-//   5. P0-10 Real-World 14/14 Asset Inspection Suite (4 E2 RGBA PNG + 4 E3 DEFLATE RGB PNG + 4 E3 GLB + 2 E4 WAV)
+//   5. Real-World 14/14 Asset Inspection Suite (4 E2 RGBA PNG + 4 E3 DEFLATE RGB PNG + 4 E3 GLB + 2 E4 WAV)
 //   6. 25-Case Hardened `ae-gate` Adversarial & Real-Asset Matrix (`verification_matrix_v2.json`)
 
 #include "ae/abi.h"
@@ -521,7 +521,7 @@ CollectedCase collectEvidenceBundle(const std::string& ae_bin,
     fs::path local_so = case_dir / "plugin.so";
     fs::copy_file(so_path, local_so, fs::copy_options::overwrite_existing);
 
-    // Seal bundle.json with P0-11 Same-Run Provenance Binding fields!
+    // Seal bundle.json with Same-Run Provenance Binding fields!
     Json arts = Json::object();
     arts["evidence_json"]  = makeArtifactEntry(case_dir, "evidence.json");
     arts["input_tape"]     = makeArtifactEntry(case_dir, "input.aei1");
@@ -568,7 +568,7 @@ CollectedCase collectEvidenceBundle(const std::string& ae_bin,
     return out;
 }
 
-// Unit test (P0-12): rollback_preserves_old_instance
+// Unit test : rollback_preserves_old_instance
 Json runAtomicRollbackUnitTest(const std::string& duel_so,
                                const std::string& bad_abi_so,
                                const std::string& bad_restore_so) {
@@ -906,18 +906,18 @@ int main(int argc, char** argv) {
     }
 
     // =========================================================================
-    // 4b. P0-02 Multi-Entry Plugin Loader Proof (`ae_game_v2_entry` + `ae_rules_get`)
+    // 4b. Multi-Entry Plugin Loader Proof (`ae_game_v2_entry` + `ae_rules_get`)
     // =========================================================================
     {
         // 1) Native ABI v2 plugin (`libgame_action_duel_v2.so`) up-adapted losslessly to V3
         GamePlugin p2;
         p2.load(duel_v2_so);
         if (p2.abiVersion() != AE_ABI_VERSION_2 || !p2.rawV2Api() || p2.stateAlign() < 64u) {
-            throw std::runtime_error("P0-02: Native ABI v2 plugin did not load as V2 with >=64B align!");
+            throw std::runtime_error("Native ABI v2 plugin did not load as V2 with >=64B align!");
         }
         AlignedStateBuffer s2(p2.stateBytes(), p2.stateAlign());
         if (p2.createV3(20261227ULL, nullptr, 0, nullptr, 0, s2.data()) != AE_V3_OK) {
-            throw std::runtime_error("P0-02: V2 create failed");
+            throw std::runtime_error("V2 create failed");
         }
         AeInputEventV3 in{}; in.v[0] = 1; in.action = 1;
         AeStepSummaryV3 st{};
@@ -928,17 +928,17 @@ int main(int argc, char** argv) {
             in.command_id = t + 1u;
             uint32_t nc = 1u;
             if (p2.stepV3(s2.data(), &in, 1u, nullptr, 0, &sp1, &st, &cr, &nc) != AE_V3_OK) {
-                throw std::runtime_error("P0-02: V2 step failed");
+                throw std::runtime_error("V2 step failed");
             }
         }
         // Verify 1,024-entity observation extraction & hot-reload preservation on V2!
         if (st.entity_count != 1024u) {
-            throw std::runtime_error("P0-02: Expected 1024 entities from native V2 plugin!");
+            throw std::runtime_error("Expected 1024 entities from native V2 plugin!");
         }
         fs::path v2_copy = out_dir / "duel_v2_reload.so";
         fs::copy_file(duel_v2_so, v2_copy, fs::copy_options::overwrite_existing);
         HotReloadMetrics hr2 = p2.hotReload(v2_copy.string(), &s2);
-        if (!hr2.state_preserved) throw std::runtime_error("P0-02: Native V2 hot-reload failed!");
+        if (!hr2.state_preserved) throw std::runtime_error("Native V2 hot-reload failed!");
         p2.destroyV3(s2.data());
 
         // 2) Legacy `ae_rules_get` plugin (`libtoy.so`)
@@ -947,13 +947,13 @@ int main(int argc, char** argv) {
             GamePlugin pt;
             pt.load(toy_so);
             if (pt.abiKind() != PluginAbiKind::RulesV1) {
-                throw std::runtime_error("P0-02: libtoy.so did not load as RulesV1!");
+                throw std::runtime_error("libtoy.so did not load as RulesV1!");
             }
             // A136: RulesV1 plugin without bot_policy must fail closed on --mode bot.
             ProcResult rt_bot = runCommand({ae_bin, "run", "--game", toy_so, "--mode", "bot", "--sandbox",
                                             "--seed", "20261227", "--ticks", "30"});
             if (rt_bot.exit_code != 2 || rt_bot.stdout_str.find("MISSING_BOT_POLICY") == std::string::npos) {
-                throw std::runtime_error("P0-02: expected MISSING_BOT_POLICY on bot-less libtoy.so: " + rt_bot.stdout_str);
+                throw std::runtime_error("expected MISSING_BOT_POLICY on bot-less libtoy.so: " + rt_bot.stdout_str);
             }
             // Replay 30 ticks inside --sandbox via canonical .aei3 tape.
             const fs::path toy_tape = out_dir / "toy_30t.aei3";
@@ -973,7 +973,7 @@ int main(int argc, char** argv) {
             ProcResult rt = runCommand({ae_bin, "run", "--game", toy_so, "--mode", "replay", "--sandbox",
                                         "--input", toy_tape.string()});
             if (rt.exit_code != 0) {
-                throw std::runtime_error("P0-02: ae run --sandbox replay on libtoy.so failed: " + rt.stdout_str);
+                throw std::runtime_error("ae run --sandbox replay on libtoy.so failed: " + rt.stdout_str);
             }
             toy_ok = true;
         }
@@ -985,11 +985,11 @@ int main(int argc, char** argv) {
         p02["native_v2_hot_reload_ms"] = hr2.total_reload_ms;
         p02["rules_v1_toy_loaded"] = toy_ok;
         metrics["p0_02_multi_entry_loader"] = p02;
-        std::cout << "[PASS] P0-02 Multi-entry loader (ae_game_v2_entry 64B/1024-ent + hot-reload + libtoy.so ae_rules_get)\n";
+        std::cout << "[PASS] Multi-entry loader (ae_game_v2_entry 64B/1024-ent + hot-reload + libtoy.so ae_rules_get)\n";
     }
 
     // =========================================================================
-    // 5. P0-10 Real-World 14/14 Asset Direct Inspection Proof
+    // 5. Real-World 14/14 Asset Direct Inspection Proof
     // =========================================================================
     const fs::path e2_out = real_root / "e2-gfx-rhi-meshlet/out";
     const fs::path e3_out = real_root / "e3-proc-geo-rig-motion/out";
@@ -1033,12 +1033,12 @@ int main(int argc, char** argv) {
             row["raw_output"] = ri.stdout_str;
         }
         real_inspect_rows.push(row);
-        std::cout << "[" << (ri.exit_code == 0 ? "PASS" : "FAIL") << "] P0-10 inspect "
+        std::cout << "[" << (ri.exit_code == 0 ? "PASS" : "FAIL") << "] inspect "
                   << apath.filename().string() << " (" << kind << ") exit=" << ri.exit_code
                   << " ms=" << ri.elapsed_ms << "\n";
     }
     if (real_pass != real_total) {
-        throw std::runtime_error("P0-10 real asset inspect failed: " +
+        throw std::runtime_error("real asset inspect failed: " +
                                  std::to_string(real_pass) + "/" + std::to_string(real_total));
     }
     Json real_m = Json::object();
@@ -1052,7 +1052,7 @@ int main(int argc, char** argv) {
     metrics["p0_10_real_assets_14"] = real_m;
 
     // =========================================================================
-    // 6. 25-Case Hardened `ae-gate` Verification Matrix (P0-10 + P0-11 + P0-12)
+    // 6. 25-Case Hardened `ae-gate` Verification Matrix 
     // =========================================================================
     fs::path policy_path = out_dir / "policy.json";
     {
@@ -1139,7 +1139,7 @@ int main(int argc, char** argv) {
         f << "{\"version\":\"ae.bundle/1\",\"version\":\"ae.bundle/1\"}\n";
     }
 
-    // T6_MIXED_RUN_AUDIO_SWAP (Astra's exact attack!):
+    // T6_MIXED_RUN_AUDIO_SWAP (mixed-run audio swap counterexample):
     // Keep 3s CLEAN_DUEL pre_write (144,000 frames), replace master.wav with E4 15s proc_combat_master.wav (720,000 frames),
     // and re-seal bundle.json artifact SHA/bytes! Must REJECT in G5 with 0 receipts!
     fs::path t6_dir = cloneClean("T6_MIXED_RUN_AUDIO_SWAP");
@@ -1181,7 +1181,7 @@ int main(int argc, char** argv) {
     // T9_REAL_GLB_AND_PNG_BUNDLE:
     // 900-tick (15s) clean action_duel run combined with REAL E2 RGBA PNG (`visbuf_1080p.png`)
     // and REAL E3 GLB (`hero_swordsman_lod0.glb`), keeping its genuine replay-synthesized
-    // master.wav + master_prewrite.f32 (P0-11 enforces audio replay authenticity!) -> Must PASS all 6 gates (exit 0 + receipt)!
+    // master.wav + master_prewrite.f32  -> Must PASS all 6 gates (exit 0 + receipt)!
     CollectedCase c_t9 = collectEvidenceBundle(ae_bin, duel_so, bundles_dir / "T9_REAL_GLB_AND_PNG_BUNDLE",
                                                "run-t9-real-assets-001", "", false, 150000, 900);
     {
@@ -1200,7 +1200,7 @@ int main(int argc, char** argv) {
         f << b.dump(2) << "\n";
     }
 
-    // T12_FOREIGN_AUDIO_PAIR_SWAP (P0-11 Astra Exact Counterexample!):
+    // T12_FOREIGN_AUDIO_PAIR_SWAP :
     // Replace BOTH master.wav (first 144,000 frames of foreign E4 WAV) AND master_prewrite.f32 (derived from that same foreign WAV),
     // and re-seal bundle.json SHA-256s honestly! Because ae_plugin_worker now independently resynthesizes expected PCM from
     // plugin_so + input_tape, G5 MUST reject with `audio.replay_pcm_mismatch`, exit 1, and 0 receipts!
@@ -1218,7 +1218,7 @@ int main(int argc, char** argv) {
         f << b.dump(2) << "\n";
     }
 
-    // T13_NATIVE_ABI_V2_BUNDLE (P0-02 End-to-End Native V2 Gate Approval):
+    // T13_NATIVE_ABI_V2_BUNDLE :
     CollectedCase c_v2 = collectEvidenceBundle(ae_bin, duel_v2_so, bundles_dir / "T13_NATIVE_ABI_V2_BUNDLE",
                                                "run-v2-native-001", "", false, 150000, 180);
 

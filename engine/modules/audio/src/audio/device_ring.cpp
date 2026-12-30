@@ -250,7 +250,14 @@ void TickAudioPipeline::reset(uint64_t seed, bool enableMusic) {
     mixer_.reset(seed, 0ULL);
     mixer_.setMusicEnabled(enableMusic);
     ring_.reset();
-    clock_ = ae_clock_init_60hz_48khz(0ULL);
+    if (hasConfiguredClock_) {
+        clock_ = configuredClock_;
+        clock_.base_tick = 0ULL;
+        clock_.audio_epoch_sample = 0ULL;
+        clock_.audio_samples_remainder = 0u;
+    } else {
+        clock_ = ae_clock_init_60hz_48khz(0ULL);
+    }
     totalTicks_ = 0;
     totalBlocks_ = 0;
     totalSamples_ = 0;
@@ -262,6 +269,49 @@ void TickAudioPipeline::reset(uint64_t seed, bool enableMusic) {
     causalLogWritePos_ = 0;
     totalCausalEvents_ = 0;
     causalLogEvicted_  = 0;
+    pluginPcmQueue_.clear();
+    pluginPcmReadPos_  = 0;
+}
+
+void TickAudioPipeline::resetAtTick(uint64_t seed, uint64_t baseTick, bool enableMusic) {
+    reset(seed, enableMusic);
+    if (baseTick == 0ULL) return;
+    uint64_t spt = 0ULL;
+    if (!ae_clock_samples_per_tick(&clock_, &spt) || spt == 0ULL || clock_.audio_block_frames == 0u) {
+        return;
+    }
+    const uint64_t totalSamplesBefore = baseTick * spt;
+    const uint64_t blkFrames          = static_cast<uint64_t>(clock_.audio_block_frames);
+    const uint64_t blocksBefore       = totalSamplesBefore / blkFrames;
+    const uint64_t remBefore          = totalSamplesBefore % blkFrames;
+    const uint64_t cursorBefore       = blocksBefore * blkFrames;
+    clock_.base_tick                  = baseTick;
+    clock_.audio_epoch_sample         = 0ULL;
+    clock_.audio_samples_remainder    = static_cast<uint32_t>(remBefore);
+    mixer_.reset(seed, cursorBefore);
+    mixer_.setMusicEnabled(enableMusic);
+}
+
+bool TickAudioPipeline::configureClock(uint32_t tickNum,
+                                       uint32_t tickDen,
+                                       uint32_t sampleHz,
+                                       uint32_t blockFrames) noexcept {
+    if (tickNum == 0u || tickDen == 0u || sampleHz != 48000u || blockFrames != kDeviceBlockFrames) {
+        return false;
+    }
+    AeRationalClock clk = ae_clock_init_60hz_48khz(0ULL);
+    clk.tick_num           = tickNum;
+    clk.tick_den           = tickDen;
+    clk.audio_sample_hz    = sampleHz;
+    clk.audio_block_frames = blockFrames;
+    uint64_t spt = 0ULL;
+    if (!ae_clock_samples_per_tick(&clk, &spt) || spt == 0ULL) {
+        return false;
+    }
+    configuredClock_    = clk;
+    hasConfiguredClock_ = true;
+    clock_              = clk;
+    return true;
 }
 
 void TickAudioPipeline::setTraceEnabled(bool enabled) {
@@ -358,29 +408,50 @@ ScheduleStatus TickAudioPipeline::submitCueEvent(const AeAudioEventV3& ev,
     return submitEvent(ev, mono, reverbSend, ev.gain > 0.0f);
 }
 
-uint32_t TickAudioPipeline::advanceTick(std::vector<float>* outTickPcm) {
+uint32_t TickAudioPipeline::advanceTick(std::vector<float>* outTickPcm,
+                                        const float* pluginStereoPcm,
+                                        uint32_t pluginFrames) {
     uint32_t blocksDue = 0u;
     bool subSimDue = false;
     ae_clock_advance_tick(&clock_, &blocksDue, &subSimDue);
     (void)subSimDue;
+    if (pluginStereoPcm && pluginFrames > 0u) {
+        const size_t nFloats = static_cast<size_t>(pluginFrames) * 2u;
+        pluginPcmQueue_.insert(pluginPcmQueue_.end(), pluginStereoPcm, pluginStereoPcm + nFloats);
+    }
     if (outTickPcm) {
         outTickPcm->clear();
         outTickPcm->reserve(static_cast<size_t>(blocksDue) * kDeviceBlockFrames * 2u);
     }
 
     for (uint32_t b = 0; b < blocksDue; ++b) {
-        mixer_.renderBlock(blkL_, blkR_);
+        float extL[kDeviceBlockFrames]{};
+        float extR[kDeviceBlockFrames]{};
+        bool hasExt = false;
         for (int i = 0; i < kDeviceBlockFrames; ++i) {
-            const float l = ae::core::canonical_zero(blkL_[i]);
-            const float r = ae::core::canonical_zero(blkR_[i]);
+            if (pluginPcmReadPos_ + 1u < pluginPcmQueue_.size()) {
+                float el = pluginPcmQueue_[pluginPcmReadPos_];
+                float er = pluginPcmQueue_[pluginPcmReadPos_ + 1u];
+                pluginPcmReadPos_ += 2u;
+                if (!ae::core::is_finite_f32(el)) { ++nonFiniteSamples_; el = 0.0f; }
+                if (!ae::core::is_finite_f32(er)) { ++nonFiniteSamples_; er = 0.0f; }
+                extL[i] = el;
+                extR[i] = er;
+                hasExt  = true;
+            }
+        }
+        mixer_.renderBlock(blkL_, blkR_, hasExt ? extL : nullptr, hasExt ? extR : nullptr);
+        for (int i = 0; i < kDeviceBlockFrames; ++i) {
+            float l = ae::core::canonical_zero(blkL_[i]);
+            float r = ae::core::canonical_zero(blkR_[i]);
             if (!ae::core::is_finite_f32(l)) ++nonFiniteSamples_;
             if (!ae::core::is_finite_f32(r)) ++nonFiniteSamples_;
             const float al = absF(l);
             const float ar = absF(r);
             if (al > maxAbsSample_) maxAbsSample_ = al;
             if (ar > maxAbsSample_) maxAbsSample_ = ar;
-            if (al > 1.0f) ++clippedSamples_;
-            if (ar > 1.0f) ++clippedSamples_;
+            if (al > 1.0f) { ++clippedSamples_; l = clampf(l, -1.0f, 1.0f); }
+            if (ar > 1.0f) { ++clippedSamples_; r = clampf(r, -1.0f, 1.0f); }
             interleaved_[i * 2]     = l;
             interleaved_[i * 2 + 1] = r;
         }
@@ -395,6 +466,14 @@ uint32_t TickAudioPipeline::advanceTick(std::vector<float>* outTickPcm) {
         }
         ++totalBlocks_;
         totalSamples_ += kDeviceBlockFrames;
+    }
+    if (pluginPcmReadPos_ >= pluginPcmQueue_.size()) {
+        pluginPcmQueue_.clear();
+        pluginPcmReadPos_ = 0u;
+    } else if (pluginPcmReadPos_ >= 4096u) {
+        pluginPcmQueue_.erase(pluginPcmQueue_.begin(),
+                              pluginPcmQueue_.begin() + static_cast<std::ptrdiff_t>(pluginPcmReadPos_));
+        pluginPcmReadPos_ = 0u;
     }
     ++totalTicks_;
     return blocksDue;

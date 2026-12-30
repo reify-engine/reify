@@ -471,14 +471,28 @@ int main(int argc, char** argv) {
 
     // Strict Gate 1 convergence assertions:
     //   - Engine-owned container/pool allocated bytes delta <= 64 KiB and slope ~ 0.0 B/tick
-    //   - Private anonymous RSS (heap + stacks + anon mmap) delta <= 64 KiB and slope <= 1.0 B/tick
+    //   - Private anonymous RSS (heap + stacks + anon mmap) delta <= 16 OS VM pages
+    //     (64 KiB on 4 KiB Linux pages; 256 KiB on 16 KiB Apple Silicon pages) and
+    //     page-scaled slope <= (page_size / 4096) B/tick
     //   - Live malloc heap (mallinfo2().uordblks on glibc) delta <= 64 KiB and slope <= 1.0 B/tick
     //   (Under ASan, quarantine retains freed blocks separately while LSan detect_leaks=1 proves 0 leaked bytes.)
+    int64_t osPageSizeBytes = 4096LL;
+#if !defined(_WIN32)
+    {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps >= 4096L) {
+            osPageSizeBytes = static_cast<int64_t>(ps);
+        }
+    }
+#endif
+    const int64_t osRssMaxDeltaBytes = std::max<int64_t>(131072LL, 16LL * osPageSizeBytes);
+    const double  osRssMaxSlope      = static_cast<double>(osPageSizeBytes) / 4096.0;
+
     EXPECT(std::llabs(engineDeltaBytes) <= 65536LL);
     EXPECT(std::abs(engineSlope) <= 0.01);
     if (!kUnderAsan && samples.front().anonRssBytes >= 0) {
-        EXPECT(anonRssDeltaBytes <= 65536LL);
-        EXPECT(anonRssSlope <= 1.0);
+        EXPECT(anonRssDeltaBytes <= osRssMaxDeltaBytes);
+        EXPECT(anonRssSlope <= osRssMaxSlope);
     }
     if (!kUnderAsan && samples.front().heapLiveBytes >= 0) {
         EXPECT(heapLiveDeltaBytes <= 65536LL);

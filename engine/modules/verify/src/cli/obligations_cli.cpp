@@ -87,6 +87,7 @@ void printUsage() {
         << "  --horizon <H>              Future distinction horizon ticks (default: 16)\n"
         << "  --public-mask <o:l,...>    Public state byte ranges for `keep` check\n"
         << "  --separate-mask <o:l,...>  State byte ranges for `separate` check\n"
+        << "  --exclude-keep-channel <c> Explicitly exclude a default `keep` channel (frame_draw|audio_pcm|public_view)\n"
         << "  --seed <u64>               Override history seed\n"
         << "  --config <path>            Optional opaque config_bytes file\n"
         << "  --data-pack <path>         Optional opaque data_pack_bytes file\n"
@@ -111,6 +112,9 @@ int handleObligationsCommand(const CliCommandContext& ctx) {
     uint64_t seed          = 0ULL;
     std::vector<ObligationByteRange> public_mask;
     std::vector<ObligationByteRange> separate_mask;
+    bool exclude_keep_frame  = false;
+    bool exclude_keep_audio  = false;
+    bool exclude_keep_public = false;
 
     for (int i = 2; i < ctx.argc; ++i) {
         const std::string a = ctx.argv[i];
@@ -144,6 +148,12 @@ int handleObligationsCommand(const CliCommandContext& ctx) {
             public_mask = parseMaskRanges(needVal());
         } else if (a == "--separate-mask") {
             separate_mask = parseMaskRanges(needVal());
+        } else if (a == "--exclude-keep-channel") {
+            const ProjectionChannelKind k = parseProjectionChannelName(needVal());
+            if (k == ProjectionChannelKind::FrameDraw) exclude_keep_frame = true;
+            else if (k == ProjectionChannelKind::AudioPcm) exclude_keep_audio = true;
+            else if (k == ProjectionChannelKind::PublicView) exclude_keep_public = true;
+            else throw std::runtime_error("obligations: --exclude-keep-channel supports public_view, frame_draw, or audio_pcm");
         } else if (a == "--seed") {
             seed     = parseU64(needVal(), "--seed");
             has_seed = true;
@@ -186,21 +196,25 @@ int handleObligationsCommand(const CliCommandContext& ctx) {
 
         pair.keep.enabled    = true;
         pair.keep.keep_ticks = keep_ticks;
+        pair.keep.channels.clear();
         if (!public_mask.empty()) {
-            pair.keep.channels   = {ProjectionChannelKind::StateMask, ProjectionChannelKind::PublicView};
+            pair.keep.channels.push_back(ProjectionChannelKind::StateMask);
             pair.keep.state_mask = public_mask;
-        } else {
-            pair.keep.channels = {ProjectionChannelKind::PublicView, ProjectionChannelKind::FrameDraw};
         }
+        if (!exclude_keep_public) pair.keep.channels.push_back(ProjectionChannelKind::PublicView);
+        if (!exclude_keep_frame)  pair.keep.channels.push_back(ProjectionChannelKind::FrameDraw);
+        if (!exclude_keep_audio)  pair.keep.channels.push_back(ProjectionChannelKind::AudioPcm);
 
         pair.separate.enabled       = true;
         pair.separate.horizon_ticks = horizon_ticks;
         if (!separate_mask.empty()) {
-            pair.separate.channels   = {ProjectionChannelKind::StateMask, ProjectionChannelKind::PublicView};
+            pair.separate.channels   = {ProjectionChannelKind::StateMask, ProjectionChannelKind::PublicView,
+                                        ProjectionChannelKind::FrameDraw, ProjectionChannelKind::AudioPcm};
             pair.separate.state_mask = separate_mask;
         } else {
-            pair.separate.channels = {ProjectionChannelKind::StateMask, ProjectionChannelKind::PublicView,
-                                      ProjectionChannelKind::FrameDraw, ProjectionChannelKind::AudioPcm};
+            // Default separate channels cover public observations only (plus ae_cut_v1_entry public fields if exported);
+            // never compare unmasked raw full-buffer state bytes by default.
+            pair.separate.channels.clear();
         }
 
         std::vector<FollowUpPolicySpec> policies;

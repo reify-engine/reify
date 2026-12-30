@@ -97,11 +97,14 @@ struct T1MeshAllocation {
     uint32_t mesh_id         = 0u;
     uint32_t vertex_offset   = 0u;
     uint32_t vertex_count    = 0u;
+    uint32_t vertex_capacity = 0u;
     uint32_t index_offset    = 0u;
     uint32_t index_count     = 0u;
+    uint32_t index_capacity  = 0u;
     uint32_t meshlet_offset  = 0u;
     uint32_t meshlet_count   = 0u;
     float    bound_sphere[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // local xyz, r
+    bool     alive           = true;
     bool     is_skinned      = false;
     uint32_t skin_slot       = T1_INVALID_INDEX;
     uint32_t blas_index      = T1_INVALID_INDEX;
@@ -365,6 +368,12 @@ public:
     uint32_t register_static_mesh(const ReifyVertex* verts, uint32_t vert_count,
                                   const uint32_t* indices, uint32_t index_count,
                                   std::string* out_error = nullptr);
+    [[nodiscard]] bool update_static_mesh(uint32_t mesh_id,
+                                          const ReifyVertex* verts, uint32_t vert_count,
+                                          const uint32_t* indices, uint32_t index_count,
+                                          std::string* out_error = nullptr);
+    [[nodiscard]] bool unregister_static_mesh(uint32_t mesh_id,
+                                              std::string* out_error = nullptr);
     uint32_t register_skinned_mesh(const T1SkinBindVertex* bind_verts, uint32_t vert_count,
                                    const uint32_t* indices, uint32_t index_count,
                                    uint32_t bone_count,
@@ -767,6 +776,18 @@ private:
     uint32_t next_meshlet_vert_offset_ = 0u;
     uint32_t next_meshlet_tri_offset_  = 0u;
 
+    struct FreeBufferSlice {
+        uint32_t offset = 0u;
+        uint32_t count  = 0u;
+    };
+    static void return_free_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump,
+                                  uint32_t offset, uint32_t count);
+    static bool alloc_buffer_slice(std::vector<FreeBufferSlice>& pool, uint32_t& next_bump, uint32_t max_cap,
+                                   uint32_t need, uint32_t& out_off, uint32_t& out_cap);
+
+    std::vector<uint32_t>             free_static_mesh_slots_;
+    std::vector<FreeBufferSlice>      free_vbo_slices_;
+    std::vector<FreeBufferSlice>      free_ibo_slices_;
     std::vector<T1MeshAllocation>     meshes_;
     std::vector<T1SkinMeshAllocation> skin_meshes_;
     std::vector<T1PbrMaterial>        materials_;
@@ -1084,6 +1105,8 @@ private:
 
     void sync_material_gpu(uint32_t mat_id);
     void upload_frame_morph_weights(uint32_t ring_s, const T1FrameRecorder& rec);
+    void upload_batched_view_morph_weights(VkCommandBuffer cmd, uint32_t ring_s,
+                                           const T1FrameRecorder& rec, uint32_t& io_weight_cursor);
     bool ensure_custom_shader_resources(std::string* out_error);
     bool ensure_custom_fs_targets(std::string* out_error);
     void shutdown_custom_shader_resources();

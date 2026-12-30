@@ -77,11 +77,13 @@ inline void integrateAngularSegment(Quat& q, Vec3& omega, const Vec3& angAccel, 
 // Exact closed-form return step with zeta >= 1.0 (critically damped or overdamped).
 // Guarantees 0.0 overshoot whenever initial velocity does not drive across zero faster than critical rate.
 inline void stepReturnDamped(float& q, float& v, float omegaR, float zetaR, float h) noexcept {
-    if (!(h > 0.0f)) return;
-    const float w = (omegaR > 1e-4f) ? omegaR : 1e-4f;
-    const float z = (zetaR >= 1.0f) ? zetaR : 1.0f;
-    const float q0 = q;
-    const float v0 = v;
+    if (!isFiniteF32(h) || !(h > 0.0f)) return;
+    const float w = clampf(sanitizeF32(omegaR, 1e-4f), 1e-4f, 1e6f);
+    // Clamp extreme zeta to avoid z*z overflow and float32 underflow freeze while preserving
+    // strong overdamping behavior; rationalized root r1 = -w / (z + disc) eliminates cancellation.
+    const float z = isFiniteF32(zetaR) ? clampf(zetaR, 1.0f, 1e4f) : 1.0f;
+    const float q0 = sanitizeF32(q);
+    const float v0 = sanitizeF32(v);
     const float sign0 = (q0 >= 0.0f) ? 1.0f : -1.0f;
 
     float qNext = 0.0f;
@@ -94,19 +96,29 @@ inline void stepReturnDamped(float& q, float& v, float omegaR, float zetaR, floa
         qNext = (q0 + j1 * h) * e;
         vNext = (v0 - w * j1 * h) * e;
     } else {
-        // Overdamped (zeta > 1.0): exact closed form with two negative real roots r1 > r2
-        const float disc = ae::core::det_sqrt(std::max(0.0f, z * z - 1.0f));
-        const float r1   = -w * (z - disc);
-        const float r2   = -w * (z + disc);
-        const float denom = r1 - r2; // > 0
-        const float c1   = (v0 - r2 * q0) / denom;
-        const float c2   = q0 - c1;
-        const float e1   = det_exp_f32(r1 * h);
-        const float e2   = det_exp_f32(r2 * h);
+        // Overdamped (zeta > 1.0): rationalized negative real roots r1 > r2 without cancellation
+        const float disc     = ae::core::det_sqrt(std::max(0.0f, (z - 1.0f) * (z + 1.0f)));
+        const float zPlusD   = z + disc;
+        const float r1       = -w / zPlusD;
+        const float r2       = -w * zPlusD;
+        const float inv2Disc = 0.5f / std::max(1e-12f, disc);
+        const float c1       = (v0 / std::max(1e-12f, 2.0f * w * disc)) + q0 * (zPlusD * inv2Disc);
+        const float c2       = q0 - c1;
+        const float e1       = det_exp_f32(r1 * h);
+        const float e2       = det_exp_f32(r2 * h);
         qNext = c1 * e1 + c2 * e2;
         vNext = c1 * r1 * e1 + c2 * r2 * e2;
+        // Prevent float32 underflow freeze when r1 * h is nonzero but exp(r1 * h) rounds to 1.0
+        if (qNext == q0 && q0 != 0.0f && r1 * h < 0.0f) {
+            const float linStep = q0 * (r1 * h);
+            qNext = (detAbs(linStep) > 0.0f) ? (q0 + linStep) : (q0 * 0.999999f);
+        }
     }
 
+    if (!isFiniteF32(qNext) || !isFiniteF32(vNext)) {
+        qNext = 0.0f;
+        vNext = 0.0f;
+    }
     // Enforce strict 0-overshoot boundary if floating-point rounding touches zero
     if (qNext * sign0 < 0.0f) {
         qNext = 0.0f;
@@ -122,9 +134,9 @@ inline void stepOutboundElastic(float& q, float& v,
                                 float omegaOut, float zetaOut,
                                 float omegaRet, float zetaRet,
                                 float h) noexcept {
-    if (!(h > 0.0f)) return;
-    const float w  = (omegaOut > 1e-4f) ? omegaOut : 1e-4f;
-    const float z  = clampf(zetaOut, 0.0f, 0.995f);
+    if (!isFiniteF32(h) || !(h > 0.0f)) return;
+    const float w  = clampf(sanitizeF32(omegaOut, 1e-4f), 1e-4f, 1e6f);
+    const float z  = clampf(sanitizeF32(zetaOut, 0.0f), 0.0f, 0.995f);
     const float wd = w * ae::core::det_sqrt(std::max(1e-6f, 1.0f - z * z));
 
     const float q0 = q;
@@ -335,15 +347,23 @@ SubframeStepResult SubframeInputIntegrator::integrateEventBatch(const SubframeKi
         out.valid = false;
         return out;
     }
-    if (!events || eventCount == 0u) {
+    if (eventCount > kMaxSubframeEvents) {
+        out.valid    = false;
+        out.overflow = true;
+        return out;
+    }
+    if (eventCount == 0u) {
         out.postDtSec = dt;
         advanceSubinterval(out.state, {}, {}, 0.0f, 0.0f, dt);
         return out;
     }
+    if (!events) {
+        out.valid = false;
+        return out;
+    }
 
-    constexpr uint32_t kMaxBatch = 16u;
-    const uint32_t n = std::min(eventCount, kMaxBatch);
-    std::array<uint32_t, kMaxBatch> order{};
+    const uint32_t n = eventCount;
+    std::array<uint32_t, kMaxSubframeEvents> order{};
     for (uint32_t i = 0u; i < n; ++i) order[i] = i;
 
     // Deterministic insertion sort by subframe_frac_q32 (stable on index)
@@ -827,8 +847,13 @@ Vec3 MomentumConservingHitstop::withheldImpulse() const noexcept {
 
 HitstopStepOutput MomentumConservingHitstop::step(float dt) noexcept {
     HitstopStepOutput out{};
-    if (!isFiniteF32(dt) || dt <= 0.0f) {
+    // Guard against non-finite, non-positive, or subnormal dt (prevents 1/dt -> +inf -> NaN force).
+    if (!isFiniteF32(dt) || !(dt >= 1e-9f)) {
         out.active = active;
+        if (!active) {
+            out.alphaA = 1.0f;
+            out.alphaB = 1.0f;
+        }
         out.remainingImpulseNs = withheldImpulse();
         return out;
     }
@@ -897,7 +922,7 @@ HitstopStepOutput MomentumConservingHitstop::step(float dt) noexcept {
         static_cast<float>(dJz)
     };
     const float invDt = 1.0f / dt;
-    out.releaseForceN = out.releasedImpulseNs * invDt;
+    out.releaseForceN = sanitizeVec3(out.releasedImpulseNs * invDt);
 
     if (tNext >= horizon) {
         active           = false;
@@ -1477,23 +1502,28 @@ void XPBDSurfaceSheet::buildCapsules(const WorldPose& wp, std::array<CollisionCa
 }
 
 void XPBDSurfaceSheet::step(const WorldPose& wp, float dt, float simTime, float floorY) noexcept {
-    // Reject non-finite or non-positive dt BEFORE mutating state or dividing by sdt (prevents 0/0 NaN corruption).
-    if (!isFiniteF32(dt) || !(dt > 0.0f)) {
+    // Reject non-finite, non-positive, or subnormal dt BEFORE mutating state or dividing by sdt.
+    if (!isFiniteF32(dt) || !(dt >= 1e-6f)) {
         return;
     }
+    // Clamp per-step dt so explicit drag/wind velocity updates never explode on large dt spikes.
+    const float safeDt = clampf(dt, 1e-6f, 0.1f);
+    const float safeSimTime = isFiniteF32(simTime) ? simTime : 0.0f;
+    const float safeFloorY  = isFiniteF32(floorY) ? floorY : -1e6f;
+
     constexpr int kSubsteps = 4;
-    const float sdt = dt / static_cast<float>(kSubsteps);
+    const float sdt = safeDt / static_cast<float>(kSubsteps);
     std::array<CollisionCapsule, 10> caps{};
     buildCapsules(wp, caps);
-    const Vec3 backDir = normalize(wp.rot[B_CHEST].rotate({0.0f, 0.0f, -1.0f}));
-    const Vec3 wind = backDir * (3.2f + 1.4f * ae::core::det_sin(simTime * 3.1f)) +
-                      Vec3{0.9f * ae::core::det_cos(simTime * 2.3f), 0.35f,
-                           0.5f * ae::core::det_sin(simTime * 1.7f)};
+    const Vec3 backDir = normalize(sanitizeQuat(wp.rot[B_CHEST]).rotate({0.0f, 0.0f, -1.0f}));
+    const Vec3 wind = backDir * (3.2f + 1.4f * ae::core::det_sin(safeSimTime * 3.1f)) +
+                      Vec3{0.9f * ae::core::det_cos(safeSimTime * 2.3f), 0.35f,
+                           0.5f * ae::core::det_sin(safeSimTime * 1.7f)};
 
     for (int s = 0; s < kSubsteps; ++s) {
         for (int c = 0; c < kCols; ++c) {
             const size_t ci = static_cast<size_t>(c);
-            pos[ci]     = computePinWorld(wp, c);
+            pos[ci]     = sanitizeVec3(computePinWorld(wp, c));
             prevPos[ci] = pos[ci];
             vel[ci]     = {0.0f, 0.0f, 0.0f};
         }
@@ -1501,8 +1531,8 @@ void XPBDSurfaceSheet::step(const WorldPose& wp, float dt, float simTime, float 
             const size_t idx = static_cast<size_t>(i);
             prevPos[idx] = pos[idx];
             const Vec3 acc = Vec3{0.0f, -9.81f, 0.0f} + (wind - vel[idx]) * 2.8f;
-            vel[idx] = (vel[idx] + acc * sdt) * 0.992f;
-            pos[idx] += vel[idx] * sdt;
+            vel[idx] = sanitizeVec3((vel[idx] + acc * sdt) * 0.992f);
+            pos[idx] = sanitizeVec3(pos[idx] + vel[idx] * sdt, prevPos[idx]);
         }
         for (int iter = 0; iter < 3; ++iter) {
             for (const auto& c : constraints) {
@@ -1535,12 +1565,12 @@ void XPBDSurfaceSheet::step(const WorldPose& wp, float dt, float simTime, float 
                         }
                     }
                 }
-                if (pos[idx].y < floorY + 0.03f) pos[idx].y = floorY + 0.03f;
+                if (pos[idx].y < safeFloorY + 0.03f) pos[idx].y = safeFloorY + 0.03f;
             }
         }
         for (int i = kCols; i < kParticles; ++i) {
             const size_t idx = static_cast<size_t>(i);
-            vel[idx] = (pos[idx] - prevPos[idx]) / sdt;
+            vel[idx] = sanitizeVec3((pos[idx] - prevPos[idx]) / sdt);
         }
     }
 

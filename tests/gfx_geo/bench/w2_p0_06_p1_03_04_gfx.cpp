@@ -1,6 +1,6 @@
-// Wave 2 Track B: P0-06 (Transitive #include Same-Length Hot-Reload + Deferred PSO Queue + 4K Fixed-Opt Bit-Identity)
-//               + P1-03 (Subgroup-Agnostic Task Shader + 128-Light Guard + 24-Frame Dynamic Hi-Z vs Unculled Reference)
-//               + P1-04 (Honest Metal ABI Format/Pass Reflection Contract)
+// Wave 2 Track B: (Transitive #include Same-Length Hot-Reload + Deferred PSO Queue + 4K Fixed-Opt Bit-Identity)
+//               + (Subgroup-Agnostic Task Shader + 128-Light Guard + 24-Frame Dynamic Hi-Z vs Unculled Reference)
+//               + (Honest Metal ABI Format/Pass Reflection Contract)
 
 #include "w2_common.hpp"
 #include "ae/geo/cpu_renderer.hpp"
@@ -123,7 +123,7 @@ struct VisBufRunner {
           hizW(prev_pow2(w / 2)), hizH(prev_pow2(h / 2)), hizMips(calc_mips(hizW, hizH)),
           instCount(scene.instance_count) {
 
-        // P1-03: Validate light budget BEFORE allocating ANY GPU buffers!
+        // Validate light budget BEFORE allocating ANY GPU buffers!
         const LightBudgetCheck lchk = validate_light_budget(static_cast<uint32_t>(lights.size()));
         if (!lchk.ok) {
             throw std::runtime_error("[VisBufRunner] " + lchk.error);
@@ -486,15 +486,15 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     auto& vk = dev.native();
     VkDevice d = vk.device();
 
-    std::cout << "[P0-06/P1-03/P1-04] Building deterministic 15M+ tri meshoptimizer scene...\n";
+    std::cout << "[gfx-bench] Building deterministic 15M+ tri meshoptimizer scene...\n";
     SceneData scene = build_deterministic_scene();
     std::vector<GpuLight> lights;
     build_scene_lights(1.5f, lights);
 
     // =========================================================================
-    // P1-03: Subgroup caps + 128-light upper bound + 24-frame dynamic Hi-Z vs Reference
+    // Subgroup caps + 128-light upper bound + 24-frame dynamic Hi-Z vs Reference
     // =========================================================================
-    std::cout << "[P1-03] Running 24-frame dynamic camera Hi-Z vs unculled reference verification (1080p)...\n";
+    std::cout << "Running 24-frame dynamic camera Hi-Z vs unculled reference verification (1080p)...\n";
     auto lb128 = validate_light_budget(128);
     auto lb129 = validate_light_budget(129);
     auto lb256 = validate_light_budget(256);
@@ -541,7 +541,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     }
     jFrames << "]";
     bool hiz24Ok = (totalDiffPix == 0 && globalMaxChErr == 0 && sumFinalCulled > 0);
-    std::printf("  [P1-03 24-frame Hi-Z vs Ref] total_diff_px=%llu max_ch_err=%u sum_disocc=%llu sum_final_culled=%llu med_hiz=%.3fms med_ref=%.3fms lightGuard=%d\n",
+    std::printf("  [24-frame Hi-Z vs Ref] total_diff_px=%llu max_ch_err=%u sum_disocc=%llu sum_final_culled=%llu med_hiz=%.3fms med_ref=%.3fms lightGuard=%d\n",
                 (unsigned long long)totalDiffPix, globalMaxChErr, (unsigned long long)sumDisoccluded,
                 (unsigned long long)sumFinalCulled, percentile(hizMs, 0.5), percentile(refMs, 0.5), lightGuardOk);
 
@@ -569,9 +569,9 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     }
 
     // =========================================================================
-    // P0-06: Transitive #include Same-Length Edit + Cold==Warm + Deferred PSO Queue + 4K Bit-Identity
+    // Transitive #include Same-Length Edit + Cold==Warm + Deferred PSO Queue + 4K Bit-Identity
     // =========================================================================
-    std::cout << "[P0-06] Running Astra common.glsl:191 2.03->2.13 & 2-level transitive include hot-reload proofs...\n";
+    std::cout << "Running common.glsl:191 2.03->2.13 & 2-level transitive include hot-reload proofs...\n";
     ShaderCompileConfig fixedCfg{};
     fixedCfg.opt_profile = ShaderOptProfile::Performance;
     ShaderHotReloader reloader(AE_SHADER_SRC_DIR, fixedCfg);
@@ -579,11 +579,11 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     std::string commonOrig = read_text_file(std::string(AE_SHADER_SRC_DIR) + "/common.glsl");
     std::string resolveOrig = read_text_file(std::string(AE_SHADER_SRC_DIR) + "/visbuf_resolve.comp");
 
-    // 1. Exact Astra P0-06 reproduction: common.glsl:191 "p * 2.03" -> "p * 2.13" (EXACT same byte length!)
+    // 1. Exact same-length include hot-reload reproduction: common.glsl:191 "p * 2.03" -> "p * 2.13" (EXACT same byte length!)
     std::string commonSameLen = commonOrig;
     size_t pos203 = commonSameLen.find("p * 2.03");
     if (pos203 == std::string::npos) {
-        std::fprintf(stderr, "[P0-06] Could not find 'p * 2.03' in common.glsl!\n");
+        std::fprintf(stderr, "Could not find 'p * 2.03' in common.glsl!\n");
         std::exit(1);
     }
     commonSameLen.replace(pos203, 8, "p * 2.13");
@@ -629,7 +629,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     const std::string tonemapAnchor = "vec3 ldr = linear_to_srgb(aces_tonemap(hdr * exposure));";
     size_t posOut = resolveNested.find(tonemapAnchor);
     if (posOut == std::string::npos) {
-        std::fprintf(stderr, "[P0-06] Could not find tonemap anchor in visbuf_resolve.comp!\n");
+        std::fprintf(stderr, "Could not find tonemap anchor in visbuf_resolve.comp!\n");
         std::exit(1);
     }
     resolveNested.replace(posOut, tonemapAnchor.size(),
@@ -672,7 +672,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
 
     // Compose hotreload_same_len_proof.png (1920x1080):
     // Top 820px: Split Before (left: ae_w2_tint A) vs After (right: transitive same-length edit B)
-    // Bottom 260px: 16x-amplified diff strip of exact Astra common.glsl:191 2.03->2.13 same-length edit + HUD telemetry
+    // Bottom 260px: 16x-amplified diff strip of same-length common.glsl:191 2.03->2.13 same-length edit + HUD telemetry
     {
         ae::geo::Framebuffer proof(1920, 1080);
         proof.clearGradient(12, 14, 20, 10, 11, 16);
@@ -710,7 +710,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
         proof.fillRect(0, 0, 1920, 46, 10, 12, 18);
         proof.drawText(20, 14, "BEFORE: TRANSITIVE INCLUDE (len=53B, tint=1.00,1.00,1.00)", 230, 235, 245, 2);
         proof.drawText(980, 14, "AFTER: SAME-LEN TRANSITIVE EDIT (len=53B, CACHE MISS, COLD==WARM)", 110, 245, 235, 2);
-        proof.drawText(16, topH + 12, "ASTRA REPRO common.glsl:191 (2.03->2.13 SAME LEN) 16X DIFF MAP", 255, 215, 110, 2);
+        proof.drawText(16, topH + 12, "HOT-RELOAD PROOF common.glsl:191 (2.03->2.13 SAME LEN) 16X DIFF MAP", 255, 215, 110, 2);
         char l1[160], l2[160], l3[160], l4[160];
         std::snprintf(l1, sizeof(l1), "1) common.glsl:191 2.03->2.13 | bytes: %zu == %zu | cache_hit=%d",
                       commonOrig.size(), commonSameLen.size(), swWarm213.cache_hit ? 1 : 0);
@@ -728,7 +728,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     }
 
     // 4. 4K (3840x2160) 3x Repeat Render Bit-Identity with Fixed Performance Profile
-    std::cout << "[P0-06] Running 4K (3840x2160) 3x repeat bit-identity verification (fixed opt=performance)...\n";
+    std::cout << "Running 4K (3840x2160) 3x repeat bit-identity verification (fixed opt=performance)...\n";
     std::string sha4k[3];
     {
         VisBufRunner runner4k(vk, scene, lights, 3840, 2160);
@@ -754,7 +754,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
                   (diffNestAB.diffPixels > 100000) &&
                   deferredQueueOk && bitId4k;
     res.p0_06_passed = p006Ok;
-    std::printf("  [P0-06] sameLen=%d warmHit=%d warm==cold=%d diff203vs213=%llu nestedDeps=%zu deferredQ=%d 4kBitId=%d -> %s\n",
+    std::printf("  sameLen=%d warmHit=%d warm==cold=%d diff203vs213=%llu nestedDeps=%zu deferredQ=%d 4kBitId=%d -> %s\n",
                 exactSameLen, swWarm213.cache_hit, shaWarm213 == shaCold213,
                 (unsigned long long)diff203vs213.diffPixels, swNestB.transitive_includes.size(),
                 deferredQueueOk, bitId4k, p006Ok ? "PASS" : "FAIL");
@@ -765,7 +765,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
             << "{\"passed\":" << (p006Ok ? "true" : "false")
             << ",\"opt_profile\":\"" << opt_profile_name(reloader.config().opt_profile) << "\""
             << ",\"compiler_fingerprint\":\"" << json_esc(reloader.compiler_fingerprint()) << "\""
-            << ",\"astra_common_191_same_len\":{\"bytes_before\":" << commonOrig.size()
+            << ",\"common_191_same_len\":{\"bytes_before\":" << commonOrig.size()
             << ",\"bytes_after\":" << commonSameLen.size()
             << ",\"warm_cache_hit_after_edit\":" << (swWarm213.cache_hit ? "true" : "false")
             << ",\"second_warm_cache_hit\":" << (swWarmHit.cache_hit ? "true" : "false")
@@ -793,7 +793,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
     }
 
     // =========================================================================
-    // P1-04: Honest Metal ABI Format & Per-Pass Reflection Verification
+    // Honest Metal ABI Format & Per-Pass Reflection Verification
     // =========================================================================
     auto eR8    = metal_abi::validate_format_for_legacy_gfx_metal(Format::RGBA8Unorm);
     auto eR32U  = metal_abi::validate_format_for_legacy_gfx_metal(Format::R32Uint);
@@ -813,7 +813,7 @@ GfxSuiteResult run_p0_06_and_p1_03_04(VulkanDevice& dev, const std::filesystem::
                   (passRejectCount == static_cast<int>(std::size(metal_abi::kPassReflectionSpecs))) &&
                   (eMtlRt.status == metal_abi::AbiStatus::MetalRuntimeNotVerifiedOnHost);
     res.p1_04_passed = p104Ok;
-    std::printf("  [P1-04 Metal ABI] RGBA8=OK R32U/RG32U/RGBA32F=ExplicitErr passes_rejected=%d/%zu runtime_honest=%d -> %s\n",
+    std::printf("  [Metal ABI] RGBA8=OK R32U/RG32U/RGBA32F=ExplicitErr passes_rejected=%d/%zu runtime_honest=%d -> %s\n",
                 passRejectCount, std::size(metal_abi::kPassReflectionSpecs),
                 eMtlRt.status == metal_abi::AbiStatus::MetalRuntimeNotVerifiedOnHost, p104Ok ? "PASS" : "FAIL");
     {

@@ -29,12 +29,22 @@ uint32_t AeUiDrawList::push_2d_text_utf8(
         ? AE_UI_CMD_FLAG_MSDF_RGB8
         : AE_UI_CMD_FLAG_SDF_R8;
 
+    const float line_step_px = det_max(
+        font_size_px,
+        det_ceil((atlas.line_height_px() > 0.0f ? atlas.line_height_px() : atlas.em_size_px() * 1.25f) * scale)
+    );
     float pen_x = origin_x_px;
+    float cur_baseline_y = baseline_y_px;
     uint32_t missing_here = 0u;
     size_t off = 0u;
     while (off < text_utf8.size()) {
         const uint32_t cp = utf8_decode_next(text_utf8, off);
-        if (cp == '\n' || cp == '\r') continue;
+        if (cp == '\r') continue;
+        if (cp == '\n') {
+            pen_x = origin_x_px;
+            cur_baseline_y += line_step_px;
+            continue;
+        }
 
         bool is_missing = false;
         const GlyphMetric& gm = atlas.lookup_or_tofu(cp, &is_missing);
@@ -50,7 +60,7 @@ uint32_t AeUiDrawList::push_2d_text_utf8(
             cmd.z_order   = z_order;
             cmd.flags     = fmt_flag | (is_missing ? AE_UI_CMD_FLAG_MISSING_GLYPH : 0u);
             cmd.rect.x    = pen_x + gm.bearing_x * scale;
-            cmd.rect.y    = baseline_y_px - gm.bearing_y * scale;
+            cmd.rect.y    = cur_baseline_y - gm.bearing_y * scale;
             cmd.rect.w    = gm.width * scale;
             cmd.rect.h    = gm.height * scale;
             cmd.clip_rect = clip_rect;

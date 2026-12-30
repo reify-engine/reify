@@ -1,4 +1,4 @@
-name: Reify v0.2.0 Deterministic CI
+name: Reify v0.3.0 Deterministic CI
 
 on:
   push:
@@ -17,8 +17,8 @@ permissions:
 env:
   # Canonical CPU + runtime module set executable on GPU-less CI runners.
   # Vulkan (`gfx`) SPIR-V + C++23 compilation is additionally verified under -Werror below.
-  REIFY_CPU_MODULES: "core;sim;physics;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit"
-  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit"
+  REIFY_CPU_MODULES: "core;sim;physics;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
+  REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
   # Shared 4-vCPU CI VMs run 100% of Zone A determinism & correctness checks with Zone D wall-clock budgets relaxed.
   REIFY_RELAX_TIMING_GATES: "1"
 
@@ -134,7 +134,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-v0.2.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-deps-v0.3.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
 
       - name: Configure Clang 18 ASan+UBSan (CPU + Runtime modules)
         run: |
@@ -163,7 +163,7 @@ jobs:
           EMPTY_HOME="$(mktemp -d)"
           HOME="${EMPTY_HOME}" ctest --test-dir build-clang-asan --output-on-failure --label-exclude gpu
 
-      - name: Verify P1-3 sanitizer SDK install guard fails closed
+      - name: Verify sanitizer SDK install guard fails closed
         run: |
           sdk="$RUNNER_TEMP/blocked-san-sdk"
           if cmake --install build-clang-asan --prefix "$sdk" > guard.log 2>&1; then
@@ -172,7 +172,7 @@ jobs:
           fi
           grep -F "Refusing to install sanitizer-instrumented" guard.log
           test ! -d "$sdk" || test -z "$(find "$sdk" -type f -print -quit)"
-          echo "[PASS] P1-3 guard refused sanitizer-instrumented SDK install with 0 files installed."
+          echo "[PASS] guard refused sanitizer-instrumented SDK install with 0 files installed."
 
   # ---------------------------------------------------------------------------
   # 3. Linux x86_64 GCC 13 Release (-Werror, -ffp-contract=off) + Hash Manifest
@@ -201,7 +201,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-v0.2.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-deps-v0.3.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
 
       - name: Configure GCC 13 Release (CPU + Runtime modules)
         run: |
@@ -323,9 +323,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-macos-v0.2.0-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-deps-macos-v0.3.0-${{ hashFiles('cmake/ae_third_party.cmake') }}
 
-      - name: Configure AppleClang ARM64 Release (All 16 modules incl. Native Metal T1 & ae::jit)
+      - name: Configure AppleClang ARM64 Release (All 18 modules incl. Native Metal T1, ae::jit, ae::continuum, ae::consensus)
         run: |
           mkdir -p "$RUNNER_TEMP/reify-deps-cache"
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
@@ -467,7 +467,7 @@ jobs:
             exit 1
           fi
 
-      - name: Compile standalone pure-C23 & C++23 `find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core)` consumers in empty HOME
+      - name: Compile standalone pure-C23 & C++23 `find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)` consumers in empty HOME
         run: |
           SDK_PREFIX="${{ runner.temp }}/reify-core-sdk"
           EMPTY_HOME="$(mktemp -d)"
@@ -479,7 +479,7 @@ jobs:
           cmake_minimum_required(VERSION 3.24)
           project(reify_c23_core_probe LANGUAGES C)
           set(CMAKE_C_STANDARD 23)
-          find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core)
+          find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)
           add_executable(c23_probe main.c)
           target_link_libraries(c23_probe PRIVATE Reify::core)
           EOF
@@ -514,7 +514,7 @@ jobs:
           project(reify_cpp23_core_probe LANGUAGES CXX)
           set(CMAKE_CXX_STANDARD 23)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          find_package(Reify 0.2 CONFIG REQUIRED COMPONENTS core)
+          find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)
           add_executable(cpp23_probe main.cpp)
           target_link_libraries(cpp23_probe PRIVATE Reify::core)
           ae_apply_det_flags(cpp23_probe)

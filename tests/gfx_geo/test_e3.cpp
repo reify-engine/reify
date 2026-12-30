@@ -85,11 +85,11 @@ int main() {
               st.adjacentInconsistentEdges == 0 && st.invertedVolumeComponents == 0 &&
               st.totalSignedVolume > 0.0 && st.sdfOutwardAgreementRatio >= 0.95f &&
               st.selfIntersectingTriPairs == 0,
-              "P1-05 manifold_retopo passes nm=0 open=0 deg=0 invN=0 adj=0 vol>0 sdfOut>=0.95 self=0");
+              "manifold_retopo passes nm=0 open=0 deg=0 invN=0 adj=0 vol>0 sdfOut>=0.95 self=0");
         check(st.meshletCount > 0, "Single unified meshoptimizer meshlets built");
     }
 
-    // 2. P1-05: 6 Octahedra (normal/reversed x z=1, 0.01, 0.0001) Signed Volume + SDF Outward Proof
+    // 2. 6 Octahedra (normal/reversed x z=1, 0.01, 0.0001) Signed Volume + SDF Outward Proof
     {
         const float zVals[3] = {1.0f, 0.01f, 0.0001f};
         bool allNormalPassed = true;
@@ -119,15 +119,15 @@ int main() {
                 }
             }
         }
-        check(allNormalPassed, "P1-05: 3 normal closed octahedra (z=1, 0.01, 0.0001) PASS with positive signed volume & SDF outward=1.0");
-        check(allReversedRejected, "P1-05: 3 reversed closed octahedra (z=1, 0.01, 0.0001) FAIL with invertedVolumeComponents=1 & SDF outward=0.0");
+        check(allNormalPassed, "3 normal closed octahedra (z=1, 0.01, 0.0001) PASS with positive signed volume & SDF outward=1.0");
+        check(allReversedRejected, "3 reversed closed octahedra (z=1, 0.01, 0.0001) FAIL with invertedVolumeComponents=1 & SDF outward=0.0");
     }
 
-    // 3. P0-07: First-class 32-bone SkeletonRig (AE-RIG-26+6) + procedural concentric helper drivers
+    // 3. First-class 32-bone SkeletonRig (AE-RIG-26+6) + procedural concentric helper drivers
     {
         auto rig32 = ae::anim::SkeletonRig::humanoid32(1.0f);
         check(rig32.boneCount() == 32 && rig32.helperDrivers.size() == 6,
-              "P0-07: ae::anim::SkeletonRig supports 32-bone AE-RIG-26+6 with 6 concentric helper drivers");
+              "ae::anim::SkeletonRig supports 32-bone AE-RIG-26+6 with 6 concentric helper drivers");
         auto pose = rig32.bindPose();
         pose.local[ae::anim::B_UPPER_ARM_L].r = ae::anim::Quat::fromAxisAngle({0, 0, 1}, 90.0f * ae::anim::kDeg2Rad);
         ae::anim::Vec3 axR = ae::anim::normalize(rig32.bones[ae::anim::B_HAND_R].bindWorldPos -
@@ -141,7 +141,7 @@ int main() {
         bool twistMoved    = (std::fabs(wp.skinDQ[ae::anim::B_FOREARM_TWIST_R].real.w) < 0.90f);
         bool skirtMoved    = (std::fabs(wp.skinDQ[ae::anim::B_SKIRT_F].real.x) > 0.20f);
         check(pauldronMoved && twistMoved && skirtMoved && wp.skinDQ.size() == 32,
-              "P0-07: SkeletonRig procedurally drives pauldron, forearm_twist, and skirt helpers in 32-bone DQS palette");
+              "SkeletonRig procedurally drives pauldron, forearm_twist, and skirt helpers in 32-bone DQS palette");
     }
 
     // 4. Unified ae::anim runtime verification (DQS, C2 Inertializer, Biped+Quadruped IK, XPBD Cloth, 10k 1T==4T)

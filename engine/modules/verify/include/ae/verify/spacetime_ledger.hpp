@@ -61,6 +61,7 @@ struct CausalQuerySpec {
     std::string target_predicate;
     u32         within_ticks = 12u;
     bool        edge_only    = true; // true: Onset(P) = P & ~(P << 1); false: all active ticks of P
+    u32         min_lag      = 1u;   // 0 allows same-tick co-occurrence [t0, t0 + within_ticks]; 1 = strict future [t0+1, ...]
 };
 
 struct CausalHit {
@@ -70,25 +71,34 @@ struct CausalHit {
 };
 
 struct CausalQueryResult {
+    bool                   ok = true;
+    std::string            error_message;
     std::vector<CausalHit> hits;
     u64                    hits_hash_64 = 0ULL;
 };
 
 struct ColumnSensitivity {
-    u32         col_index       = 0u;
+    u32         col_index                 = 0u;
     std::string col_name;
-    f64         pearson_corr    = 0.0;
-    f64         mean_pre_window = 0.0;
-    f64         mean_delta_rate = 0.0;
+    f64         pearson_corr              = 0.0;
+    f64         counterfactual_z          = 0.0;   // Finite standardized HIT vs non-HIT shift when has_counterfactual_z
+    bool        has_counterfactual_z      = false;
+    f64         counterfactual_mean_delta = 0.0;   // Raw unstandardized (hit_mean - control_mean) when baseline exists
+    bool        has_counterfactual_delta  = false;
+    std::string counterfactual_z_reason;           // Empty when finite; "no_non_hit_control" or "zero_within_group_variance"
+    f64         mean_pre_window           = 0.0;
+    f64         mean_delta_rate           = 0.0;
 };
 
 struct SensitivityReport {
-    u64                            samples_used        = 0ULL;
-    u32                            window_ticks        = 0u;
-    u32                            target_col          = 0u;
+    u64                            samples_used                = 0ULL;
+    u32                            window_ticks                = 0u;
+    u32                            target_col                  = 0u;
+    bool                           has_counterfactual_baseline = false;
+    u32                            non_hit_control_count       = 0u;
     std::vector<ColumnSensitivity> per_column; // Indexed by col_index [0..C-1]
-    std::vector<ColumnSensitivity> ranked;     // Sorted descending by |pearson_corr|, tie-break col_index
-    u64                            sensitivity_hash_64 = 0ULL;
+    std::vector<ColumnSensitivity> ranked;     // Sorted: zero-var separated (|mean_delta| desc), then finite |z| desc, then |pearson| desc
+    u64                            sensitivity_hash_64         = 0ULL;
 };
 
 struct BifurcationPoint {
@@ -107,14 +117,16 @@ struct BifurcationMap {
 };
 
 struct LedgerStorageStats {
-    u64 raw_aos_bytes     = 0ULL;
-    u64 rle_delta_bytes   = 0ULL;
-    u64 escape_bytes      = 0ULL;
-    u64 checkpoint_bytes  = 0ULL;
-    u64 index_bytes       = 0ULL; // Layer 0 + Layer 1 + Layer 3 block hashes + offsets
-    u64 prefix_sum_bytes  = 0ULL; // Layer 2 int64_t prefix-sum integral
-    u64 escape_count      = 0ULL;
-    f64 compression_ratio = 1.0;  // raw_aos_bytes / (rle_delta + escape + checkpoint + index)
+    u64 raw_aos_bytes            = 0ULL;
+    u64 rle_delta_bytes          = 0ULL;
+    u64 escape_bytes             = 0ULL;
+    u64 checkpoint_bytes         = 0ULL;
+    u64 index_bytes              = 0ULL; // Layer 0 + Layer 1 + Layer 3 block hashes + offsets
+    u64 prefix_sum_bytes         = 0ULL; // Layer 2 int64_t prefix-sum integral
+    u64 compressed_stream_bytes  = 0ULL; // rle_delta + escape + checkpoint + index (on-disk / compressed stream)
+    u64 total_resident_ram_bytes = 0ULL; // compressed_stream_bytes + prefix_sum_bytes (full in-RAM footprint)
+    u64 escape_count             = 0ULL;
+    f64 compression_ratio        = 1.0;  // raw_aos_bytes / compressed_stream_bytes
 };
 
 // Pure zero-libm rounding float32 -> int32 using f64 precision (exact for all f32 integers up to 2^24, zero UB).
@@ -197,7 +209,7 @@ public:
     bool saveBinary(const std::string& path) const;
     bool loadBinary(const std::string& path);
 
-    // Deterministic Track 1 synthetic multiverse builder (8 columns, stamina_zero & heavy_damage predicates).
+    // Deterministic synthetic multiverse builder (8 numeric columns + threshold predicates).
     static SpacetimeLedger buildDemoMultiverse(u32 universes, u32 ticks, u64 seed = 0x123456789ABCDEF0ULL);
 
 private:

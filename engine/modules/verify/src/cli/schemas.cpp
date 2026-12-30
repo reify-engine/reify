@@ -1135,7 +1135,7 @@ Json buildAllSchemas() {
     // 6. modules.schema.json (Reify selective-link module registry)
     schemas["modules.schema.json"] = Json::parse(R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Reify v0.2.0 Zero-Bloat Selective Module Registry",
+  "title": "Reify v1.0 Zero-Bloat Selective Module Registry",
   "type": "object",
   "properties": {
     "engine": {"const": "Reify"},
@@ -1146,7 +1146,7 @@ Json buildAllSchemas() {
     },
     "optional_modules": {
       "type": "array",
-      "const": ["audio_device", "rt_gfx", "vfx", "jit"]
+      "const": ["audio_device", "rt_gfx", "vfx", "jit", "continuum", "consensus"]
     },
     "optional_rt_module": {"const": "rt_gfx"},
     "dependencies": {
@@ -1168,7 +1168,9 @@ Json buildAllSchemas() {
         "session": ["core"],
         "rt_gfx": [],
         "vfx": ["core"],
-        "jit": ["core"]
+        "jit": ["core"],
+        "continuum": ["core"],
+        "consensus": ["core"]
       }
     }
   }
@@ -1258,7 +1260,7 @@ Json buildAllSchemas() {
       "items": {
         "additionalProperties": false,
         "properties": {
-          "albedo_texture": {"maximum": 63, "minimum": 0, "type": ["integer", "null"]},
+          "albedo_texture": {"maximum": 16383, "minimum": 0, "type": ["integer", "null"]},
           "alpha_cutoff": {"type": "number"},
           "alpha_mask": {"type": "boolean"},
           "base_color_factor": {"items": {"type": "number"}, "maxItems": 4, "minItems": 4, "type": "array"},
@@ -1267,15 +1269,15 @@ Json buildAllSchemas() {
           "detail_strength": {"type": "number"},
           "double_sided": {"type": "boolean"},
           "emissive_factor": {"items": {"type": "number"}, "maxItems": 3, "minItems": 3, "type": "array"},
-          "emissive_texture": {"maximum": 63, "minimum": 0, "type": ["integer", "null"]},
+          "emissive_texture": {"maximum": 16383, "minimum": 0, "type": ["integer", "null"]},
           "id": {"maximum": 511, "minimum": 0, "type": "integer"},
           "metallic": {"maximum": 1, "minimum": 0, "type": "number"},
           "micro_detail": {"type": "boolean"},
           "name": {"type": "string"},
           "normal_scale": {"type": "number"},
-          "normal_texture": {"maximum": 63, "minimum": 0, "type": ["integer", "null"]},
+          "normal_texture": {"maximum": 16383, "minimum": 0, "type": ["integer", "null"]},
           "occlusion_strength": {"type": "number"},
-          "orm_texture": {"maximum": 63, "minimum": 0, "type": ["integer", "null"]},
+          "orm_texture": {"maximum": 16383, "minimum": 0, "type": ["integer", "null"]},
           "roughness": {"maximum": 1, "minimum": 0, "type": "number"},
           "translucent": {"type": "boolean"},
           "water": {"type": "boolean"}
@@ -1319,7 +1321,7 @@ Json buildAllSchemas() {
       "items": {
         "additionalProperties": false,
         "properties": {
-          "id": {"maximum": 63, "minimum": 0, "type": "integer"},
+          "id": {"maximum": 16383, "minimum": 0, "type": "integer"},
           "name": {"type": "string"},
           "path": {"minLength": 1, "type": "string"},
           "srgb": {"type": "boolean"}
@@ -1327,7 +1329,7 @@ Json buildAllSchemas() {
         "required": ["id", "path"],
         "type": "object"
       },
-      "maxItems": 64,
+      "maxItems": 16384,
       "type": "array"
     },
     "ui_causal": {

@@ -108,16 +108,45 @@ int UiFrameRecorderBridge::cbPush2DTextUtf8(void* ctx, const AeFrame2DTextV3* de
             desc->max_h > 0.0f ? desc->max_h : static_cast<float>(self->frame_.draw_list.viewport_h_px)
         };
         const float fontPx = (desc->font_px > 0.0f) ? desc->font_px : 16.0f;
-        self->frame_.draw_list.push_2d_text_utf8(
-            *self->atlas_,
-            desc->elem_id,
-            static_cast<int32_t>(desc->clip_id),
-            desc->x,
-            desc->y + fontPx,
-            fontPx,
-            clip,
-            desc->color_rgba8,
-            rec.utf8);
+        const bool wrap = (desc->layout_flags & 1u) != 0u && desc->max_w > 1.0f;
+        const TextAlign align = static_cast<TextAlign>(desc->align_flags);
+        if (wrap || align != TextAlign::LEFT) {
+            const TextLayoutMetrics tm = layout_text_utf8(
+                *self->atlas_, rec.utf8, fontPx, desc->max_w > 1.0f ? desc->max_w : clip.w, wrap, 1.3f);
+            float lineY = desc->y + fontPx;
+            for (const auto& wl : tm.lines) {
+                float ox = desc->x;
+                if (align == TextAlign::CENTER && desc->max_w > 1.0f) {
+                    ox = desc->x + (desc->max_w - wl.width_px) * 0.5f;
+                } else if (align == TextAlign::RIGHT && desc->max_w > 1.0f) {
+                    ox = desc->x + (desc->max_w - wl.width_px);
+                }
+                if (!wl.text.empty()) {
+                    self->frame_.draw_list.push_2d_text_utf8(
+                        *self->atlas_,
+                        desc->elem_id,
+                        static_cast<int32_t>(desc->clip_id),
+                        ox,
+                        lineY,
+                        fontPx,
+                        clip,
+                        desc->color_rgba8,
+                        wl.text);
+                }
+                lineY += tm.line_height_px;
+            }
+        } else {
+            self->frame_.draw_list.push_2d_text_utf8(
+                *self->atlas_,
+                desc->elem_id,
+                static_cast<int32_t>(desc->clip_id),
+                desc->x,
+                desc->y + fontPx,
+                fontPx,
+                clip,
+                desc->color_rgba8,
+                rec.utf8);
+        }
     }
     self->frame_.texts_2d.push_back(std::move(rec));
     return AE_V3_OK;
@@ -144,7 +173,9 @@ int emitLayoutToV3Recorder(const UiTree& tree,
         }
         if (!src) continue;
 
-        if (((src->bg_rgba8 & 0xFFu) != 0u) || (src->border_width > 0.0f && (src->border_rgba8 & 0xFFu) != 0u)) {
+        const uint32_t effBorderRgba8 = src->is_focused ? src->focus_ring_rgba8 : src->border_rgba8;
+        const float    effBorderPx    = src->is_focused ? src->focus_ring_width : src->border_width;
+        if ((rgba8_a(src->bg_rgba8) != 0u) || (effBorderPx > 0.0f && rgba8_a(effBorderRgba8) != 0u)) {
             AeFrame2DRectV3 r{};
             r.elem_id          = nr.node_id;
             r.focus_id         = src->focusable ? nr.node_id : 0u;
@@ -155,8 +186,8 @@ int emitLayoutToV3Recorder(const UiTree& tree,
             r.w                = nr.rect_px.w;
             r.h                = nr.rect_px.h;
             r.fill_rgba8       = src->bg_rgba8;
-            r.border_rgba8     = src->is_focused ? src->focus_ring_rgba8 : src->border_rgba8;
-            r.border_px        = src->is_focused ? src->focus_ring_width : src->border_width;
+            r.border_rgba8     = effBorderRgba8;
+            r.border_px        = effBorderPx;
             r.corner_radius_px = src->corner_radius;
             const int rc = rec->push_2d_rect(recCtx, &r);
             if (rc != AE_V3_OK) return rc;

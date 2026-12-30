@@ -7,6 +7,7 @@
 #include "ae/abi.h"
 #include "ae/abi_v2.h"
 #include "ae/abi_v3.h"
+#include "ae/core/det_math.hpp"
 #include "ae/core/hash.hpp"
 #include "ae/diff.hpp"
 #include "ae/fd_io.hpp"
@@ -60,9 +61,15 @@
 #include "ae/ui/utf8.hpp"
 #endif
 
+#include "ae/rig_pose_v1.h"
+
 #if defined(AE_CLI_HAS_GFX_INSPECT)
 #include "ae/gfx/inspect_causal.hpp"
 #include "ae/gfx/t1_renderer.hpp"
+#include "ae/verify/scene_manifest_gfx.hpp"
+#elif defined(AE_CLI_HAS_METAL_GFX)
+#include "ae/gfx/inspect_causal.hpp"
+#include "ae/gfx/t1_metal.hpp"
 #include "ae/verify/scene_manifest_gfx.hpp"
 #endif
 
@@ -89,7 +96,7 @@ Usage:
   reify build --project <dir> [--sdk <prefix>] [--build-dir <dir>] [--config <Release|Debug>] [--jobs <n>]
   reify play --game <plugin.so> [--record <tape.aei3>] [--replay <tape.aei3>]
              [--resume-save <save.lss2>] [--save-out <save.lss2>]
-             [--headless-window] [--assets <scene_manifest.json>] [--tier <T1|T2|T3>]
+             [--headless-window] [--relative-mouse] [--assets <scene_manifest.json>] [--tier <T1|T2|T3>]
              [--inject-key '<tick>:<key>[:<action>]']...
              [--inject-mouse '<tick>:<x>,<y>,<button>[,down|up|click|move]']...
              [--inject-cmd '<tick>:<action>[:<hex_or_int_payload>]']...
@@ -97,7 +104,7 @@ Usage:
              [--config <file>] [--data-pack <file>] [--out <dir>] [--width <w>] [--height <h>] [--late-ms <ms>]
              [--shader-dir <dir>] [--font <ttf>] [--max-instances <n>] [--validate] [--no-gpu]
   reify plan --spec <game.spec.json> [--prev-hashes <file.json>]
-  reify run --game <plugin.so> --mode bot|replay|pipe --seed <u64> --ticks <n>
+  reify run --game <plugin.so> [--mode bot|replay|pipe] [--resume-save <save.lss2>] --seed <u64> --ticks <n>
             [--config <file>] [--data-pack <file>] [--speed <num/den>]
             [--sandbox] [--timeout-ms <ms>] [--mem-limit-mb <mb>]
             [--record <tape.aei3|aei1>] [--input <tape.aei3|aei1>] [--out <dir>]
@@ -588,16 +595,483 @@ Json obsV3ToJson(const AeStepSummaryV3& sum, const AeHudSlot* hud, uint32_t hc) 
     return j;
 }
 
+#if defined(AE_CLI_HAS_RUNTIME)
+using DynamicMeshV1Fn = int (*)(const void* state_buf,
+                                uint32_t* out_mesh_id,
+                                uint64_t* out_version_hash,
+                                const void** out_verts_64b,
+                                uint32_t* out_vert_count,
+                                const uint32_t** out_indices,
+                                uint32_t* out_index_count);
+
+bool resolveSaveWalTickMode(const ae::session::SaveV3& sv,
+                            const ae::session::TapeV3& tp,
+                            ae::session::WalTickMode& outMode,
+                            std::string& outErrCode,
+                            std::string& outErrMsg) {
+    const uint64_t baseTick = sv.tick;
+    const uint32_t tapeBase = tp.header._pad0;
+    if (tapeBase != 0u) {
+        if (baseTick != static_cast<uint64_t>(tapeBase)) {
+            outErrCode = "TAPE_BASE_TICK_MISMATCH";
+            outErrMsg  = "Tape was recorded from base_tick=" + std::to_string(tapeBase) +
+                         " but resume save is at tick=" + std::to_string(baseTick);
+            return false;
+        }
+        outMode = ae::session::WalTickMode::Relative;
+        return true;
+    }
+    if (baseTick == 0ULL) {
+        outMode = ae::session::WalTickMode::Absolute;
+        return true;
+    }
+    bool anyBeforeBase    = false;
+    bool anyAtOrAfterBase = false;
+    for (const auto& ev : tp.events) {
+        if (ev.tick < baseTick) anyBeforeBase = true;
+        else anyAtOrAfterBase = true;
+    }
+    if (!anyBeforeBase && anyAtOrAfterBase && static_cast<uint64_t>(tp.header.tick_count) >= baseTick) {
+        outMode = ae::session::WalTickMode::Absolute;
+        return true;
+    }
+    outErrCode = "TAPE_BASE_TICK_MISMATCH";
+    outErrMsg  = "Tape has base_tick=0 (tick_count=" + std::to_string(tp.header.tick_count) +
+                 ") which does not match resume save tick=" + std::to_string(baseTick);
+    return false;
+}
+
+void writeSaveV3Atomic(const ae::session::SaveV3& sv, const std::string& dstPath) {
+    const fs::path dst(dstPath);
+    if (dst.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const fs::path tmp = dst.parent_path() /
+        (dst.filename().string() + ".tmp." + std::to_string(stamp));
+    try {
+        sv.write(tmp.string());
+        std::error_code ec;
+        fs::rename(tmp, dst, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmp, rmEc);
+            throw std::runtime_error("SAVE_OUT_ATOMIC_RENAME_FAILED: " + dstPath + ": " + ec.message());
+        }
+    } catch (...) {
+        std::error_code rmEc;
+        fs::remove(tmp, rmEc);
+        throw;
+    }
+}
+
+void updateAudioListenerFromCamera(const AeFrameCameraV3& cam, ae::audio::TickAudioPipeline& pipe) {
+    const float fx = cam.target[0] - cam.position[0];
+    const float fy = cam.target[1] - cam.position[1];
+    const float fz = cam.target[2] - cam.position[2];
+    const float flen = ae::core::det_sqrt(fx * fx + fy * fy + fz * fz);
+    ae::audio::Vec3 fwd{0.0f, 0.0f, -1.0f};
+    if (flen > 1e-5f) {
+        fwd = {fx / flen, fy / flen, fz / flen};
+    }
+    float ux = cam.up[0], uy = cam.up[1], uz = cam.up[2];
+    const float ulen = ae::core::det_sqrt(ux * ux + uy * uy + uz * uz);
+    if (ulen > 1e-5f) {
+        ux /= ulen; uy /= ulen; uz /= ulen;
+    } else {
+        ux = 0.0f; uy = 1.0f; uz = 0.0f;
+    }
+    const float rx = fwd.y * uz - fwd.z * uy;
+    const float ry = fwd.z * ux - fwd.x * uz;
+    const float rz = fwd.x * uy - fwd.y * ux;
+    const float rlen = ae::core::det_sqrt(rx * rx + ry * ry + rz * rz);
+    ae::audio::Vec3 right{1.0f, 0.0f, 0.0f};
+    if (rlen > 1e-5f) {
+        right = {rx / rlen, ry / rlen, rz / rlen};
+    }
+    ae::audio::ListenerState ls{};
+    ls.pos   = {cam.position[0], cam.position[1], cam.position[2]};
+    ls.fwd   = fwd;
+    ls.right = right;
+    pipe.mixer().setListener(ls);
+}
+
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
+// Zero-file procedural 5x7 ASCII SDF font atlas (printable 0x20..0x7E + 0xFFFD tofu).
+// Deterministic pure C++23 with zero external font files and zero libm calls.
+struct BuiltinAsciiSdfAtlas {
+    static constexpr uint32_t kCols     = 16u;
+    static constexpr uint32_t kRows     = 8u;
+    static constexpr uint32_t kCellSize = 32u;
+    static constexpr uint32_t kWidth    = kCols * kCellSize; // 512
+    static constexpr uint32_t kHeight   = kRows * kCellSize; // 256
+    static constexpr float    kSdfRange = 3.0f;
+
+    std::vector<uint8_t> rgb8;
+
+    static const uint8_t* glyphRows5x7(uint32_t idx) noexcept {
+        // 96 glyphs: indices 0..94 map ASCII 0x20..0x7E; index 95 is hollow tofu box.
+        // Each byte stores 5 horizontal bits in bits [4..0] (bit 4 = leftmost column).
+        static constexpr uint8_t kFont[96][7] = {
+            {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' ' 0x20
+            {0x04,0x04,0x04,0x04,0x04,0x00,0x04}, // '!'
+            {0x0A,0x0A,0x0A,0x00,0x00,0x00,0x00}, // '"'
+            {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A}, // '#'
+            {0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04}, // '$'
+            {0x18,0x19,0x02,0x04,0x08,0x13,0x03}, // '%'
+            {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}, // '&'
+            {0x04,0x04,0x08,0x00,0x00,0x00,0x00}, // '''
+            {0x02,0x04,0x08,0x08,0x08,0x04,0x02}, // '('
+            {0x08,0x04,0x02,0x02,0x02,0x04,0x08}, // ')'
+            {0x00,0x04,0x15,0x0E,0x15,0x04,0x00}, // '*'
+            {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}, // '+'
+            {0x00,0x00,0x00,0x00,0x00,0x04,0x08}, // ','
+            {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}, // '-'
+            {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}, // '.'
+            {0x01,0x01,0x02,0x04,0x08,0x10,0x10}, // '/'
+            {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // '0' 0x30
+            {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // '1'
+            {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, // '2'
+            {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, // '3'
+            {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // '4'
+            {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // '5'
+            {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // '6'
+            {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // '7'
+            {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // '8'
+            {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // '9'
+            {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}, // ':'
+            {0x00,0x0C,0x0C,0x00,0x0C,0x04,0x08}, // ';'
+            {0x02,0x04,0x08,0x10,0x08,0x04,0x02}, // '<'
+            {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}, // '='
+            {0x08,0x04,0x02,0x01,0x02,0x04,0x08}, // '>'
+            {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}, // '?'
+            {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E}, // '@' 0x40
+            {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // 'A'
+            {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // 'B'
+            {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // 'C'
+            {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, // 'D'
+            {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // 'E'
+            {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // 'F'
+            {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // 'G'
+            {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // 'H'
+            {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // 'I'
+            {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}, // 'J'
+            {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // 'K'
+            {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // 'L'
+            {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // 'M'
+            {0x11,0x11,0x19,0x15,0x13,0x11,0x11}, // 'N'
+            {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // 'O'
+            {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // 'P' 0x50
+            {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // 'Q'
+            {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // 'R'
+            {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // 'S'
+            {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // 'T'
+            {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // 'U'
+            {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // 'V'
+            {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // 'W'
+            {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // 'X'
+            {0x11,0x11,0x11,0x0A,0x04,0x04,0x04}, // 'Y'
+            {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // 'Z'
+            {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}, // '['
+            {0x10,0x10,0x08,0x04,0x02,0x01,0x01}, // '\'
+            {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}, // ']'
+            {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}, // '^'
+            {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}, // '_'
+            {0x08,0x04,0x02,0x00,0x00,0x00,0x00}, // '`' 0x60
+            {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}, // 'a'
+            {0x10,0x10,0x16,0x19,0x11,0x11,0x1E}, // 'b'
+            {0x00,0x00,0x0E,0x10,0x10,0x11,0x0E}, // 'c'
+            {0x01,0x01,0x0D,0x13,0x11,0x11,0x0F}, // 'd'
+            {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E}, // 'e'
+            {0x06,0x09,0x08,0x1C,0x08,0x08,0x08}, // 'f'
+            {0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E}, // 'g'
+            {0x10,0x10,0x16,0x19,0x11,0x11,0x11}, // 'h'
+            {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E}, // 'i'
+            {0x02,0x00,0x06,0x02,0x02,0x12,0x0C}, // 'j'
+            {0x10,0x10,0x12,0x14,0x18,0x14,0x12}, // 'k'
+            {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E}, // 'l'
+            {0x00,0x00,0x1A,0x15,0x15,0x15,0x15}, // 'm'
+            {0x00,0x00,0x16,0x19,0x11,0x11,0x11}, // 'n'
+            {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E}, // 'o'
+            {0x00,0x00,0x1E,0x11,0x1E,0x10,0x10}, // 'p' 0x70
+            {0x00,0x00,0x0F,0x11,0x0F,0x01,0x01}, // 'q'
+            {0x00,0x00,0x16,0x19,0x10,0x10,0x10}, // 'r'
+            {0x00,0x00,0x0E,0x10,0x0E,0x01,0x1E}, // 's'
+            {0x08,0x08,0x1C,0x08,0x08,0x09,0x06}, // 't'
+            {0x00,0x00,0x11,0x11,0x11,0x13,0x0D}, // 'u'
+            {0x00,0x00,0x11,0x11,0x11,0x0A,0x04}, // 'v'
+            {0x00,0x00,0x11,0x11,0x15,0x15,0x0A}, // 'w'
+            {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11}, // 'x'
+            {0x00,0x00,0x11,0x11,0x0F,0x01,0x0E}, // 'y'
+            {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F}, // 'z'
+            {0x02,0x04,0x04,0x08,0x04,0x04,0x02}, // '{'
+            {0x04,0x04,0x04,0x04,0x04,0x04,0x04}, // '|'
+            {0x08,0x04,0x04,0x02,0x04,0x04,0x08}, // '}'
+            {0x00,0x08,0x15,0x02,0x00,0x00,0x00}, // '~'
+            {0x1F,0x11,0x11,0x15,0x11,0x11,0x1F}  // tofu (non-ASCII fallback)
+        };
+        return kFont[(idx < 96u) ? idx : 95u];
+    }
+
+    void build() {
+        rgb8.assign(static_cast<size_t>(kWidth) * kHeight * 3u, 0u);
+        constexpr float kOffX = 6.0f;
+        constexpr float kOffY = 2.0f;
+        constexpr float kScale = 4.0f; // 5*4 = 20px wide, 7*4 = 28px tall inside 32x32 cell
+        for (uint32_t g = 0u; g < 96u; ++g) {
+            const uint8_t* rows = glyphRows5x7(g);
+            const uint32_t cellX = (g % kCols) * kCellSize;
+            const uint32_t cellY = (g / kCols) * kCellSize;
+            for (uint32_t py = 0u; py < kCellSize; ++py) {
+                const float fy = static_cast<float>(py) + 0.5f;
+                for (uint32_t px = 0u; px < kCellSize; ++px) {
+                    const float fx = static_cast<float>(px) + 0.5f;
+                    // Check if (fx, fy) is inside a lit 4x4 bitmap pixel
+                    const int bx = static_cast<int>((fx - kOffX) / kScale);
+                    const int by = static_cast<int>((fy - kOffY) / kScale);
+                    const bool inside = (fx >= kOffX && fx < kOffX + 5.0f * kScale &&
+                                         fy >= kOffY && fy < kOffY + 7.0f * kScale &&
+                                         bx >= 0 && bx < 5 && by >= 0 && by < 7 &&
+                                         ((rows[by] >> (4 - bx)) & 1u) != 0u);
+                    float bestSq = 1e6f;
+                    if (inside) {
+                        // Distance to nearest unlit cell (including 1-cell border outside 5x7)
+                        for (int gy = -1; gy <= 7; ++gy) {
+                            for (int gx = -1; gx <= 5; ++gx) {
+                                const bool lit = (gx >= 0 && gx < 5 && gy >= 0 && gy < 7 &&
+                                                  ((rows[gy] >> (4 - gx)) & 1u) != 0u);
+                                if (lit) continue;
+                                const float x0 = kOffX + static_cast<float>(gx) * kScale;
+                                const float y0 = kOffY + static_cast<float>(gy) * kScale;
+                                const float cx = std::clamp(fx, x0, x0 + kScale);
+                                const float cy = std::clamp(fy, y0, y0 + kScale);
+                                const float dx = fx - cx;
+                                const float dy = fy - cy;
+                                const float d2 = dx * dx + dy * dy;
+                                if (d2 < bestSq) bestSq = d2;
+                            }
+                        }
+                    } else {
+                        // Distance to nearest lit cell
+                        for (int gy = 0; gy < 7; ++gy) {
+                            if (rows[gy] == 0u) continue;
+                            const float y0 = kOffY + static_cast<float>(gy) * kScale;
+                            const float cy = std::clamp(fy, y0, y0 + kScale);
+                            const float dy = fy - cy;
+                            for (int gx = 0; gx < 5; ++gx) {
+                                if (((rows[gy] >> (4 - gx)) & 1u) == 0u) continue;
+                                const float x0 = kOffX + static_cast<float>(gx) * kScale;
+                                const float cx = std::clamp(fx, x0, x0 + kScale);
+                                const float dx = fx - cx;
+                                const float d2 = dx * dx + dy * dy;
+                                if (d2 < bestSq) bestSq = d2;
+                            }
+                        }
+                    }
+                    const float dist = (bestSq < 1e5f) ? ae::core::det_sqrt(bestSq) : kSdfRange;
+                    const float sd   = inside ? dist : -dist;
+                    const float norm = std::clamp(0.5f + sd / (2.0f * kSdfRange), 0.0f, 1.0f);
+                    const uint8_t q  = static_cast<uint8_t>(std::clamp(static_cast<int>(norm * 255.0f + 0.5f), 0, 255));
+                    const size_t off = (static_cast<size_t>(cellY + py) * kWidth + (cellX + px)) * 3u;
+                    rgb8[off + 0u] = q;
+                    rgb8[off + 1u] = q;
+                    rgb8[off + 2u] = q;
+                }
+            }
+        }
+    }
+};
+
+void appendBuiltinAsciiTextQuadsWithBg(const BuiltinAsciiSdfAtlas&,
+                                       uint32_t renderW, uint32_t renderH,
+                                       const AeFrame2DTextV3& desc, const char* utf8,
+                                       std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+    if (!utf8 || desc.text_byte_len == 0u) return;
+    const auto cps = ae::ui::utf8_decode_all(std::string_view(utf8, desc.text_byte_len));
+    if (cps.empty()) return;
+
+    const float fontPx   = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
+    const float cellW    = fontPx * (static_cast<float>(BuiltinAsciiSdfAtlas::kCellSize) / 28.0f);
+    const float cellH    = cellW;
+    const float advanceX = fontPx * 0.62f;
+    const float padLeft  = fontPx * (6.0f / 28.0f);
+    const float padTop   = fontPx * (2.0f / 28.0f);
+
+    float penX = desc.x;
+    float penY = desc.y;
+    float maxX = desc.x;
+    float maxY = desc.y + fontPx * 1.15f;
+    for (uint32_t cp : cps) {
+        if (cp == '\n') {
+            penX = desc.x;
+            penY += fontPx * 1.25f;
+            if (penY + fontPx * 1.15f > maxY) maxY = penY + fontPx * 1.15f;
+            continue;
+        }
+        penX += advanceX;
+        if (penX > maxX) maxX = penX;
+    }
+
+    if ((desc.bg_rgba8 >> 24u) != 0u) {
+        const float padX = 4.0f;
+        const float padY = 2.0f;
+        const float bx = std::max(0.0f, desc.x - padX);
+        const float by = std::max(0.0f, desc.y - padY);
+        const float ex = std::min(static_cast<float>(renderW), maxX + padX);
+        const float ey = std::min(static_cast<float>(renderH), maxY + padY);
+        if (ex > bx && ey > by) {
+            ae::gfx::T1UiDrawCmdGpu bg{};
+            bg.kind         = ae::gfx::T1_UI_CMD_RECT;
+            bg.flags        = 0u;
+            bg.texture_id   = 0u;
+            bg.color_rgba8  = desc.bg_rgba8;
+            bg.rect[0]      = bx;
+            bg.rect[1]      = by;
+            bg.rect[2]      = ex - bx;
+            bg.rect[3]      = ey - by;
+            bg.clip_rect[0] = 0.0f;
+            bg.clip_rect[1] = 0.0f;
+            bg.clip_rect[2] = static_cast<float>(renderW);
+            bg.clip_rect[3] = static_cast<float>(renderH);
+            outCmds.push_back(bg);
+        }
+    }
+
+    penX = desc.x;
+    penY = desc.y;
+    const float invW = 1.0f / static_cast<float>(BuiltinAsciiSdfAtlas::kWidth);
+    const float invH = 1.0f / static_cast<float>(BuiltinAsciiSdfAtlas::kHeight);
+    for (uint32_t cp : cps) {
+        if (cp == '\n') {
+            penX = desc.x;
+            penY += fontPx * 1.25f;
+            continue;
+        }
+        if (cp == ' ' || cp == '\t') {
+            penX += advanceX;
+            continue;
+        }
+        const uint32_t gIdx = (cp >= 0x20u && cp <= 0x7Eu) ? (cp - 0x20u) : 95u;
+        const uint32_t cx   = (gIdx % BuiltinAsciiSdfAtlas::kCols) * BuiltinAsciiSdfAtlas::kCellSize;
+        const uint32_t cy   = (gIdx / BuiltinAsciiSdfAtlas::kCols) * BuiltinAsciiSdfAtlas::kCellSize;
+        ae::gfx::T1UiDrawCmdGpu gc{};
+        gc.kind         = ae::gfx::T1_UI_CMD_TEXT_GLYPH;
+        gc.flags        = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
+        gc.texture_id   = 0u;
+        gc.color_rgba8  = desc.color_rgba8;
+        gc.rect[0]      = penX - padLeft;
+        gc.rect[1]      = penY - padTop;
+        gc.rect[2]      = cellW;
+        gc.rect[3]      = cellH;
+        gc.clip_rect[0] = 0.0f;
+        gc.clip_rect[1] = 0.0f;
+        gc.clip_rect[2] = static_cast<float>(renderW);
+        gc.clip_rect[3] = static_cast<float>(renderH);
+        gc.uv_rect[0]   = static_cast<float>(cx) * invW;
+        gc.uv_rect[1]   = static_cast<float>(cy) * invH;
+        gc.uv_rect[2]   = static_cast<float>(BuiltinAsciiSdfAtlas::kCellSize) * invW;
+        gc.uv_rect[3]   = static_cast<float>(BuiltinAsciiSdfAtlas::kCellSize) * invH;
+        gc.sdf_px_range = BuiltinAsciiSdfAtlas::kSdfRange;
+        gc.extra[0]     = static_cast<float>(BuiltinAsciiSdfAtlas::kWidth);
+        gc.extra[1]     = static_cast<float>(BuiltinAsciiSdfAtlas::kHeight);
+        outCmds.push_back(gc);
+        penX += advanceX;
+    }
+}
+
+void appendTextQuadsWithBg(const ae::ui::FontAtlas& uiAtlas,
+                           uint32_t renderW, uint32_t renderH,
+                           const AeFrame2DTextV3& desc, const char* utf8,
+                           std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+    ae::ui::AeUiDrawList dl;
+    dl.clear(renderW, renderH, 1.0f);
+    const ae::ui::AeUiRect clip{0.0f, 0.0f,
+        static_cast<float>(renderW), static_cast<float>(renderH)};
+    const float fontPx = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
+    dl.push_2d_text_utf8(uiAtlas, desc.elem_id, 10,
+                         desc.x, desc.y + fontPx, fontPx, clip, desc.color_rgba8,
+                         std::string_view(utf8 ? utf8 : "", desc.text_byte_len));
+    if ((desc.bg_rgba8 >> 24u) != 0u) {
+        float minX = desc.x;
+        float minY = desc.y;
+        float maxX = desc.x + ((desc.max_w > 0.0f) ? desc.max_w : fontPx);
+        float maxY = desc.y + ((desc.max_h > 0.0f) ? desc.max_h : (fontPx * 1.25f));
+        if (!dl.commands.empty()) {
+            minX = dl.commands[0].rect.x;
+            minY = dl.commands[0].rect.y;
+            maxX = dl.commands[0].rect.x + dl.commands[0].rect.w;
+            maxY = dl.commands[0].rect.y + dl.commands[0].rect.h;
+            for (size_t gi = 1u; gi < dl.commands.size(); ++gi) {
+                const auto& r = dl.commands[gi].rect;
+                if (r.x < minX) minX = r.x;
+                if (r.y < minY) minY = r.y;
+                if (r.x + r.w > maxX) maxX = r.x + r.w;
+                if (r.y + r.h > maxY) maxY = r.y + r.h;
+            }
+            if (desc.x < minX) minX = desc.x;
+            if (desc.y < minY) minY = desc.y;
+            if (desc.y + fontPx * 1.15f > maxY) maxY = desc.y + fontPx * 1.15f;
+        }
+        const float padX = 4.0f;
+        const float padY = 2.0f;
+        const float bx = std::max(0.0f, minX - padX);
+        const float by = std::max(0.0f, minY - padY);
+        const float ex = std::min(static_cast<float>(renderW), maxX + padX);
+        const float ey = std::min(static_cast<float>(renderH), maxY + padY);
+        if (ex > bx && ey > by) {
+            ae::gfx::T1UiDrawCmdGpu bg{};
+            bg.kind         = ae::gfx::T1_UI_CMD_RECT;
+            bg.flags        = 0u;
+            bg.texture_id   = 0u;
+            bg.color_rgba8  = desc.bg_rgba8;
+            bg.rect[0]      = bx;
+            bg.rect[1]      = by;
+            bg.rect[2]      = ex - bx;
+            bg.rect[3]      = ey - by;
+            bg.clip_rect[0] = 0.0f;
+            bg.clip_rect[1] = 0.0f;
+            bg.clip_rect[2] = static_cast<float>(renderW);
+            bg.clip_rect[3] = static_cast<float>(renderH);
+            outCmds.push_back(bg);
+        }
+    }
+    for (const auto& c : dl.commands) {
+        ae::gfx::T1UiDrawCmdGpu gc{};
+        gc.kind         = c.kind;
+        gc.flags        = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
+        gc.texture_id   = 0u;
+        gc.color_rgba8  = c.color_rgba8;
+        gc.rect[0]      = c.rect.x; gc.rect[1] = c.rect.y;
+        gc.rect[2]      = c.rect.w; gc.rect[3] = c.rect.h;
+        gc.clip_rect[0] = c.clip_rect.x; gc.clip_rect[1] = c.clip_rect.y;
+        gc.clip_rect[2] = c.clip_rect.w; gc.clip_rect[3] = c.clip_rect.h;
+        gc.uv_rect[0]   = c.uv_rect.x; gc.uv_rect[1] = c.uv_rect.y;
+        gc.uv_rect[2]   = c.uv_rect.w; gc.uv_rect[3] = c.uv_rect.h;
+        gc.sdf_px_range = c.sdf_px_range;
+        gc.extra[0]     = static_cast<float>(uiAtlas.width());
+        gc.extra[1]     = static_cast<float>(uiAtlas.height());
+        outCmds.push_back(gc);
+    }
+}
+#endif
+#endif
+
 int cmdRun(const ArgMap& args) {
     args.validateAllowed(
-        {"--game", "--mode", "--seed", "--ticks", "--out", "--record", "--input",
+        {"--game", "--mode", "--resume-save", "--seed", "--ticks", "--out", "--record", "--input",
          "--config", "--data-pack", "--speed",
          "--pipe-format", "--render-tick", "--write-wav", "--write-prewrite",
          "--timeout-ms", "--mem-limit-mb"},
         {"--sandbox"}
     );
     std::string game_so = args.req("--game");
-    std::string mode = args.req("--mode");
+    std::string resume_save_path = args.get("--resume-save");
+    std::string input_path = args.get("--input");
+    std::string mode = args.has("--mode")
+        ? args.req("--mode")
+        : ((!resume_save_path.empty() && !input_path.empty()) ? std::string("replay") : args.req("--mode"));
     if (mode == "live") {
         throw std::runtime_error(
             "--mode live was removed in ABI v3 (deceptive label); use --mode bot for bot_policy, --mode replay, or --mode pipe");
@@ -608,7 +1082,6 @@ int cmdRun(const ArgMap& args) {
     uint32_t ticks = args.getU32("--ticks", 180u);
     std::string out_dir = args.get("--out");
     std::string record_path = args.get("--record");
-    std::string input_path = args.get("--input");
     std::string config_path = args.get("--config");
     std::string data_pack_path = args.get("--data-pack");
     std::string speed_str = args.get("--speed", "1/1");
@@ -688,6 +1161,70 @@ int cmdRun(const ArgMap& args) {
     if (!config_path.empty()) cfg_bytes = readRegularFileOnce(config_path, false).bytes;
     if (!data_pack_path.empty()) dp_bytes = readRegularFileOnce(data_pack_path, false).bytes;
     AeHostSpeedV3 host_speed = parseSpeedArg(speed_str);
+
+    if (!resume_save_path.empty()) {
+#if !defined(AE_CLI_HAS_RUNTIME)
+        throw std::runtime_error("RUNTIME_MODULES_NOT_LINKED: --resume-save requires ae_session runtime");
+#else
+        if (input_path.empty()) {
+            throw std::runtime_error("INVALID_ARG: reify run --resume-save requires --input <tape.aei3>");
+        }
+        auto sPlugin = ae::session::PluginV3::load(game_so);
+        ae::session::WalTickMode resolvedMode = ae::session::WalTickMode::Auto;
+        bool parsedBoth = false;
+        ae::session::SaveV3 sv;
+        ae::session::TapeV3 tp;
+        try {
+            sv = ae::session::SaveV3::read(resume_save_path);
+            tp = ae::session::TapeV3::read(input_path);
+            parsedBoth = true;
+        } catch (...) {
+            // Defer tampered/corrupt save or tape diagnostics to replaySaveWithWalFilesV3.
+        }
+        if (parsedBoth) {
+            std::string mErrCode, mErrMsg;
+            if (!resolveSaveWalTickMode(sv, tp, resolvedMode, mErrCode, mErrMsg)) {
+                throw std::runtime_error(mErrCode + ": " + mErrMsg);
+            }
+        }
+        ae::session::SaveWalReplayOptions walOpts{};
+        walOpts.tick_mode = resolvedMode;
+        const auto wres = ae::session::replaySaveWithWalFilesV3(
+            sPlugin, resume_save_path, input_path, cfg_bytes, dp_bytes, walOpts, nullptr);
+        if (!wres.ok) {
+            throw std::runtime_error((wres.error_code.empty() ? "WAL_REPLAY_FAILED" : wres.error_code) +
+                                     ": " + wres.message);
+        }
+        Json rep = Json::object();
+        rep["protocol"]               = "ae-run/v3";
+        rep["mode"]                   = "save_wal_replay";
+        rep["input_source"]           = "save_plus_wal_tape";
+        rep["visual_quality"]         = "not_measured";
+        rep["game_id"]                = sPlugin->gameId();
+        rep["resume_save_path"]       = resume_save_path;
+        rep["input_path"]             = input_path;
+        rep["base_tick"]              = static_cast<int64_t>(wres.base_tick);
+        rep["replayed_ticks"]         = static_cast<int64_t>(wres.replayed_ticks);
+        rep["ticks_advanced"]         = static_cast<int64_t>(wres.replayed_ticks);
+        rep["ticks"]                  = static_cast<int64_t>(wres.replayed_ticks);
+        rep["final_tick"]             = static_cast<int64_t>(wres.final_tick);
+        rep["paused"]                 = wres.paused;
+        rep["final_state_hash_64"]    = hexU64(wres.final_state_hash);
+        rep["state_chain_sha256"]     = wres.state_chain_sha256;
+        rep["command_results_sha256"] = wres.command_results_sha256;
+        rep["audio_chain_sha256"]     = wres.audio_events_sha256;
+        rep["audio_events_sha256"]    = wres.audio_events_sha256;
+        rep["reference_pcm_sha256"]   = wres.reference_pcm_sha256;
+        rep["command_accepted"]       = static_cast<int64_t>(wres.accepted_commands);
+        rep["command_rejected"]       = static_cast<int64_t>(wres.rejected_commands);
+        if (!out_dir.empty()) {
+            fs::create_directories(out_dir);
+            writeTextFileChecked(fs::path(out_dir) / "replay_report.json", rep.dump(2) + "\n");
+        }
+        std::cout << rep.dump(2) << "\n";
+        return 0;
+#endif
+    }
 
     InputTapeV3Data replay_tape;
     if (mode == "replay") {
@@ -949,6 +1486,7 @@ int cmdRun(const ArgMap& args) {
     uint64_t contact_without_sound = 0;
     uint32_t hud_overlaps_total = 0;
     uint32_t hud_oob_total = 0;
+    uint64_t hud_active_sample_count = 0;
     double hud_min_contrast = 21.0;
     uint64_t l3_mask_acc = 0;
 
@@ -1048,8 +1586,11 @@ int cmdRun(const ArgMap& args) {
             HudInspectResult hr = inspectHudSlots(hud_insp, hc);
             hud_overlaps_total += hr.overlap_pairs;
             hud_oob_total += hr.out_of_safe_area;
-            if (hr.active_slots > 0 && hr.min_wcag_contrast < hud_min_contrast) {
-                hud_min_contrast = hr.min_wcag_contrast;
+            if (hr.active_slots > 0u) {
+                hud_active_sample_count += hr.active_slots;
+                if (hr.min_wcag_contrast < hud_min_contrast) {
+                    hud_min_contrast = hr.min_wcag_contrast;
+                }
             }
 
             if (collect_audio && !step.audio_pcm.empty()) {
@@ -1188,8 +1729,11 @@ int cmdRun(const ArgMap& args) {
             HudInspectResult hr = inspectHudSlots(hud_insp, hc);
             hud_overlaps_total += hr.overlap_pairs;
             hud_oob_total += hr.out_of_safe_area;
-            if (hr.active_slots > 0 && hr.min_wcag_contrast < hud_min_contrast) {
-                hud_min_contrast = hr.min_wcag_contrast;
+            if (hr.active_slots > 0u) {
+                hud_active_sample_count += hr.active_slots;
+                if (hr.min_wcag_contrast < hud_min_contrast) {
+                    hud_min_contrast = hr.min_wcag_contrast;
+                }
             }
 
             if (collect_audio) {
@@ -1282,7 +1826,8 @@ int cmdRun(const ArgMap& args) {
     rep["contact_without_sound"] = static_cast<int64_t>(contact_without_sound);
     rep["hud_overlap_pairs"] = static_cast<int64_t>(hud_overlaps_total);
     rep["hud_out_of_safe_area"] = static_cast<int64_t>(hud_oob_total);
-    rep["hud_min_wcag_contrast"] = hud_min_contrast;
+    rep["hud_active_sample_count"] = static_cast<int64_t>(hud_active_sample_count);
+    rep["hud_min_wcag_contrast"] = (hud_active_sample_count > 0u) ? hud_min_contrast : 0.0;
     rep["l3_event_mask"] = hexU64(l3_mask_acc);
     rep["final_state_hash_64"] = hexU64(final_state_hash);
     rep["state_chain_sha256"] = state_chain_hex;
@@ -1570,7 +2115,9 @@ std::string resolveGfxShaderSpvDir(const std::string& explicitDir, const std::st
     }
     return explicitDir;
 }
+#endif
 
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
 void buildUnitCubeReifyMesh(std::vector<ae::gfx::ReifyVertex>& verts, std::vector<uint32_t>& idx) {
     verts.clear();
     idx.clear();
@@ -1650,6 +2197,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
         vopts.entity_id      = static_cast<uint32_t>(args.getU64("--entity", 0ULL));
         vopts.max_instances  = static_cast<uint32_t>(args.getU64("--max-instances", 2048ULL));
         vopts.validate       = args.has("--validate");
+        vopts.no_gpu         = args.has("--no-gpu");
         if (args.has("--ticks")) {
             ae::verify::parseVisionTicksRange(args.get("--ticks"), vopts.ticks_start, vopts.ticks_end);
             vopts.has_ticks_range = true;
@@ -2074,15 +2622,75 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
             rep["asset_binding"] = "FALLBACK_UNIT_CUBE";
         }
 
+        // Always probe canonical frame submission on CPU (even on --no-gpu or CPU-only builds)
+        // so unobserved GPU fallback NEVER emits misleading zero submission counts.
+        struct CpuInspectProbe {
+            uint64_t instances_3d = 0u;
+            uint64_t lights_3d    = 0u;
+            uint64_t rects_2d     = 0u;
+            uint64_t texts_2d     = 0u;
+            uint64_t audio_events = 0u;
+            std::vector<std::string> texts;
+            static int cbCam(void*, const AeFrameCameraV3*) { return AE_V3_OK; }
+            static int cbInst(void* c, const AeFrameInstance3DV3*) {
+                ++static_cast<CpuInspectProbe*>(c)->instances_3d; return AE_V3_OK;
+            }
+            static int cbLight(void* c, const AeFrameLightV3*) {
+                ++static_cast<CpuInspectProbe*>(c)->lights_3d; return AE_V3_OK;
+            }
+            static int cbRect(void* c, const AeFrame2DRectV3*) {
+                ++static_cast<CpuInspectProbe*>(c)->rects_2d; return AE_V3_OK;
+            }
+            static int cbImg(void* c, const AeFrame2DImageV3*) {
+                ++static_cast<CpuInspectProbe*>(c)->rects_2d; return AE_V3_OK;
+            }
+            static int cbText(void* c, const AeFrame2DTextV3* d, const char* u) {
+                auto* p = static_cast<CpuInspectProbe*>(c);
+                ++p->texts_2d;
+                if (u && d && d->text_byte_len > 0u) p->texts.emplace_back(u, d->text_byte_len);
+                return AE_V3_OK;
+            }
+            static int cbAudio(void* c, const AeAudioEventV3*) {
+                ++static_cast<CpuInspectProbe*>(c)->audio_events; return AE_V3_OK;
+            }
+        } cpuProbe{};
+        std::string submittedDrawHash;
+        if (api->build_frame) {
+            AeFrameRecorderV3 cntTbl{};
+            cntTbl.recorder_version = AE_ABI_VERSION_3;
+            cntTbl.struct_size      = sizeof(AeFrameRecorderV3);
+            cntTbl.layout_hash      = ae_abi_v3_compute_layout_hash();
+            cntTbl.set_camera       = &CpuInspectProbe::cbCam;
+            cntTbl.push_instance_3d = &CpuInspectProbe::cbInst;
+            cntTbl.push_light       = &CpuInspectProbe::cbLight;
+            cntTbl.push_2d_rect     = &CpuInspectProbe::cbRect;
+            cntTbl.push_2d_image    = &CpuInspectProbe::cbImg;
+            cntTbl.push_2d_text_utf8= &CpuInspectProbe::cbText;
+            cntTbl.push_audio_event = &CpuInspectProbe::cbAudio;
+            const int crc = api->build_frame(stateBuf.data(), prevBuf.data(), 1.0, &cntTbl, &cpuProbe);
+            if (crc != AE_V3_OK) {
+                plugin.destroyV3(stateBuf.data());
+                throw std::runtime_error("BUILD_FRAME_FAILED: inspect probe build_frame() failed (rc=" +
+                                         std::to_string(crc) + ")");
+            }
+            submittedDrawHash = computeCanonicalBuildFrameSha256(api, stateBuf.data(), prevBuf.data(), 1.0);
+        }
+
         auto emitCpuFallback = [&](const std::string& reason,
                                    uint64_t inst3dCnt, uint64_t lightCnt,
                                    uint64_t rect2dCnt, uint64_t text2dCnt, uint64_t audioCnt) {
             Json rr = Json::object();
-            rr["protocol"]      = "reify.inspect_render/1";
-            rr["status"]        = "gpu_unavailable";
-            rr["gpu_available"] = false;
-            rr["render_source"] = "UNOBSERVED";
-            rr["asset_binding"] = hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE";
+            rr["protocol"]            = "reify.inspect_render/1";
+            rr["status"]              = "gpu_unavailable";
+            rr["gpu_available"]       = false;
+            rr["gpu_pixels_observed"] = false;
+            rr["frames_presented"]    = static_cast<int64_t>(0);
+            rr["submitted_draw_hash"] = submittedDrawHash;
+            rr["pixel_channels"]      = nullptr;
+            rr["channels"]            = nullptr;
+            rr["unobserved_reason"]   = Json::sanitizeUtf8(reason);
+            rr["render_source"]       = "UNOBSERVED";
+            rr["asset_binding"]       = hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE";
             if (hasManifest) rr["manifest_sha256"] = manifestLoad.manifest.manifest_sha256;
             rr["game_id"]       = std::string(spec.game_id);
             rr["tier"]          = tierStr;
@@ -2121,7 +2729,7 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
             diag["code"]     = anyOob ? "INSPECT_PIXEL_OUT_OF_BOUNDS" : "GFX_INSPECT_GPU_UNAVAILABLE";
             diag["message"]  = anyOob
                 ? "Requested --pixel coordinate is outside [0, width) x [0, height); clamping is forbidden."
-                : "Real-render 6-channel GPU inspect requires an active Vulkan GPU device; no synthetic Depth/Normal/ObjectID pixels were fabricated.";
+                : "Real-render GPU pixel observation requires an active GPU device (Vulkan/Metal); pixel_channels is null (no synthetic pixels fabricated).";
             diag["reason"]   = Json::sanitizeUtf8(reason);
             rr["diagnostic"] = diag;
 
@@ -2251,16 +2859,42 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
 
 #if defined(AE_CLI_HAS_RUNTIME)
                     ae::ui::FontAtlas uiAtlas;
+                    BuiltinAsciiSdfAtlas builtinAsciiAtlas;
                     bool hasUiAtlas = false;
+                    bool useBuiltinAscii = false;
 #endif
                     ae::verify::SceneManifestBindResult bindRes{};
                     bool assetsReady = true;
 
                     if (hasManifest) {
+                        const bool hasExplicitFont = !fontArg.empty() || manifestLoad.manifest.has_font;
 #if defined(AE_CLI_HAS_RUNTIME)
+                        const std::vector<std::string> manifestTexts =
+                            hasExplicitFont ? collectedTexts : std::vector<std::string>{};
                         bindRes = ae::verify::bindSceneManifestToT1Renderer(
-                            manifestLoad.manifest, renderer, fontArg, collectedTexts, &uiAtlas);
+                            manifestLoad.manifest, renderer, fontArg, manifestTexts, &uiAtlas);
                         hasUiAtlas = bindRes.font_loaded;
+                        if (bindRes.ok && !hasExplicitFont && !collectedTexts.empty()) {
+                            bool slot0Used = false;
+                            for (const auto& ut : manifestLoad.manifest.ui_textures) {
+                                if (ut.slot == 0u) { slot0Used = true; break; }
+                            }
+                            if (slot0Used) {
+                                bindRes.ok            = false;
+                                bindRes.error_code    = "SCENE_MANIFEST_SLOT_CONFLICT";
+                                bindRes.error_message = "UI texture slot 0 collides with built-in ASCII font atlas slot";
+                            } else {
+                                builtinAsciiAtlas.build();
+                                if (renderer.upload_ui_font_atlas_rgb8(
+                                        0u, builtinAsciiAtlas.rgb8.data(),
+                                        BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                                        "cli_builtin_ascii_sdf")) {
+                                    hasUiAtlas          = true;
+                                    useBuiltinAscii     = true;
+                                    bindRes.font_loaded = true;
+                                }
+                            }
+                        }
 #else
                         bindRes = ae::verify::bindSceneManifestToT1Renderer(
                             manifestLoad.manifest, renderer, fontArg, collectedTexts, nullptr);
@@ -2304,29 +2938,41 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
 
 #if defined(AE_CLI_HAS_RUNTIME)
                         if (!collectedTexts.empty()) {
-                            std::vector<uint32_t> cps;
-                            for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
-                            for (const auto& s : collectedTexts) {
-                                for (uint32_t cp : ae::ui::utf8_decode_all(s)) cps.push_back(cp);
-                            }
-                            std::sort(cps.begin(), cps.end());
-                            cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-                            ae::ui::FontAtlasConfig fcfg{};
-                            fcfg.atlas_width  = 512u;
-                            fcfg.atlas_height = 512u;
-                            fcfg.em_size_px   = 28.0f;
-                            fcfg.sdf_px_range = 3.0f;
-                            fcfg.gutter_px    = 1u;
-                            fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
-                            const std::string fpath = fontArg.empty() ? ae::ui::FontAtlas::default_sdk_font_path() : fontArg;
-                            if (!fpath.empty()) {
-                                (void)uiAtlas.build_from_ttf_file(fpath, cps, fcfg);
+                            if (!fontArg.empty()) {
+                                std::vector<uint32_t> cps;
+                                for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
+                                for (const auto& s : collectedTexts) {
+                                    for (uint32_t cp : ae::ui::utf8_decode_all(s)) cps.push_back(cp);
+                                }
+                                std::sort(cps.begin(), cps.end());
+                                cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+                                ae::ui::FontAtlasConfig fcfg{};
+                                fcfg.atlas_width  = 512u;
+                                fcfg.atlas_height = 512u;
+                                fcfg.em_size_px   = 28.0f;
+                                fcfg.sdf_px_range = 3.0f;
+                                fcfg.gutter_px    = 1u;
+                                fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+                                if (!uiAtlas.build_from_ttf_file(fontArg, cps, fcfg)) {
+                                    assetsReady = false;
+                                    emitStrictError("MANIFEST_ERROR", "SCENE_MANIFEST_FONT_LOAD_FAILED",
+                                                    "Failed loading explicit --font TTF file: " + fontArg, nullptr);
+                                    renderer.shutdown();
+                                    vkDev.shutdown();
+                                } else {
+                                    renderer.upload_ui_font_atlas_rgb8(
+                                        0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(), "cli_inspect_font");
+                                    hasUiAtlas = true;
+                                }
                             } else {
-                                uiAtlas.build_fallback_only(cps, fcfg);
+                                builtinAsciiAtlas.build();
+                                renderer.upload_ui_font_atlas_rgb8(
+                                    0u, builtinAsciiAtlas.rgb8.data(),
+                                    BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                                    "cli_builtin_ascii_sdf");
+                                hasUiAtlas      = true;
+                                useBuiltinAscii = true;
                             }
-                            renderer.upload_ui_font_atlas_rgb8(
-                                0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(), "cli_inspect_font");
-                            hasUiAtlas = true;
                         }
 #else
                         (void)fontArg;
@@ -2346,35 +2992,38 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                     }
 #if defined(AE_CLI_HAS_RUNTIME)
                     if (hasUiAtlas) {
-                        frec.set_text_expander([&uiAtlas, renderW, renderH](
-                            const AeFrame2DTextV3& desc, const char* utf8,
-                            std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
-                            ae::ui::AeUiDrawList dl;
-                            dl.clear(renderW, renderH, 1.0f);
-                            const ae::ui::AeUiRect clip{0.0f, 0.0f,
-                                static_cast<float>(renderW), static_cast<float>(renderH)};
-                            const float fontPx = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
-                            dl.push_2d_text_utf8(uiAtlas, desc.elem_id, 10,
-                                                 desc.x, desc.y + fontPx, fontPx, clip, desc.color_rgba8,
-                                                 std::string_view(utf8 ? utf8 : "", desc.text_byte_len));
-                            for (const auto& c : dl.commands) {
-                                ae::gfx::T1UiDrawCmdGpu gc{};
-                                gc.kind         = c.kind;
-                                gc.flags        = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
-                                gc.texture_id   = 0u;
-                                gc.color_rgba8  = c.color_rgba8;
-                                gc.rect[0]      = c.rect.x; gc.rect[1] = c.rect.y;
-                                gc.rect[2]      = c.rect.w; gc.rect[3] = c.rect.h;
-                                gc.clip_rect[0] = c.clip_rect.x; gc.clip_rect[1] = c.clip_rect.y;
-                                gc.clip_rect[2] = c.clip_rect.w; gc.clip_rect[3] = c.clip_rect.h;
-                                gc.uv_rect[0]   = c.uv_rect.x; gc.uv_rect[1] = c.uv_rect.y;
-                                gc.uv_rect[2]   = c.uv_rect.w; gc.uv_rect[3] = c.uv_rect.h;
-                                gc.sdf_px_range = c.sdf_px_range;
-                                gc.extra[0]     = static_cast<float>(uiAtlas.width());
-                                gc.extra[1]     = static_cast<float>(uiAtlas.height());
-                                outCmds.push_back(gc);
+                        if (useBuiltinAscii) {
+                            frec.set_text_expander([&builtinAsciiAtlas, renderW, renderH](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                appendBuiltinAsciiTextQuadsWithBg(builtinAsciiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
+                        } else {
+                            frec.set_text_expander([&uiAtlas, renderW, renderH](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                appendTextQuadsWithBg(uiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
+                        }
+                    }
+                    if (hasManifest) {
+                        auto* dynMeshFn = reinterpret_cast<DynamicMeshV1Fn>(
+                            plugin.lookupSymbol("ae_dynamic_mesh_v1_entry"));
+                        if (dynMeshFn) {
+                            uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
+                            uint64_t dVerHash = 0ULL;
+                            const void* dVerts = nullptr;
+                            const uint32_t* dIdx = nullptr;
+                            if (dynMeshFn(stateBuf.data(), &dMeshId, &dVerHash,
+                                          &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                                dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u) {
+                                std::string dmErr;
+                                (void)renderer.update_static_mesh(
+                                    dMeshId,
+                                    reinterpret_cast<const ae::gfx::ReifyVertex*>(dVerts), dVertCnt,
+                                    dIdx, dIdxCnt, &dmErr);
                             }
-                        });
+                        }
                     }
 #endif
                     AeFrameRecorderV3 v3tbl = frec.make_v3_table();
@@ -2388,14 +3037,29 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                                                      std::to_string(bf_rc) + ")");
                         }
                     }
-                    if (hasManifest && !bindRes.skinned_actors.empty()) {
+                    const ae::verify::ProbedRigPoseV1 probedRig =
+                        ae::verify::probeRigPoseV1FromSymbol(plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+                    ae::verify::SkinnedMeshSlotPool inspectSlotPool{};
+                    ae::verify::RigPoseApplyReport rigReport{};
+                    if (hasManifest && (probedRig.present || !bindRes.skinned_actors.empty())) {
                         const uint32_t tickHz = (plugin.tickHz() > 0u) ? plugin.tickHz() : 60u;
                         const bool hasPh = args.has("--phase");
                         const float ph   = hasPh ? std::stof(args.get("--phase")) : 0.0f;
-                        (void)ae::verify::applyManifestSkinPosesToRecorder(
-                            bindRes, frec, lastSum.tick, tickHz, args.get("--clip"), hasPh, ph, nullptr);
+                        rigReport = ae::verify::applyUnifiedRigPosesToVulkanRecorder(
+                            bindRes, renderer, inspectSlotPool, frec,
+                            probedRig.present ? &probedRig : nullptr,
+                            stateBuf.data(), prevBuf.data(), 1.0,
+                            lastSum.tick, tickHz, args.get("--clip"), hasPh, ph, nullptr, false);
+                        if (!rigReport.ok) {
+                            emitStrictError(hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE",
+                                            "RIG_POSE_APPLY_FAILED", rigReport.error_message, nullptr);
+                            renderer.shutdown();
+                            vkDev.shutdown();
+                            assetsReady = false;
+                        }
                     }
 
+                    if (assetsReady) {
                     renderer.set_inspect_enabled(true);
                     ae::gfx::T1FrameStats fstats{};
                     ae::gfx::T1ReadbackData rb{};
@@ -2464,7 +3128,31 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                             rep["clamped"]         = false;
                         }
                         rr["gpu_available"]          = !isSwRaster;
+                        rr["gpu_pixels_observed"]    = true;
+                        rr["frames_presented"]       = static_cast<int64_t>(0);
+                        rr["submitted_draw_hash"]    = submittedDrawHash;
                         rr["render_source"]          = isSwRaster ? "SOFTWARE_RASTER_CPU" : "GPU_REAL";
+                        rr["backend"]                = "vulkan";
+                        {
+                            Json rj = Json::object();
+                            rj["sidecar_present"]      = probedRig.present;
+                            rj["sidecar_valid"]        = probedRig.valid;
+                            rj["instances_posed"]      = static_cast<int64_t>(rigReport.instances_posed);
+                            rj["instances_morphed"]    = static_cast<int64_t>(rigReport.instances_morphed);
+                            rj["cloned_slots_used"]    = static_cast<int64_t>(rigReport.cloned_slots_used);
+                            rj["overrides_matched"]    = static_cast<int64_t>(rigReport.overrides_matched);
+                            rj["resolved_rig_hash_64"] = hexU64(rigReport.resolved_rig_hash_64);
+                            rr["rig_pose"]             = std::move(rj);
+                        }
+                        {
+                            uint64_t nonSkyPx = 0u;
+                            for (uint32_t oid : rb.object_id) {
+                                if (oid != 0u) ++nonSkyPx;
+                            }
+                            const uint64_t totPx = static_cast<uint64_t>(rb.width) * static_cast<uint64_t>(rb.height);
+                            rr["non_sky_pixel_count"] = static_cast<int64_t>(nonSkyPx);
+                            rr["coverage_ratio"]      = (totPx > 0u) ? (static_cast<double>(nonSkyPx) / static_cast<double>(totPx)) : 0.0;
+                        }
                         rr["asset_binding"]          = hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE";
                         if (hasManifest) {
                             rr["manifest_sha256"] = manifestLoad.manifest.manifest_sha256;
@@ -2503,7 +3191,8 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                         ch["shadow_sha256"]    = capture.hashes.shadow_sha256;
                         ch["contact_sha256"]   = capture.hashes.contact_sha256;
                         ch["overdraw_sha256"]  = capture.hashes.overdraw_sha256;
-                        rr["channels"] = ch;
+                        rr["channels"]       = ch;
+                        rr["pixel_channels"] = ch;
 
                         if (!pixelsJson.asArray().empty()) {
                             rr["inspect_pixel"] = pixelsJson.asArray()[0];
@@ -2526,8 +3215,431 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
                         renderer.shutdown();
                         vkDev.shutdown();
                     }
+                    } // if (assetsReady) after rig_pose
                     } // if (assetsReady)
                 }
+            }
+        }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+        (void)shaderArg;
+        if (forceNoGpu) {
+            emitCpuFallback("CPU-only mode requested via --no-gpu",
+                            cpuProbe.instances_3d, cpuProbe.lights_3d,
+                            cpuProbe.rects_2d, cpuProbe.texts_2d, cpuProbe.audio_events);
+        } else {
+            ae::gfx::QualityTier requestedTier = ae::gfx::QualityTier::T1;
+            std::string tierErr;
+            if (!ae::verify::validateMetalRequestedTier(tierStr, requestedTier, tierErr)) {
+                inspect_exit_code    = 1;
+                rep["valid"]         = false;
+                rep["error_code"]    = "UNSUPPORTED_TIER_ON_BACKEND";
+                rep["error_message"] = Json::sanitizeUtf8(tierErr);
+                Json rr = Json::object();
+                rr["protocol"]            = "reify.inspect_render/1";
+                rr["status"]              = "error";
+                rr["valid"]               = false;
+                rr["gpu_available"]       = true;
+                rr["gpu_pixels_observed"] = false;
+                rr["backend"]             = "metal";
+                rr["tier"]                = tierStr;
+                rr["error_code"]          = "UNSUPPORTED_TIER_ON_BACKEND";
+                rr["error_message"]       = Json::sanitizeUtf8(tierErr);
+                rep["real_render_inspect"] = std::move(rr);
+            } else {
+            ae::gfx::T1MetalRenderer renderer;
+            ae::gfx::T1MetalConfig mcfg{};
+            mcfg.width             = renderW;
+            mcfg.height            = renderH;
+            mcfg.max_instances     = maxInstArg;
+            mcfg.strict_submission = true;
+            mcfg.requested_tier    = requestedTier;
+            mcfg.enable_validation = wantVal;
+            mcfg.enable_inspect    = !reqPixels.empty();
+            std::string mErr;
+            if (!renderer.init(mcfg, mErr)) {
+                emitCpuFallback(mErr.empty() ? "T1MetalRenderer init failed" : mErr,
+                                cpuProbe.instances_3d, cpuProbe.lights_3d,
+                                cpuProbe.rects_2d, cpuProbe.texts_2d, cpuProbe.audio_events);
+            } else {
+                auto emitMetalStrictError = [&](const std::string& bindingTag,
+                                                const std::string& errCode,
+                                                const std::string& errMsg,
+                                                const ae::gfx::SubmissionLedger* optLedger) {
+                    inspect_exit_code      = 1;
+                    rep["valid"]           = false;
+                    rep["asset_binding"]   = bindingTag;
+                    rep["error_code"]      = errCode;
+                    rep["error_message"]   = Json::sanitizeUtf8(errMsg);
+
+                    Json rr = Json::object();
+                    rr["protocol"]            = "reify.inspect_render/1";
+                    rr["status"]              = "error";
+                    rr["valid"]               = false;
+                    rr["gpu_available"]       = true;
+                    rr["gpu_pixels_observed"] = false;
+                    rr["frames_presented"]    = static_cast<int64_t>(0);
+                    rr["submitted_draw_hash"] = submittedDrawHash;
+                    rr["backend"]             = "metal";
+                    rr["asset_binding"]       = bindingTag;
+                    if (hasManifest) rr["manifest_sha256"] = manifestLoad.manifest.manifest_sha256;
+                    rr["error_code"]    = errCode;
+                    rr["error_message"] = Json::sanitizeUtf8(errMsg);
+                    rr["game_id"]       = std::string(spec.game_id);
+                    rr["tier"]          = tierStr;
+                    rr["tick"]          = static_cast<int64_t>(lastSum.tick);
+                    rr["width"]         = static_cast<int64_t>(renderW);
+                    rr["height"]        = static_cast<int64_t>(renderH);
+                    if (optLedger) {
+                        rr["submission_ledger"]  = ae::verify::submissionLedgerToJson(*optLedger);
+                        rep["submission_ledger"] = ae::verify::submissionLedgerToJson(*optLedger);
+                    }
+                    if (!outDir.empty()) {
+                        fs::create_directories(outDir);
+                        std::ofstream f(fs::path(outDir) / "inspect_report.json", std::ios::binary | std::ios::trunc);
+                        f << rr.dump(2) << "\n";
+                    }
+                    rep["real_render_inspect"] = rr;
+                };
+
+#if defined(AE_CLI_HAS_RUNTIME)
+                ae::ui::FontAtlas uiAtlas;
+                BuiltinAsciiSdfAtlas builtinAsciiAtlas;
+                bool hasUiAtlas = false;
+                bool useBuiltinAscii = false;
+#endif
+                ae::verify::SceneManifestBindResult bindRes{};
+                bool assetsReady = true;
+
+                if (hasManifest) {
+                    const bool hasExplicitFont = !fontArg.empty() || manifestLoad.manifest.has_font;
+#if defined(AE_CLI_HAS_RUNTIME)
+                    const std::vector<std::string> manifestTexts =
+                        hasExplicitFont ? cpuProbe.texts : std::vector<std::string>{};
+                    bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
+                        manifestLoad.manifest, renderer, fontArg, manifestTexts, &uiAtlas);
+                    hasUiAtlas = bindRes.font_loaded;
+                    if (bindRes.ok && !hasExplicitFont && !cpuProbe.texts.empty()) {
+                        bool slot0Used = false;
+                        for (const auto& ut : manifestLoad.manifest.ui_textures) {
+                            if (ut.slot == 0u) { slot0Used = true; break; }
+                        }
+                        if (slot0Used) {
+                            bindRes.ok            = false;
+                            bindRes.error_code    = "SCENE_MANIFEST_SLOT_CONFLICT";
+                            bindRes.error_message = "UI texture slot 0 collides with built-in ASCII font atlas slot";
+                        } else {
+                            builtinAsciiAtlas.build();
+                            if (renderer.upload_ui_font_atlas_rgb8(
+                                    0u, builtinAsciiAtlas.rgb8.data(),
+                                    BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                                    "cli_builtin_ascii_sdf")) {
+                                hasUiAtlas          = true;
+                                useBuiltinAscii     = true;
+                                bindRes.font_loaded = true;
+                            }
+                        }
+                    }
+#else
+                    bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
+                        manifestLoad.manifest, renderer, fontArg, cpuProbe.texts, nullptr);
+#endif
+                    if (!bindRes.ok) {
+                        assetsReady = false;
+                        emitMetalStrictError("MANIFEST_ERROR", bindRes.error_code, bindRes.error_message, nullptr);
+                        renderer.shutdown();
+                    }
+                } else {
+                    // Explicit unit-cube fallback when --assets omitted
+                    ae::gfx::T1MetalFrameRecorder tmpRec;
+                    tmpRec.reset(renderW, renderH);
+                    AeFrameRecorderV3 tmpTbl = tmpRec.make_v3_table();
+                    if (api->build_frame) {
+                        (void)api->build_frame(stateBuf.data(), prevBuf.data(), 1.0, &tmpTbl, &tmpRec);
+                    }
+                    uint32_t maxMeshId = 0u, maxMatId = 0u;
+                    for (const auto& inst : tmpRec.instances()) {
+                        if (inst.mesh_id != ae::gfx::T1_INVALID_INDEX && inst.mesh_id > maxMeshId) maxMeshId = inst.mesh_id;
+                        if (inst.material_id != ae::gfx::T1_INVALID_INDEX && inst.material_id > maxMatId) maxMatId = inst.material_id;
+                    }
+                    std::vector<ae::gfx::ReifyVertex> cubeVerts;
+                    std::vector<uint32_t> cubeIdx;
+                    buildUnitCubeReifyMesh(cubeVerts, cubeIdx);
+                    for (uint32_t mid = 0u; mid <= std::min<uint32_t>(maxMeshId, 64u); ++mid) {
+                        (void)renderer.register_static_mesh(
+                            cubeVerts.data(), static_cast<uint32_t>(cubeVerts.size()),
+                            cubeIdx.data(), static_cast<uint32_t>(cubeIdx.size()));
+                    }
+                    for (uint32_t mt = 1u; mt <= std::min<uint32_t>(maxMatId, 64u); ++mt) {
+                        ae::gfx::T1PbrMaterial m{};
+                        m.base_color_factor[0] = 0.72f; m.base_color_factor[1] = 0.76f;
+                        m.base_color_factor[2] = 0.82f; m.base_color_factor[3] = 1.0f;
+                        m.pbr_factors[0] = 0.05f; m.pbr_factors[1] = 0.55f;
+                        (void)renderer.register_material(m);
+                    }
+#if defined(AE_CLI_HAS_RUNTIME)
+                    if (!cpuProbe.texts.empty()) {
+                        if (!fontArg.empty()) {
+                            std::vector<uint32_t> cps;
+                            for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) cps.push_back(c);
+                            for (const auto& s : cpuProbe.texts) {
+                                for (uint32_t cp : ae::ui::utf8_decode_all(s)) cps.push_back(cp);
+                            }
+                            std::sort(cps.begin(), cps.end());
+                            cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+                            ae::ui::FontAtlasConfig fcfg{};
+                            fcfg.atlas_width = 512u; fcfg.atlas_height = 512u;
+                            fcfg.em_size_px = 28.0f; fcfg.sdf_px_range = 3.0f;
+                            fcfg.gutter_px = 1u; fcfg.format = ae::ui::AtlasFormat::MSDF_RGB8;
+                            if (!uiAtlas.build_from_ttf_file(fontArg, cps, fcfg)) {
+                                assetsReady = false;
+                                emitMetalStrictError("MANIFEST_ERROR", "SCENE_MANIFEST_FONT_LOAD_FAILED",
+                                                     "Failed loading explicit --font TTF file: " + fontArg, nullptr);
+                                renderer.shutdown();
+                            } else {
+                                renderer.upload_ui_font_atlas_rgb8(
+                                    0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(), "cli_inspect_font");
+                                hasUiAtlas = true;
+                            }
+                        } else {
+                            builtinAsciiAtlas.build();
+                            renderer.upload_ui_font_atlas_rgb8(
+                                0u, builtinAsciiAtlas.rgb8.data(),
+                                BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                                "cli_builtin_ascii_sdf");
+                            hasUiAtlas      = true;
+                            useBuiltinAscii = true;
+                        }
+                    }
+#else
+                    (void)fontArg;
+#endif
+                }
+
+                if (assetsReady) {
+                    ae::gfx::T1MetalFrameRecorder frec;
+                    frec.reset(renderW, renderH);
+                    frec.set_causal_context(lastSum.tick, lastSum.tick, 0u);
+                    if (hasManifest) {
+                        (void)ae::verify::applyManifestUiCausalToMetalRecorder(manifestLoad.manifest, frec);
+                    }
+                    if (hasManifest && bindRes.atmosphere_applied) {
+                        frec.set_atmosphere(bindRes.atmosphere);
+                    }
+#if defined(AE_CLI_HAS_RUNTIME)
+                    if (hasUiAtlas) {
+                        if (useBuiltinAscii) {
+                            frec.set_text_expander([&builtinAsciiAtlas, renderW, renderH](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                appendBuiltinAsciiTextQuadsWithBg(builtinAsciiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
+                        } else {
+                            frec.set_text_expander([&uiAtlas, renderW, renderH](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                appendTextQuadsWithBg(uiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
+                        }
+                    }
+                    if (hasManifest) {
+                        auto* dynMeshFn = reinterpret_cast<DynamicMeshV1Fn>(
+                            plugin.lookupSymbol("ae_dynamic_mesh_v1_entry"));
+                        if (dynMeshFn) {
+                            uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
+                            uint64_t dVerHash = 0ULL;
+                            const void* dVerts = nullptr;
+                            const uint32_t* dIdx = nullptr;
+                            if (dynMeshFn(stateBuf.data(), &dMeshId, &dVerHash,
+                                          &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                                dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u) {
+                                std::string dmErr;
+                                (void)renderer.update_static_mesh(
+                                    dMeshId,
+                                    reinterpret_cast<const ae::gfx::ReifyVertex*>(dVerts), dVertCnt,
+                                    dIdx, dIdxCnt, &dmErr);
+                            }
+                        }
+                    }
+#endif
+                    AeFrameRecorderV3 v3tbl = frec.make_v3_table();
+                    if (api->build_frame) {
+                        const int bf_rc = api->build_frame(stateBuf.data(), prevBuf.data(), 1.0, &v3tbl, &frec);
+                        if (bf_rc != AE_V3_OK) {
+                            renderer.shutdown();
+                            plugin.destroyV3(stateBuf.data());
+                            throw std::runtime_error("BUILD_FRAME_FAILED: inspect build_frame() failed (rc=" +
+                                                     std::to_string(bf_rc) + ")");
+                        }
+                    }
+
+                    const ae::verify::ProbedRigPoseV1 probedRig =
+                        ae::verify::probeRigPoseV1FromSymbol(plugin.lookupSymbol(AE_RIG_POSE_V1_SYMBOL));
+                    ae::verify::SkinnedMeshSlotPool inspectSlotPool{};
+                    ae::verify::RigPoseApplyReport rigReport{};
+                    if (hasManifest && (probedRig.present || !bindRes.skinned_actors.empty())) {
+                        const uint32_t tickHz = (plugin.tickHz() > 0u) ? plugin.tickHz() : 60u;
+                        const bool hasPh = args.has("--phase");
+                        const float ph   = hasPh ? std::stof(args.get("--phase")) : 0.0f;
+                        rigReport = ae::verify::applyUnifiedRigPosesToMetalRecorder(
+                            bindRes, renderer, inspectSlotPool, frec,
+                            probedRig.present ? &probedRig : nullptr,
+                            stateBuf.data(), prevBuf.data(), 1.0,
+                            lastSum.tick, tickHz, args.get("--clip"), hasPh, ph, nullptr, false);
+                        if (!rigReport.ok) {
+                            emitMetalStrictError(hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE",
+                                                 "RIG_POSE_APPLY_FAILED", rigReport.error_message, nullptr);
+                            renderer.shutdown();
+                            assetsReady = false;
+                        }
+                    }
+
+                    if (assetsReady) {
+                        renderer.set_compute_sha256_on_readback(true);
+                        ae::gfx::T1FrameStats fstats{};
+                        ae::gfx::T1ReadbackData rb{};
+                        ae::gfx::InspectCapture inspectCap{};
+                        const bool ok = renderer.render_frame(
+                            frec, /*request_readback=*/true, fstats, &rb,
+                            mcfg.enable_inspect ? &inspectCap : nullptr);
+                        if (!ok && fstats.ledger.has_drops()) {
+                            const std::string dropMsg =
+                                std::string("Strict submission rejected frame with ") +
+                                std::to_string(fstats.ledger.total_dropped()) + " dropped item(s); first_error=" +
+                                ae::gfx::submission_drop_reason_name(fstats.ledger.first_error.reason);
+                            emitMetalStrictError(hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE",
+                                                 "SUBMISSION_LEDGER_DROPPED", dropMsg, &fstats.ledger);
+                            renderer.shutdown();
+                        } else if (!ok) {
+                            renderer.shutdown();
+                            emitCpuFallback("T1MetalRenderer::render_frame inspect execution failed",
+                                            cpuProbe.instances_3d, cpuProbe.lights_3d,
+                                            cpuProbe.rects_2d, cpuProbe.texts_2d, cpuProbe.audio_events);
+                        } else {
+                            const int64_t outW = static_cast<int64_t>(rb.width);
+                            const int64_t outH = static_cast<int64_t>(rb.height);
+                            Json pixelsJson = Json::array();
+                            bool anyPixelOob = false;
+                            int64_t firstOobX = 0, firstOobY = 0;
+                            for (const auto& [rx, ry] : reqPixels) {
+                                bool oob = false;
+                                Json pj = ae::verify::buildMetalInspectPixelJson(inspectCap, rx, ry, &oob);
+                                if (oob) {
+                                    if (!anyPixelOob) { firstOobX = rx; firstOobY = ry; }
+                                    anyPixelOob = true;
+                                }
+                                pixelsJson.push(std::move(pj));
+                            }
+
+                            uint64_t nonSkyPx = 0u;
+                            for (uint32_t oid : rb.object_id) {
+                                if (oid != 0u) ++nonSkyPx;
+                            }
+                            const uint64_t totPx = static_cast<uint64_t>(rb.width) * static_cast<uint64_t>(rb.height);
+                            const auto devInfo = renderer.device_info();
+
+                            Json rr = Json::object();
+                            rr["protocol"]               = "reify.inspect_render/1";
+                            rr["status"]                 = anyPixelOob ? "error" : "ok";
+                            rr["valid"]                  = !anyPixelOob;
+                            rr["clamped"]                = false;
+                            if (anyPixelOob) {
+                                inspect_exit_code     = 1;
+                                rr["error_code"]      = "INSPECT_PIXEL_OUT_OF_BOUNDS";
+                                rr["requested_pixel"] = Json(Json::Array{firstOobX, firstOobY});
+                                rr["frame_dims"]      = Json(Json::Array{outW, outH});
+                                rep["valid"]          = false;
+                                rep["error_code"]     = "INSPECT_PIXEL_OUT_OF_BOUNDS";
+                                rep["requested_pixel"]= Json(Json::Array{firstOobX, firstOobY});
+                                rep["frame_dims"]     = Json(Json::Array{outW, outH});
+                                rep["clamped"]        = false;
+                            }
+                            rr["gpu_available"]          = true;
+                            rr["gpu_pixels_observed"]    = true;
+                            rr["frames_presented"]       = static_cast<int64_t>(0);
+                            rr["submitted_draw_hash"]    = submittedDrawHash;
+                            rr["render_source"]          = "GPU_REAL";
+                            rr["backend"]                = "metal";
+                            rr["device_type"]            = "APPLE_METAL_GPU";
+                            rr["device_name"]            = devInfo.device_name;
+                            rr["asset_binding"]          = hasManifest ? "MANIFEST_VERIFIED" : "FALLBACK_UNIT_CUBE";
+                            if (hasManifest) {
+                                rr["manifest_sha256"] = manifestLoad.manifest.manifest_sha256;
+                                Json ms = Json::object();
+                                ms["meshes_registered"]    = static_cast<int64_t>(bindRes.meshes_registered);
+                                ms["textures_uploaded"]    = static_cast<int64_t>(bindRes.textures_uploaded);
+                                ms["materials_registered"] = static_cast<int64_t>(bindRes.materials_registered);
+                                ms["ui_textures_uploaded"] = static_cast<int64_t>(bindRes.ui_textures_uploaded);
+                                ms["font_loaded"]          = bindRes.font_loaded;
+                                ms["atmosphere_applied"]   = bindRes.atmosphere_applied;
+                                rr["manifest_summary"]     = std::move(ms);
+                            }
+                            {
+                                Json rj = Json::object();
+                                rj["sidecar_present"]      = probedRig.present;
+                                rj["sidecar_valid"]        = probedRig.valid;
+                                rj["instances_posed"]      = static_cast<int64_t>(rigReport.instances_posed);
+                                rj["instances_morphed"]    = static_cast<int64_t>(rigReport.instances_morphed);
+                                rj["cloned_slots_used"]    = static_cast<int64_t>(rigReport.cloned_slots_used);
+                                rj["overrides_matched"]    = static_cast<int64_t>(rigReport.overrides_matched);
+                                rj["resolved_rig_hash_64"] = hexU64(rigReport.resolved_rig_hash_64);
+                                rr["rig_pose"]             = std::move(rj);
+                            }
+                            rr["submission_ledger"]      = ae::verify::submissionLedgerToJson(fstats.ledger);
+                            rr["game_id"]                = std::string(spec.game_id);
+                            rr["tier"]                   = "T1";
+                            rr["tick"]                   = static_cast<int64_t>(lastSum.tick);
+                            rr["width"]                  = static_cast<int64_t>(rb.width);
+                            rr["height"]                 = static_cast<int64_t>(rb.height);
+                            rr["output_width"]           = static_cast<int64_t>(rb.width);
+                            rr["output_height"]          = static_cast<int64_t>(rb.height);
+                            rr["nan_inf_count"]          = static_cast<int64_t>(fstats.nan_inf_count);
+                            rr["non_sky_pixel_count"]    = static_cast<int64_t>(nonSkyPx);
+                            rr["coverage_ratio"]         = (totPx > 0u) ? (static_cast<double>(nonSkyPx) / static_cast<double>(totPx)) : 0.0;
+                            rr["draw_table_3d_count"]    = static_cast<int64_t>(frec.instances().size());
+                            rr["draw_table_ui_count"]    = static_cast<int64_t>(frec.ui_cmds().size());
+                            rr["validation_requested"]   = devInfo.validation_requested;
+                            rr["validation_active"]      = devInfo.validation_active;
+                            rr["mtl_debug_layer_env"]    = devInfo.mtl_debug_layer_env;
+                            rr["validation_errors"]      = static_cast<int64_t>(devInfo.validation_error_count);
+                            rr["validation_warnings"]    = static_cast<int64_t>(0);
+
+                            Json ch = Json::object();
+                            ch["rgb_sha256"]       = !fstats.frame_sha256.empty()
+                                ? fstats.frame_sha256
+                                : ae::gfx::metal_sha256_hex(rb.rgba8.data(), rb.rgba8.size());
+                            ch["depth_sha256"]     = !fstats.depth_sha256.empty()
+                                ? fstats.depth_sha256
+                                : ae::gfx::metal_sha256_hex(rb.depth.data(), rb.depth.size() * sizeof(float));
+                            ch["packed_id_sha256"] = !fstats.object_id_sha256.empty()
+                                ? fstats.object_id_sha256
+                                : ae::gfx::metal_sha256_hex(rb.object_id.data(), rb.object_id.size() * sizeof(uint32_t));
+                            ch["shadow_sha256"]    = rb.shadow_mask.empty()
+                                ? std::string("")
+                                : ae::gfx::metal_sha256_hex(rb.shadow_mask.data(), rb.shadow_mask.size() * sizeof(float));
+                            rr["channels"]       = ch;
+                            rr["pixel_channels"] = ch;
+
+                            if (!pixelsJson.asArray().empty()) {
+                                rr["inspect_pixel"] = pixelsJson.asArray()[0];
+                            }
+                            rr["pixels"] = pixelsJson;
+
+                            if (!outDir.empty()) {
+                                fs::create_directories(outDir);
+                                const std::string rgbPng = (fs::path(outDir) / "inspect_rgb.png").string();
+                                const bool pngOk = ae::gfx::write_metal_png_rgba8(rgbPng, rb.width, rb.height, rb.rgba8.data());
+                                rr["exported_rgb_png_ok"]   = pngOk;
+                                rr["exported_rgb_png_path"] = rgbPng;
+                                std::ofstream f(fs::path(outDir) / "inspect_report.json", std::ios::binary | std::ios::trunc);
+                                f << rr.dump(2) << "\n";
+                            }
+
+                            rep["real_render_inspect"] = rr;
+                            renderer.shutdown();
+                        }
+                    }
+                }
+            }
             }
         }
 #else
@@ -2536,7 +3648,9 @@ int cmdInspect(const ArgMap& args, const std::string& argv0) {
         (void)forceNoGpu;
         (void)wantVal;
         (void)maxInstArg;
-        emitCpuFallback("reify binary was built in CPU-only mode without ae_gfx", 0, 0, 0, 0, 0);
+        emitCpuFallback("reify binary was built in CPU-only mode without ae_gfx",
+                        cpuProbe.instances_3d, cpuProbe.lights_3d,
+                        cpuProbe.rects_2d, cpuProbe.texts_2d, cpuProbe.audio_events);
 #endif
         plugin.destroyV3(stateBuf.data());
         std::cout << rep.dump(2) << "\n";
@@ -3090,7 +4204,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
          "--assets", "--tier", "--shader-dir", "--font", "--max-instances",
          "--ticks", "--seed", "--speed",
          "--config", "--data-pack", "--out", "--width", "--height", "--late-ms"},
-        {"--headless-window", "--no-gpu", "--validate"},
+        {"--headless-window", "--relative-mouse", "--no-gpu", "--validate"},
         {"--inject-key", "--inject-mouse", "--inject-cmd"}
     );
 #if !defined(AE_CLI_HAS_RUNTIME)
@@ -3343,6 +4457,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     const std::string dpPath     = args.get("--data-pack");
     const std::string outDir     = args.get("--out");
     const bool        headless   = args.has("--headless-window");
+    const bool        relMouse   = args.has("--relative-mouse");
     const bool        forceNoGpu = args.has("--no-gpu");
     const bool        wantVal    = args.has("--validate");
     const uint64_t    seed       = args.getU64("--seed", 20261227ULL);
@@ -3387,8 +4502,15 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     wreq.width         = width;
     wreq.height        = height;
     wreq.headless      = headless;
+#if defined(__APPLE__)
+    wreq.vulkanSurface = false;
+#else
     wreq.vulkanSurface = !headless;
+#endif
     ae::platform::Window window(wreq);
+    if (relMouse) {
+        (void)window.setRelativeMouseMode(true);
+    }
 
     int ptW = width, ptH = height, pxW = width, pxH = height;
     window.size(ptW, ptH, pxW, pxH);
@@ -3411,20 +4533,131 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         std::string finalFrameSha256;
         bool        gpuActive        = false;
         bool        gpuHardware      = false;
+        bool        gpuPixelsObserved= false;
+        bool        noGpuRequested   = false;
         bool        swapchainActive  = false;
         bool        hasManifestData  = false;
+        bool        hasLastCamera    = false;
+        AeFrameCameraV3 lastCamera{};
+        DynamicMeshV1Fn dynMeshFn    = nullptr;
+        uint64_t    lastDynMeshHash  = 0ULL;
+        uint32_t    lastDynMeshId    = 0xFFFFFFFFu;
+        uint32_t    pluginTickHz     = 60u;
+        uint64_t    lastRigPoseHash  = 0ULL;
+        uint32_t    lastRigPosedCnt  = 0u;
+        uint32_t    lastRigMorphedCnt= 0u;
+        uint32_t    lastRigClonedCnt = 0u;
+        std::string fontFilePath;
+        std::set<uint32_t> bakedCodepoints;
 #if defined(AE_CLI_HAS_GFX_INSPECT)
-        ae::gfx::T1VulkanDevice    vkDev;
-        ae::gfx::T1Renderer        renderer;
-        ae::ui::FontAtlas          uiAtlas;
-        bool                       hasUiAtlas       = false;
-        bool                       hasAtmosphere    = false;
-        ae::gfx::T1SceneAtmosphere atmosphere{};
-        ae::gfx::SubmissionLedger  lastLedger{};
-        uint32_t                   validationErrors   = 0u;
-        uint32_t                   validationWarnings = 0u;
+        ae::gfx::T1VulkanDevice             vkDev;
+        ae::gfx::T1Renderer                 renderer;
+        ae::ui::FontAtlas                   uiAtlas;
+        BuiltinAsciiSdfAtlas                builtinAsciiAtlas;
+        ae::verify::SceneManifestBindResult bindRes{};
+        ae::verify::SkinnedMeshSlotPool     slotPool{};
+        ae::verify::ProbedRigPoseV1         probedRig{};
+        bool                                hasUiAtlas          = false;
+        bool                                useBuiltinAsciiFont = false;
+        bool                                hasAtmosphere       = false;
+        ae::gfx::T1SceneAtmosphere          atmosphere{};
+        ae::gfx::SubmissionLedger           lastLedger{};
+        uint32_t                            validationErrors   = 0u;
+        uint32_t                            validationWarnings = 0u;
+#elif defined(AE_CLI_HAS_METAL_GFX)
+        ae::gfx::T1MetalRenderer            metalRenderer;
+        ae::ui::FontAtlas                   uiAtlas;
+        BuiltinAsciiSdfAtlas                builtinAsciiAtlas;
+        ae::verify::SceneManifestBindResult bindRes{};
+        ae::verify::SkinnedMeshSlotPool     slotPool{};
+        ae::verify::ProbedRigPoseV1         probedRig{};
+        bool                                hasUiAtlas          = false;
+        bool                                useBuiltinAsciiFont = false;
+        bool                                hasAtmosphere       = false;
+        ae::gfx::T1SceneAtmosphere          atmosphere{};
+        ae::gfx::SubmissionLedger           lastLedger{};
 #endif
         ~PlayRenderSink() { shutdown(); }
+
+        bool resize(uint32_t w, uint32_t h, std::string* outErr = nullptr) {
+            if (w == 0u || h == 0u || (w == renderW && h == renderH)) return true;
+#if defined(AE_CLI_HAS_METAL_GFX)
+            if (gpuActive) {
+                std::string rErr;
+                if (!metalRenderer.resize(w, h, rErr)) {
+                    if (outErr) *outErr = rErr;
+                    return false;
+                }
+            }
+#else
+            (void)outErr;
+#endif
+            renderW = w;
+            renderH = h;
+            return true;
+        }
+
+        void seedInitialCodepoints(const std::vector<std::string>& initialTexts) {
+            bakedCodepoints.clear();
+            for (uint32_t c = 0x20u; c <= 0x7Eu; ++c) bakedCodepoints.insert(c);
+            for (const auto& s : initialTexts) {
+                for (uint32_t cp : ae::ui::utf8_decode_all(s)) {
+                    if (cp >= 0x20u) bakedCodepoints.insert(cp);
+                }
+            }
+        }
+
+        bool rebuildUiAtlasWithCodepoints(const std::set<uint32_t>& missingCps) {
+#if defined(AE_CLI_HAS_GFX_INSPECT) || defined(AE_CLI_HAS_METAL_GFX)
+            if (!hasUiAtlas || missingCps.empty()) return true;
+            std::set<uint32_t> nextCps = bakedCodepoints;
+            for (uint32_t cp : missingCps) {
+                if (cp >= 0x20u) nextCps.insert(cp);
+            }
+            if (nextCps.size() == bakedCodepoints.size()) return true;
+            std::vector<uint32_t> allCps(nextCps.begin(), nextCps.end());
+            ae::ui::FontAtlasConfig fcfg{};
+            const uint32_t dim = (allCps.size() > 256u) ? 1024u : 512u;
+            fcfg.atlas_width  = dim;
+            fcfg.atlas_height = dim;
+            fcfg.em_size_px   = 28.0f;
+            fcfg.sdf_px_range = 3.0f;
+            fcfg.gutter_px    = 1u;
+            fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+            ae::ui::FontAtlas candidateAtlas;
+            bool ok = false;
+            if (!fontFilePath.empty()) {
+                ok = candidateAtlas.build_from_ttf_file(fontFilePath, allCps, fcfg);
+            }
+            if (!ok) {
+                candidateAtlas.build_fallback_only(allCps, fcfg);
+            }
+            if (candidateAtlas.pixels().empty() || candidateAtlas.width() == 0u || candidateAtlas.height() == 0u) {
+                return false;
+            }
+#if defined(AE_CLI_HAS_GFX_INSPECT)
+            const uint64_t errBefore = renderer.resource_error_count();
+            renderer.upload_ui_font_atlas_rgb8(
+                0u, candidateAtlas.pixels().data(), candidateAtlas.width(), candidateAtlas.height(), "play_msdf_dyn");
+            if (renderer.resource_error_count() != errBefore) {
+                return false;
+            }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            const uint64_t errBefore = metalRenderer.resource_error_count();
+            metalRenderer.upload_ui_font_atlas_rgb8(
+                0u, candidateAtlas.pixels().data(), candidateAtlas.width(), candidateAtlas.height(), "play_msdf_dyn");
+            if (metalRenderer.resource_error_count() != errBefore) {
+                return false;
+            }
+#endif
+            uiAtlas = std::move(candidateAtlas);
+            bakedCodepoints = std::move(nextCps);
+            return true;
+#else
+            (void)missingCps;
+            return true;
+#endif
+        }
 
         void shutdown() {
 #if defined(AE_CLI_HAS_GFX_INSPECT)
@@ -3433,6 +4666,15 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 validationWarnings = vkDev.validation_warning_count();
                 renderer.shutdown();
                 vkDev.shutdown();
+                slotPool.clear();
+                gpuActive       = false;
+                swapchainActive = false;
+            }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            if (gpuActive) {
+                metalRenderer.wait_idle();
+                metalRenderer.shutdown();
+                slotPool.clear();
                 gpuActive       = false;
                 swapchainActive = false;
             }
@@ -3451,11 +4693,16 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                                 const std::string& exeArgv0,
                                 ae::platform::Window& win,
                                 const std::vector<std::string>& initialTexts,
+                                void* rigPoseSym,
+                                uint32_t tickHzIn,
                                 std::string& outErrCode,
                                 std::string& outErrMsg) {
             hasManifestData = hasManifestFlag;
+            noGpuRequested  = noGpu;
+            pluginTickHz    = (tickHzIn > 0u) ? tickHzIn : 60u;
             if (hasManifestFlag) manifestSha256 = mLoad.manifest.manifest_sha256;
 #if defined(AE_CLI_HAS_GFX_INSPECT)
+            probedRig = ae::verify::probeRigPoseV1FromSymbol(rigPoseSym);
             if (!hasManifestFlag || noGpu) {
                 assetBinding = "UI_ONLY";
                 renderSource = "UI_ONLY";
@@ -3479,6 +4726,11 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
             std::string vkErr;
             if (!vkDev.init(dcfg, vkErr)) {
+                if (!isHeadless) {
+                    outErrCode = "VULKAN_INIT_FAILED";
+                    outErrMsg  = vkErr.empty() ? "Vulkan device init failed for windowed presentation" : vkErr;
+                    return false;
+                }
                 assetBinding = "UI_ONLY";
                 renderSource = "UI_ONLY";
                 return true;
@@ -3487,13 +4739,21 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             if (!isHeadless) {
                 VkSurfaceKHR surface = VK_NULL_HANDLE;
                 std::string surfErr;
-                if (win.createVulkanSurface(vkDev.instance(), nullptr, &surface, &surfErr) &&
-                    surface != VK_NULL_HANDLE) {
-                    std::string scErr;
-                    if (vkDev.init_swapchain(surface, renderW, renderH, scErr)) {
-                        swapchainActive = true;
-                    }
+                if (!win.createVulkanSurface(vkDev.instance(), nullptr, &surface, &surfErr) ||
+                    surface == VK_NULL_HANDLE) {
+                    vkDev.shutdown();
+                    outErrCode = "VULKAN_SURFACE_FAILED";
+                    outErrMsg  = surfErr.empty() ? "createVulkanSurface failed for windowed presentation" : surfErr;
+                    return false;
                 }
+                std::string scErr;
+                if (!vkDev.init_swapchain(surface, renderW, renderH, scErr)) {
+                    vkDev.shutdown();
+                    outErrCode = "VULKAN_SWAPCHAIN_FAILED";
+                    outErrMsg  = scErr.empty() ? "init_swapchain failed for windowed presentation" : scErr;
+                    return false;
+                }
+                swapchainActive = true;
             }
 
             const std::string spvDir = resolveGfxShaderSpvDir(shaderDirArg, exeArgv0);
@@ -3510,13 +4770,21 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             std::string renErr;
             if (!renderer.init(vkDev, rcfg, renErr)) {
                 vkDev.shutdown();
+                if (!isHeadless) {
+                    outErrCode = "VULKAN_RENDERER_FAILED";
+                    outErrMsg  = renErr.empty() ? "T1Renderer::init failed for windowed presentation" : renErr;
+                    return false;
+                }
                 assetBinding = "UI_ONLY";
                 renderSource = "UI_ONLY";
                 return true;
             }
 
-            auto bindRes = ae::verify::bindSceneManifestToT1Renderer(
-                mLoad.manifest, renderer, fontPathArg, initialTexts, &uiAtlas);
+            const bool hasExplicitFont = !fontPathArg.empty() || mLoad.manifest.has_font;
+            const std::vector<std::string> manifestTexts =
+                hasExplicitFont ? initialTexts : std::vector<std::string>{};
+            bindRes = ae::verify::bindSceneManifestToT1Renderer(
+                mLoad.manifest, renderer, fontPathArg, manifestTexts, &uiAtlas);
             if (!bindRes.ok) {
                 renderer.shutdown();
                 vkDev.shutdown();
@@ -3525,9 +4793,35 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return false;
             }
 
-            gpuActive     = true;
-            gpuHardware   = vkDev.is_hardware_gpu();
-            hasUiAtlas    = bindRes.font_loaded;
+            gpuActive           = true;
+            gpuHardware         = vkDev.is_hardware_gpu();
+            hasUiAtlas          = bindRes.font_loaded;
+            useBuiltinAsciiFont = false;
+            fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : fontPathArg;
+            if (!hasExplicitFont) {
+                bool slot0Used = false;
+                for (const auto& ut : mLoad.manifest.ui_textures) {
+                    if (ut.slot == 0u) { slot0Used = true; break; }
+                }
+                if (!slot0Used) {
+                    builtinAsciiAtlas.build();
+                    if (renderer.upload_ui_font_atlas_rgb8(
+                            0u, builtinAsciiAtlas.rgb8.data(),
+                            BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                            "play_builtin_ascii_sdf")) {
+                        hasUiAtlas          = true;
+                        useBuiltinAsciiFont = true;
+                        bindRes.font_loaded = true;
+                    }
+                } else if (!initialTexts.empty()) {
+                    renderer.shutdown();
+                    vkDev.shutdown();
+                    outErrCode = "SCENE_MANIFEST_SLOT_CONFLICT";
+                    outErrMsg  = "UI texture slot 0 collides with built-in ASCII font atlas slot";
+                    return false;
+                }
+            }
+            seedInitialCodepoints(initialTexts);
             hasAtmosphere = bindRes.atmosphere_applied;
             atmosphere    = bindRes.atmosphere;
             assetBinding  = "MANIFEST_VERIFIED";
@@ -3535,10 +4829,152 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             gpuDeviceName = vkDev.device_name();
             gpuDeviceType = vkDev.device_type_name();
             return true;
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            (void)wantValidation; (void)tier; (void)shaderDirArg; (void)exeArgv0;
+            probedRig = ae::verify::probeRigPoseV1FromSymbol(rigPoseSym);
+            if (noGpu || (!hasManifestFlag && isHeadless)) {
+                assetBinding = "UI_ONLY";
+                renderSource = "UI_ONLY";
+                return true;
+            }
+
+            ae::gfx::T1MetalConfig mcfg{};
+            mcfg.width             = renderW;
+            mcfg.height            = renderH;
+            mcfg.max_instances     = maxInstances;
+            mcfg.strict_submission = hasManifestFlag;
+
+            std::string mErr;
+            if (!metalRenderer.init(mcfg, mErr)) {
+                if (!isHeadless) {
+                    outErrCode = "METAL_INIT_FAILED";
+                    outErrMsg  = mErr.empty() ? "T1MetalRenderer::init failed for windowed presentation" : mErr;
+                    return false;
+                }
+                assetBinding = "UI_ONLY";
+                renderSource = "UI_ONLY";
+                return true;
+            }
+
+            if (!isHeadless) {
+                void* layer = win.createMetalLayer();
+                if (!layer) {
+                    metalRenderer.shutdown();
+                    outErrCode = "METAL_LAYER_FAILED";
+                    outErrMsg  = "Window::createMetalLayer() returned null for non-headless Metal presentation";
+                    return false;
+                }
+                std::string lErr;
+                if (!metalRenderer.attach_metal_layer(layer, /*display_sync_enabled=*/true, lErr)) {
+                    metalRenderer.shutdown();
+                    outErrCode = "METAL_ATTACH_FAILED";
+                    outErrMsg  = lErr.empty() ? "T1MetalRenderer::attach_metal_layer() failed" : lErr;
+                    return false;
+                }
+                swapchainActive = true;
+            }
+
+            if (hasManifestFlag) {
+                const bool hasExplicitFont = !fontPathArg.empty() || mLoad.manifest.has_font;
+                const std::vector<std::string> manifestTexts =
+                    hasExplicitFont ? initialTexts : std::vector<std::string>{};
+                bindRes = ae::verify::bindSceneManifestToT1MetalRenderer(
+                    mLoad.manifest, metalRenderer, fontPathArg, manifestTexts, &uiAtlas);
+                if (!bindRes.ok) {
+                    metalRenderer.shutdown();
+                    outErrCode = bindRes.error_code.empty() ? "SCENE_MANIFEST_BIND_FAILED" : bindRes.error_code;
+                    outErrMsg  = bindRes.error_message;
+                    return false;
+                }
+                hasUiAtlas          = bindRes.font_loaded;
+                useBuiltinAsciiFont = false;
+                fontFilePath        = !bindRes.resolved_font_path.empty() ? bindRes.resolved_font_path : fontPathArg;
+                if (!hasExplicitFont) {
+                    bool slot0Used = false;
+                    for (const auto& ut : mLoad.manifest.ui_textures) {
+                        if (ut.slot == 0u) { slot0Used = true; break; }
+                    }
+                    if (!slot0Used) {
+                        builtinAsciiAtlas.build();
+                        if (metalRenderer.upload_ui_font_atlas_rgb8(
+                                0u, builtinAsciiAtlas.rgb8.data(),
+                                BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                                "play_builtin_ascii_sdf")) {
+                            hasUiAtlas          = true;
+                            useBuiltinAsciiFont = true;
+                            bindRes.font_loaded = true;
+                        }
+                    } else if (!initialTexts.empty()) {
+                        metalRenderer.shutdown();
+                        outErrCode = "SCENE_MANIFEST_SLOT_CONFLICT";
+                        outErrMsg  = "UI texture slot 0 collides with built-in ASCII font atlas slot";
+                        return false;
+                    }
+                }
+                seedInitialCodepoints(initialTexts);
+                hasAtmosphere = bindRes.atmosphere_applied;
+                atmosphere    = bindRes.atmosphere;
+                assetBinding  = "MANIFEST_VERIFIED";
+            } else {
+                // Live macOS windowed play without --assets: bind fallback unit cube + universal ASCII font so
+                // native Metal WSI presents real frames cleanly (`asset_binding = FALLBACK_UNIT_CUBE`).
+                std::vector<ae::gfx::ReifyVertex> cubeVerts;
+                std::vector<uint32_t> cubeIdx;
+                ae::verify::buildProceduralReifyMesh("unit_cube", {1.0f, 1.0f, 1.0f}, 1.0f, 0u, cubeVerts, cubeIdx);
+                (void)metalRenderer.register_static_mesh(
+                    cubeVerts.data(), static_cast<uint32_t>(cubeVerts.size()),
+                    cubeIdx.data(), static_cast<uint32_t>(cubeIdx.size()));
+                ae::gfx::T1PbrMaterial mat{};
+                mat.base_color_factor[0] = 0.72f; mat.base_color_factor[1] = 0.76f;
+                mat.base_color_factor[2] = 0.82f; mat.base_color_factor[3] = 1.0f;
+                mat.pbr_factors[0] = 0.05f; mat.pbr_factors[1] = 0.55f;
+                (void)metalRenderer.register_material(mat);
+
+                fontFilePath = fontPathArg;
+                seedInitialCodepoints(initialTexts);
+                if (!fontFilePath.empty()) {
+                    std::vector<uint32_t> allCps(bakedCodepoints.begin(), bakedCodepoints.end());
+                    ae::ui::FontAtlasConfig fcfg{};
+                    fcfg.atlas_width  = 512u;
+                    fcfg.atlas_height = 512u;
+                    fcfg.em_size_px   = 28.0f;
+                    fcfg.sdf_px_range = 3.0f;
+                    fcfg.gutter_px    = 1u;
+                    fcfg.format       = ae::ui::AtlasFormat::MSDF_RGB8;
+                    if (!uiAtlas.build_from_ttf_file(fontFilePath, allCps, fcfg)) {
+                        metalRenderer.shutdown();
+                        outErrCode = "SCENE_MANIFEST_FONT_LOAD_FAILED";
+                        outErrMsg  = "Failed loading explicit --font TTF file: " + fontFilePath;
+                        return false;
+                    }
+                    metalRenderer.upload_ui_font_atlas_rgb8(
+                        0u, uiAtlas.pixels().data(), uiAtlas.width(), uiAtlas.height(), "play_msdf_font");
+                    useBuiltinAsciiFont = false;
+                } else {
+                    builtinAsciiAtlas.build();
+                    metalRenderer.upload_ui_font_atlas_rgb8(
+                        0u, builtinAsciiAtlas.rgb8.data(),
+                        BuiltinAsciiSdfAtlas::kWidth, BuiltinAsciiSdfAtlas::kHeight,
+                        "play_builtin_ascii_sdf");
+                    useBuiltinAsciiFont = true;
+                }
+                hasUiAtlas    = true;
+                hasAtmosphere = true;
+                atmosphere    = ae::gfx::T1SceneAtmosphere::outdoor_preset();
+                assetBinding  = "FALLBACK_UNIT_CUBE";
+            }
+
+            gpuActive     = true;
+            gpuHardware   = true;
+            renderSource  = "GPU_REAL";
+            gpuDeviceName = metalRenderer.device_info().device_name;
+            gpuDeviceType = "APPLE_METAL_GPU";
+            return true;
 #else
             (void)mLoad; (void)noGpu; (void)isHeadless; (void)wantValidation;
             (void)tier; (void)shaderDirArg; (void)fontPathArg; (void)maxInstances;
-            (void)exeArgv0; (void)win; (void)initialTexts; (void)outErrCode; (void)outErrMsg;
+            (void)exeArgv0; (void)win; (void)initialTexts; (void)rigPoseSym;
+            (void)outErrCode; (void)outErrMsg;
             assetBinding = "UI_ONLY";
             renderSource = "UI_ONLY";
             return true;
@@ -3546,51 +4982,90 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         }
 
         void renderFrame(const std::function<int(double, const AeFrameRecorderV3*, void*)>& invokeBuildFrame,
-                         double alpha, uint64_t tick, bool captureFinalHash) {
+                         double alpha, uint64_t tick, bool captureFinalHash,
+                         const void* currState = nullptr, const void* prevState = nullptr) {
             if (gpuActive) {
 #if defined(AE_CLI_HAS_GFX_INSPECT)
                 ae::gfx::T1FrameRecorder frec;
-                frec.reset(renderW, renderH);
-                frec.set_causal_context(0ULL, tick, 0u);
-                if (hasAtmosphere) frec.set_atmosphere(atmosphere);
-                if (hasUiAtlas) {
-                    frec.set_text_expander([this](const AeFrame2DTextV3& desc, const char* utf8,
-                                                  std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
-                        ae::ui::AeUiDrawList dl;
-                        dl.clear(renderW, renderH, 1.0f);
-                        const ae::ui::AeUiRect clip{0.0f, 0.0f,
-                            static_cast<float>(renderW), static_cast<float>(renderH)};
-                        const float fontPx = (desc.font_px > 0.0f) ? desc.font_px : 16.0f;
-                        dl.push_2d_text_utf8(uiAtlas, desc.elem_id, 10,
-                                             desc.x, desc.y + fontPx, fontPx, clip, desc.color_rgba8,
-                                             std::string_view(utf8 ? utf8 : "", desc.text_byte_len));
-                        for (const auto& c : dl.commands) {
-                            ae::gfx::T1UiDrawCmdGpu gc{};
-                            gc.kind         = c.kind;
-                            gc.flags        = ae::gfx::T1_UI_FLAG_MSDF_RGB8;
-                            gc.texture_id   = 0u;
-                            gc.color_rgba8  = c.color_rgba8;
-                            gc.rect[0]      = c.rect.x; gc.rect[1] = c.rect.y;
-                            gc.rect[2]      = c.rect.w; gc.rect[3] = c.rect.h;
-                            gc.clip_rect[0] = c.clip_rect.x; gc.clip_rect[1] = c.clip_rect.y;
-                            gc.clip_rect[2] = c.clip_rect.w; gc.clip_rect[3] = c.clip_rect.h;
-                            gc.uv_rect[0]   = c.uv_rect.x; gc.uv_rect[1] = c.uv_rect.y;
-                            gc.uv_rect[2]   = c.uv_rect.w; gc.uv_rect[3] = c.uv_rect.h;
-                            gc.sdf_px_range = c.sdf_px_range;
-                            gc.extra[0]     = static_cast<float>(uiAtlas.width());
-                            gc.extra[1]     = static_cast<float>(uiAtlas.height());
-                            outCmds.push_back(gc);
+                auto runBuildIntoRecorder = [&]() {
+                    std::set<uint32_t> frameMissingCps;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        frec.reset(renderW, renderH);
+                        frec.set_causal_context(0ULL, tick, 0u);
+                        if (hasAtmosphere) frec.set_atmosphere(atmosphere);
+                        frameMissingCps.clear();
+                        if (hasUiAtlas) {
+                            frec.set_text_expander([this, &frameMissingCps, pass](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                if (!utf8 || desc.text_byte_len == 0u) return;
+                                if (useBuiltinAsciiFont) {
+                                    appendBuiltinAsciiTextQuadsWithBg(builtinAsciiAtlas, renderW, renderH, desc, utf8, outCmds);
+                                    return;
+                                }
+                                if (pass == 0) {
+                                    for (uint32_t cp : ae::ui::utf8_decode_all(std::string_view(utf8, desc.text_byte_len))) {
+                                        if (cp >= 0x20u && bakedCodepoints.find(cp) == bakedCodepoints.end()) {
+                                            frameMissingCps.insert(cp);
+                                        }
+                                    }
+                                    if (!frameMissingCps.empty()) return;
+                                }
+                                appendTextQuadsWithBg(uiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
                         }
-                    });
+                        AeFrameRecorderV3 v3tbl = frec.make_v3_table();
+                        const int brc = invokeBuildFrame(alpha, &v3tbl, &frec);
+                        if (brc != AE_V3_OK) {
+                            throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(brc));
+                        }
+                        if (frameMissingCps.empty()) break;
+                        (void)rebuildUiAtlasWithCodepoints(frameMissingCps);
+                    }
+                };
+                runBuildIntoRecorder();
+                lastCamera    = frec.camera();
+                hasLastCamera = true;
+                if (dynMeshFn && currState) {
+                    uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
+                    uint64_t dVerHash = 0ULL;
+                    const void* dVerts = nullptr;
+                    const uint32_t* dIdx = nullptr;
+                    if (dynMeshFn(currState, &dMeshId, &dVerHash,
+                                  &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                        dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u &&
+                        (dMeshId != lastDynMeshId || dVerHash != lastDynMeshHash)) {
+                        std::string dmErr;
+                        if (renderer.update_static_mesh(
+                                dMeshId,
+                                reinterpret_cast<const ae::gfx::ReifyVertex*>(dVerts), dVertCnt,
+                                dIdx, dIdxCnt, &dmErr)) {
+                            lastDynMeshId   = dMeshId;
+                            lastDynMeshHash = dVerHash;
+                        }
+                    }
                 }
-                AeFrameRecorderV3 v3tbl = frec.make_v3_table();
-                const int brc = invokeBuildFrame(alpha, &v3tbl, &frec);
-                if (brc != AE_V3_OK) {
-                    throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(brc));
+
+                if (assetBinding == "MANIFEST_VERIFIED" && (probedRig.present || !bindRes.skinned_actors.empty())) {
+                    const auto rrep = ae::verify::applyUnifiedRigPosesToVulkanRecorder(
+                        bindRes, renderer, slotPool, frec,
+                        probedRig.present ? &probedRig : nullptr,
+                        currState, prevState, alpha, tick, pluginTickHz,
+                        "", false, 0.0f, nullptr, false);
+                    if (!rrep.ok) {
+                        throw std::runtime_error("RIG_POSE_APPLY_FAILED: " + rrep.error_message);
+                    }
+                    lastRigPoseHash   = rrep.resolved_rig_hash_64;
+                    lastRigPosedCnt   = rrep.instances_posed;
+                    lastRigMorphedCnt = rrep.instances_morphed;
+                    lastRigClonedCnt  = rrep.cloned_slots_used;
                 }
 
                 ae::gfx::T1FrameStats fstats{};
-                const bool ok = renderer.render_frame(frec, false, swapchainActive, fstats, nullptr, nullptr);
+                ae::gfx::T1ReadbackData rb{};
+                const bool doReadback = captureFinalHash && !swapchainActive;
+                const bool ok = renderer.render_frame(
+                    frec, doReadback, swapchainActive, fstats, doReadback ? &rb : nullptr, nullptr);
                 lastLedger = fstats.ledger;
                 if (!ok) {
                     if (fstats.ledger.has_drops()) {
@@ -3602,6 +5077,116 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     throw std::runtime_error("RENDER_FRAME_FAILED: T1Renderer::render_frame() returned false");
                 }
                 ++framesRendered;
+                if (doReadback && !rb.rgba8.empty()) gpuPixelsObserved = true;
+                if (swapchainActive) ++framesPresented;
+                if (captureFinalHash) {
+                    frameBridge.reset(renderW, renderH, dpiScale, nullptr);
+                    AeFrameRecorderV3 uiTbl = frameBridge.makeV3Recorder();
+                    const int urc = invokeBuildFrame(alpha, &uiTbl, &frameBridge);
+                    if (urc != AE_V3_OK) {
+                        throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(urc));
+                    }
+                    CanonicalBuildFrameHasher h;
+                    AeFrameRecorderV3 hTbl = h.table();
+                    const int hrc = invokeBuildFrame(alpha, &hTbl, &h);
+                    if (hrc != AE_V3_OK) {
+                        throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(hrc));
+                    }
+                    finalFrameSha256 = h.hex();
+                }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+                ae::gfx::T1MetalFrameRecorder frec;
+                auto runBuildIntoRecorder = [&]() {
+                    std::set<uint32_t> frameMissingCps;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        frec.reset(renderW, renderH);
+                        if (hasAtmosphere) frec.set_atmosphere(atmosphere);
+                        frameMissingCps.clear();
+                        if (hasUiAtlas) {
+                            frec.set_text_expander([this, &frameMissingCps, pass](
+                                const AeFrame2DTextV3& desc, const char* utf8,
+                                std::vector<ae::gfx::T1UiDrawCmdGpu>& outCmds) {
+                                if (!utf8 || desc.text_byte_len == 0u) return;
+                                if (useBuiltinAsciiFont) {
+                                    appendBuiltinAsciiTextQuadsWithBg(builtinAsciiAtlas, renderW, renderH, desc, utf8, outCmds);
+                                    return;
+                                }
+                                if (pass == 0) {
+                                    for (uint32_t cp : ae::ui::utf8_decode_all(std::string_view(utf8, desc.text_byte_len))) {
+                                        if (cp >= 0x20u && bakedCodepoints.find(cp) == bakedCodepoints.end()) {
+                                            frameMissingCps.insert(cp);
+                                        }
+                                    }
+                                    if (!frameMissingCps.empty()) return;
+                                }
+                                appendTextQuadsWithBg(uiAtlas, renderW, renderH, desc, utf8, outCmds);
+                            });
+                        }
+                        AeFrameRecorderV3 v3tbl = frec.make_v3_table();
+                        const int brc = invokeBuildFrame(alpha, &v3tbl, &frec);
+                        if (brc != AE_V3_OK) {
+                            throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(brc));
+                        }
+                        if (frameMissingCps.empty()) break;
+                        (void)rebuildUiAtlasWithCodepoints(frameMissingCps);
+                    }
+                };
+                runBuildIntoRecorder();
+                lastCamera    = frec.camera();
+                hasLastCamera = true;
+                if (dynMeshFn && currState) {
+                    uint32_t dMeshId = 0u, dVertCnt = 0u, dIdxCnt = 0u;
+                    uint64_t dVerHash = 0ULL;
+                    const void* dVerts = nullptr;
+                    const uint32_t* dIdx = nullptr;
+                    if (dynMeshFn(currState, &dMeshId, &dVerHash,
+                                  &dVerts, &dVertCnt, &dIdx, &dIdxCnt) == 1 &&
+                        dVerts && dVertCnt > 0u && dIdx && dIdxCnt > 0u &&
+                        (dMeshId != lastDynMeshId || dVerHash != lastDynMeshHash)) {
+                        std::string dmErr;
+                        if (metalRenderer.update_static_mesh(
+                                dMeshId,
+                                reinterpret_cast<const ae::gfx::ReifyVertex*>(dVerts), dVertCnt,
+                                dIdx, dIdxCnt, &dmErr)) {
+                            lastDynMeshId   = dMeshId;
+                            lastDynMeshHash = dVerHash;
+                        }
+                    }
+                }
+
+                if (assetBinding == "MANIFEST_VERIFIED" && (probedRig.present || !bindRes.skinned_actors.empty())) {
+                    const auto rrep = ae::verify::applyUnifiedRigPosesToMetalRecorder(
+                        bindRes, metalRenderer, slotPool, frec,
+                        probedRig.present ? &probedRig : nullptr,
+                        currState, prevState, alpha, tick, pluginTickHz,
+                        "", false, 0.0f, nullptr, false);
+                    if (!rrep.ok) {
+                        throw std::runtime_error("RIG_POSE_APPLY_FAILED: " + rrep.error_message);
+                    }
+                    lastRigPoseHash   = rrep.resolved_rig_hash_64;
+                    lastRigPosedCnt   = rrep.instances_posed;
+                    lastRigMorphedCnt = rrep.instances_morphed;
+                    lastRigClonedCnt  = rrep.cloned_slots_used;
+                }
+
+                ae::gfx::T1FrameStats fstats{};
+                ae::gfx::T1ReadbackData rb{};
+                const bool doReadback = captureFinalHash && !swapchainActive;
+                const bool ok = swapchainActive
+                    ? metalRenderer.present_frame(frec, fstats)
+                    : metalRenderer.render_frame(frec, doReadback, fstats, doReadback ? &rb : nullptr);
+                lastLedger = fstats.ledger;
+                if (!ok) {
+                    if (fstats.ledger.has_drops()) {
+                        throw std::runtime_error(
+                            std::string("SUBMISSION_LEDGER_DROPPED: Strict submission rejected frame with ") +
+                            std::to_string(fstats.ledger.total_dropped()) + " dropped item(s); first_error=" +
+                            ae::gfx::submission_drop_reason_name(fstats.ledger.first_error.reason));
+                    }
+                    throw std::runtime_error("RENDER_FRAME_FAILED: T1MetalRenderer render/present returned false");
+                }
+                ++framesRendered;
+                if (doReadback && !rb.rgba8.empty()) gpuPixelsObserved = true;
                 if (swapchainActive) ++framesPresented;
                 if (captureFinalHash) {
                     frameBridge.reset(renderW, renderH, dpiScale, nullptr);
@@ -3622,12 +5207,16 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return;
             }
 
-            (void)tick;
+            (void)tick; (void)currState; (void)prevState;
             frameBridge.reset(renderW, renderH, dpiScale, nullptr);
             AeFrameRecorderV3 v3rec = frameBridge.makeV3Recorder();
             const int brc = invokeBuildFrame(alpha, &v3rec, &frameBridge);
             if (brc != AE_V3_OK) {
                 throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(brc));
+            }
+            if (frameBridge.frame().has_camera) {
+                lastCamera    = frameBridge.frame().camera;
+                hasLastCamera = true;
             }
             ++framesRendered;
             if (captureFinalHash) {
@@ -3642,35 +5231,57 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         }
 
         void appendReportFields(Json& rep) const {
-            rep["asset_binding"]    = assetBinding;
+            rep["asset_binding"]       = assetBinding;
             if (hasManifestData && !manifestSha256.empty()) {
                 rep["manifest_sha256"] = manifestSha256;
             }
-            rep["render_source"]    = renderSource;
-            rep["gpu_available"]    = gpuHardware;
-            rep["frames_rendered"]  = static_cast<int64_t>(framesRendered);
-            rep["frames_presented"] = static_cast<int64_t>(framesPresented);
-            rep["frame_2d_rects"]   = static_cast<int64_t>(frameBridge.frame().rects_2d.size());
-            rep["frame_2d_texts"]   = static_cast<int64_t>(frameBridge.frame().texts_2d.size());
+            rep["render_source"]       = renderSource;
+            rep["gpu_available"]       = gpuHardware;
+            rep["gpu_pixels_observed"] = gpuPixelsObserved;
+            rep["frames_rendered"]     = static_cast<int64_t>(framesRendered);
+            rep["frames_presented"]    = static_cast<int64_t>(framesPresented);
+            rep["frame_2d_rects"]      = static_cast<int64_t>(frameBridge.frame().rects_2d.size());
+            rep["frame_2d_texts"]      = static_cast<int64_t>(frameBridge.frame().texts_2d.size());
             if (!finalFrameSha256.empty()) {
-                rep["final_frame_sha256"] = finalFrameSha256;
+                rep["final_frame_sha256"]  = noGpuRequested ? Json(nullptr) : Json(finalFrameSha256);
+                rep["submitted_draw_hash"] = finalFrameSha256;
+            }
+            if (lastRigPoseHash != 0ULL) {
+                Json rj = Json::object();
+                rj["instances_posed"]      = static_cast<int64_t>(lastRigPosedCnt);
+                rj["instances_morphed"]    = static_cast<int64_t>(lastRigMorphedCnt);
+                rj["cloned_slots_used"]    = static_cast<int64_t>(lastRigClonedCnt);
+                rj["resolved_rig_hash_64"] = hexU64(lastRigPoseHash);
+                rep["rig_pose"]            = std::move(rj);
             }
 #if defined(AE_CLI_HAS_GFX_INSPECT)
             if (gpuActive || !gpuDeviceName.empty()) {
+                rep["backend"]             = "vulkan";
                 rep["gpu_device_name"]     = gpuDeviceName;
                 rep["gpu_device_type"]     = gpuDeviceType;
                 rep["submission_ledger"]   = ae::verify::submissionLedgerToJson(lastLedger);
                 rep["validation_errors"]   = static_cast<int64_t>(gpuActive ? vkDev.validation_error_count() : validationErrors);
                 rep["validation_warnings"] = static_cast<int64_t>(gpuActive ? vkDev.validation_warning_count() : validationWarnings);
             }
+#elif defined(AE_CLI_HAS_METAL_GFX)
+            if (gpuActive || !gpuDeviceName.empty()) {
+                rep["backend"]             = "metal";
+                rep["gpu_device_name"]     = gpuDeviceName;
+                rep["gpu_device_type"]     = gpuDeviceType;
+                rep["submission_ledger"]   = ae::verify::submissionLedgerToJson(lastLedger);
+                rep["validation_errors"]   = static_cast<int64_t>(0);
+                rep["validation_warnings"] = static_cast<int64_t>(0);
+            }
 #endif
         }
     };
 
     PlayRenderSink renderSink;
-    renderSink.renderW  = static_cast<uint32_t>(std::max(1, pxW));
-    renderSink.renderH  = static_cast<uint32_t>(std::max(1, pxH));
-    renderSink.dpiScale = dpi;
+    renderSink.renderW   = static_cast<uint32_t>(std::max(1, pxW));
+    renderSink.renderH   = static_cast<uint32_t>(std::max(1, pxH));
+    renderSink.dpiScale  = dpi;
+    renderSink.dynMeshFn = reinterpret_cast<DynamicMeshV1Fn>(
+        plugin->lookupSymbol("ae_dynamic_mesh_v1_entry"));
 
     auto collectInitialTexts = [&](auto&& buildInitial) -> std::vector<std::string> {
         ae::ui::UiFrameRecorderBridge probe;
@@ -3685,10 +5296,40 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     };
 
     ae::audio::TickAudioPipeline audioPipe(seed, 16384u, false);
+    {
+        const auto& pclk = plugin->spec().clock;
+        const uint32_t clkBlock = (pclk.audio_block_frames > 0u) ? pclk.audio_block_frames : ae::audio::kDeviceBlockFrames;
+        if (!audioPipe.configureClock(pclk.tick_num, pclk.tick_den, pclk.audio_sample_hz, clkBlock)) {
+            return emitPlayError(
+                "UNSUPPORTED_AUDIO_CLOCK",
+                "Plugin rational audio clock (" + std::to_string(pclk.tick_num) + "/" +
+                    std::to_string(pclk.tick_den) + "s @ " + std::to_string(pclk.audio_sample_hz) +
+                    "Hz, block=" + std::to_string(clkBlock) + ") is not supported by TickAudioPipeline",
+                1);
+        }
+    }
 
     if (!replayPath.empty() && !resumeSavePath.empty()) {
         // Explicit ATOMIC SAVE + WAL REPLAY mode (LSS2 baseline snapshot + .aei3 WAL tape tail).
+        ae::session::WalTickMode resolvedMode = ae::session::WalTickMode::Auto;
+        bool parsedBoth = false;
+        ae::session::SaveV3 sv;
+        ae::session::TapeV3 tp;
+        try {
+            sv = ae::session::SaveV3::read(resumeSavePath);
+            tp = ae::session::TapeV3::read(replayPath);
+            parsedBoth = true;
+        } catch (...) {
+            // Defer tampered/corrupt save or tape diagnostics to replaySaveWithWalFilesV3.
+        }
+        if (parsedBoth) {
+            std::string mErrCode, mErrMsg;
+            if (!resolveSaveWalTickMode(sv, tp, resolvedMode, mErrCode, mErrMsg)) {
+                return emitPlayError(mErrCode, mErrMsg, 1);
+            }
+        }
         ae::session::SaveWalReplayOptions walOpts{};
+        walOpts.tick_mode = resolvedMode;
         const auto wres = ae::session::replaySaveWithWalFilesV3(
             plugin, resumeSavePath, replayPath, cfgBytes, dpBytes, walOpts, nullptr);
         if (!wres.ok) {
@@ -3696,7 +5337,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                                  wres.message, 1);
         }
         if (!saveOutPath.empty()) {
-            wres.final_save.write(saveOutPath);
+            writeSaveV3Atomic(wres.final_save, saveOutPath);
         }
         Json rep = Json::object();
         rep["protocol"]               = "reify-play/v1";
@@ -3768,7 +5409,8 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         std::string gErrCode, gErrMsg;
         if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                            tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                           initTexts, gErrCode, gErrMsg)) {
+                                           initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                           plugin->tickHz(), gErrCode, gErrMsg)) {
             return emitPlayError(gErrCode, gErrMsg, 1, "MANIFEST_ERROR");
         }
 
@@ -3790,10 +5432,16 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
             if (!step.advanced) break;
             ++ticksRun;
+            if (renderSink.hasLastCamera) {
+                updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+            }
             for (const auto& aev : step.audio_events) {
                 audioPipe.submitCueEvent(aev, tape.header.seed, 0.7f);
             }
-            const uint32_t blocks = audioPipe.advanceTick();
+            const uint32_t blocks = audioPipe.advanceTick(
+                nullptr,
+                step.audio_pcm.empty() ? nullptr : step.audio_pcm.data(),
+                static_cast<uint32_t>(step.audio_pcm.size() / 2u));
             if (ringOpened) {
                 fakeDev.pumpDirect(static_cast<int>(blocks * ae::audio::kDeviceBlockFrames));
             }
@@ -3801,7 +5449,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return plugin->api()->build_frame
                     ? plugin->api()->build_frame(cstep.state(), cstep.prevState(), alpha, rec, ctx)
                     : AE_V3_OK;
-            }, 1.0, step.summary.tick, false);
+            }, 1.0, step.summary.tick, false, cstep.state(), cstep.prevState());
+            if (renderSink.hasLastCamera) {
+                updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+            }
         }
         ae::core::CanonicalTrailingOutputV3 trailing{};
         const auto terr = cstep.applyTrailingBoundary(&trailing);
@@ -3817,7 +5468,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 return plugin->api()->build_frame
                     ? plugin->api()->build_frame(cstep.state(), cstep.prevState(), alpha, rec, ctx)
                     : AE_V3_OK;
-            }, 1.0, ticksRun, true);
+            }, 1.0, ticksRun, true, cstep.state(), cstep.prevState());
         } else {
             renderSink.frameBridge.reset(renderSink.renderW, renderSink.renderH, dpi, nullptr);
             AeFrameRecorderV3 uiTbl = renderSink.frameBridge.makeV3Recorder();
@@ -3854,7 +5505,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             outSave.config_xxh3_64    = cr.config_hash;
             outSave.data_pack_xxh3_64 = cr.data_pack_hash;
             outSave.payload           = std::move(savePayload);
-            outSave.write(saveOutPath);
+            writeSaveV3Atomic(outSave, saveOutPath);
         }
         renderSink.shutdown();
 
@@ -3893,27 +5544,51 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     }
 
     // Unified ActionMap shared by BOTH realtime loop and deterministic injected loop (zero implicit action 1!).
+    // All directional/action keys emit release events (emitOnRelease=true), carry distinct per-key tags in v[2],
+    // and recompute live 2D directional axes across held keys so releasing A while holding W preserves W.
     ae::platform::AeActionMap actionMap;
-    actionMap.bindButton({"A",           1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"D",           2u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"W",           1u, 0u, { 0, 1, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"S",           2u, 0u, { 0,-1, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Left",        1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Right",       2u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Up",          1u, 0u, { 0, 1, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Down",        2u, 0u, { 0,-1, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Space",       1u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Enter",       3u, 0u, { 3, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"E",           4u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"Q",           6u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"1",           1u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"2",           2u, 0u, { 2, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"3",           3u, 0u, { 3, 0, 0, 0}, {0, 0, 0, 0}, false, false});
-    actionMap.bindButton({"MouseLeft",   10u, 1u, {1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
-    actionMap.bindButton({"MouseRight",  11u, 1u, {2, 0, 0, 0}, {0, 0, 0, 0}, true, false});
-    actionMap.bindButton({"MouseMiddle", 12u, 1u, {3, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"A",           1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, static_cast<int64_t>('A')});
+    actionMap.bindButton({"D",           2u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, static_cast<int64_t>('D')});
+    actionMap.bindButton({"W",           1u, 0u, { 0, 1, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, static_cast<int64_t>('W')});
+    actionMap.bindButton({"S",           2u, 0u, { 0,-1, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, static_cast<int64_t>('S')});
+    actionMap.bindButton({"Left",        1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, 0x101});
+    actionMap.bindButton({"Right",       2u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, 0x102});
+    actionMap.bindButton({"Up",          1u, 0u, { 0, 1, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, 0x103});
+    actionMap.bindButton({"Down",        2u, 0u, { 0,-1, 0, 0}, {0, 0, 0, 0}, true,  false, 1u, 0x104});
+    actionMap.bindButton({"Space",       7u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"Enter",       8u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"Escape",      9u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  true });
+    actionMap.bindButton({"E",           4u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"Q",           6u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"Shift",      14u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"RShift",     14u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"Tab",        15u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"R",          16u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"1",           1u, 0u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"2",           2u, 0u, { 2, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"3",           3u, 0u, { 3, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"MouseLeft",  10u, 1u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"MouseRight", 11u, 1u, { 2, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"MouseMiddle",12u, 1u, { 3, 0, 0, 0}, {0, 0, 0, 0}, true,  false});
+    actionMap.bindButton({"PadSouth",        7u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadEast",         9u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadWest",         1u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadNorth",       16u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadLeftShoulder", 6u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadRightShoulder",4u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadStart",        8u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, true });
+    actionMap.bindButton({"PadBack",        15u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false});
+    actionMap.bindButton({"PadLeftSide",     1u, 2u, {-1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 2u, 0x201});
+    actionMap.bindButton({"PadRightSide",    2u, 2u, { 1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 2u, 0x202});
+    actionMap.bindButton({"PadUp",           1u, 2u, { 0, 1, 0, 0}, {0, 0, 0, 0}, true, false, 2u, 0x203});
+    actionMap.bindButton({"PadDown",         2u, 2u, { 0,-1, 0, 0}, {0, 0, 0, 0}, true, false, 2u, 0x204});
+    actionMap.bindAxis({"PadLeft",         18u, 2u, 1000});
+    actionMap.bindAxis({"PadRight",        19u, 2u, 1000});
+    actionMap.bindAxis({"PadLeftTrigger",  20u, 2u, 1000});
+    actionMap.bindAxis({"PadRightTrigger", 21u, 2u, 1000});
     actionMap.bindTextCommit(5u, 0u);
     actionMap.bindPointerMotion(13u, 1u);
+    actionMap.bindWheel(17u, 1u);
 
     // Deterministic exact-tick injected path (`--inject-key` / `--inject-mouse` / `--inject-cmd`):
     // Routes window inputs through the EXACT same Window::next -> AeActionMap::translate path as realtime,
@@ -3928,17 +5603,53 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             hasLoadedInjSave = true;
         }
         const uint64_t effectiveSeed = hasLoadedInjSave ? loadedInjSave.seed : seed;
+        const uint64_t baseTick      = hasLoadedInjSave ? loadedInjSave.tick : 0ULL;
+        const uint64_t endTickExcl   = isPaused ? (baseTick + 1ULL) : (baseTick + totalTicks);
+        for (const auto& ks : injectedKeys) {
+            if (ks.tick < baseTick || ks.tick >= endTickExcl) {
+                return emitPlayError(
+                    "INJECT_TICK_OUT_OF_RANGE",
+                    "--inject-key tick " + std::to_string(ks.tick) + " outside active session window [" +
+                        std::to_string(baseTick) + ", " + std::to_string(endTickExcl) + ")",
+                    1);
+            }
+        }
+        for (const auto& ms : injectedMice) {
+            if (ms.tick < baseTick || ms.tick >= endTickExcl) {
+                return emitPlayError(
+                    "INJECT_TICK_OUT_OF_RANGE",
+                    "--inject-mouse tick " + std::to_string(ms.tick) + " outside active session window [" +
+                        std::to_string(baseTick) + ", " + std::to_string(endTickExcl) + ")",
+                    1);
+            }
+        }
+        for (const auto& cs : injectedCmds) {
+            if (cs.tick < baseTick || cs.tick >= endTickExcl) {
+                return emitPlayError(
+                    "INJECT_TICK_OUT_OF_RANGE",
+                    "--inject-cmd tick " + std::to_string(cs.tick) + " outside active session window [" +
+                        std::to_string(baseTick) + ", " + std::to_string(endTickExcl) + ")",
+                    1);
+            }
+        }
         ae::session::StepperV3 stepper(plugin, effectiveSeed, cfgBytes, dpBytes,
                                        hasLoadedInjSave ? &loadedInjSave : nullptr);
+        audioPipe.resetAtTick(effectiveSeed, baseTick, false);
 
         const auto initTexts = collectInitialTexts([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) {
-            stepper.buildFrame(alpha, rec, ctx);
+            const int brc = stepper.buildFrame(alpha, rec, ctx);
+            if (brc != AE_V3_OK) {
+                throw std::runtime_error("BUILD_FRAME_FAILED: initial build_frame() returned rc=" + std::to_string(brc));
+            }
         });
         std::string gErrCode, gErrMsg;
         if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                            tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                           initTexts, gErrCode, gErrMsg)) {
-            return emitPlayError(gErrCode, gErrMsg, 1, "MANIFEST_ERROR");
+                                           initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                           plugin->tickHz(), gErrCode, gErrMsg)) {
+            const char* ab = (gErrCode.find("MANIFEST") != std::string::npos || gErrCode.find("SCENE_MANIFEST") != std::string::npos)
+                ? "MANIFEST_ERROR" : "GPU_INIT_FAILED";
+            return emitPlayError(gErrCode, gErrMsg, 1, ab);
         }
 
         ae::audio::FakeSound fakeDev(0.0, false);
@@ -3965,7 +5676,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             {
                 ae::platform::Happen pre{};
                 while (window.next(pre)) {
-                    actionMap.translate(pre, t, nextCmdId, tickEvs, tickPl);
+                    actionMap.translate(pre, t, nextCmdId, tickEvs, tickPl, nullptr, window.focused());
                 }
             }
             for (const auto& ks : injectedKeys) {
@@ -3988,7 +5699,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 ae::platform::Happen h{};
                 while (window.next(h)) {
                     const size_t beforeEv = tickEvs.size();
-                    actionMap.translate(h, t, nextCmdId, tickEvs, tickPl);
+                    actionMap.translate(h, t, nextCmdId, tickEvs, tickPl, nullptr, window.focused());
                     if (ks.has_action_override && tickEvs.size() > beforeEv) {
                         for (size_t k = beforeEv; k < tickEvs.size(); ++k) {
                             tickEvs[k].action = ks.action_override;
@@ -4036,7 +5747,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 const size_t beforeMouse = tickEvs.size();
                 ae::platform::Happen h{};
                 while (window.next(h)) {
-                    actionMap.translate(h, t, nextCmdId, tickEvs, tickPl);
+                    actionMap.translate(h, t, nextCmdId, tickEvs, tickPl, nullptr, window.focused());
                 }
                 Json item = Json::object();
                 item["tick"]   = static_cast<int64_t>(t);
@@ -4076,10 +5787,10 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         };
 
         if (isPaused) {
-            // 0/1 PAUSED with injected inputs: apply tick-0 paused commands without advancing ticks.
+            // 0/1 PAUSED with injected inputs: apply baseTick paused commands without advancing ticks.
             std::vector<AeInputEventV3> tickEvs;
             std::vector<uint8_t>        tickPl;
-            collectTickInjections(0u, tickEvs, tickPl);
+            collectTickInjections(baseTick, tickEvs, tickPl);
             for (const auto& ev : tickEvs) {
                 AeInputEventV3 pev = ev;
                 pev.tick  = 0u;
@@ -4103,15 +5814,20 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 tapeEvents.push_back(pev);
             }
             finalStateHash = stepper.lastCommitted().state_hash_64;
-            renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                stepper.buildFrame(alpha, rec, ctx);
-                return AE_V3_OK;
-            }, 1.0, 0u, true);
+            {
+                auto snap = stepper.acquireCommittedSnapshot();
+                const uint64_t snapTick = snap ? snap->committed_tick : 0u;
+                renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
+                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+            }
         } else {
             for (uint64_t t = 0u; t < totalTicks; ++t) {
+                const uint64_t absTick = baseTick + t;
                 std::vector<AeInputEventV3> tickEvs;
                 std::vector<uint8_t>        tickPl;
-                collectTickInjections(t, tickEvs, tickPl);
+                collectTickInjections(absTick, tickEvs, tickPl);
 
                 stepper.begin(tickEvs, tickPl, speed);
                 ae::session::CommittedStepV3 cs = stepper.commit();
@@ -4119,7 +5835,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
 
                 for (const auto& ev : cs.events) {
                     AeInputEventV3 te = ev;
-                    te.tick = cs.tick;
+                    te.tick = (cs.tick >= baseTick) ? (cs.tick - baseTick) : 0ULL;
                     if (ev.payload_len > 0u && ev.payload_offset + ev.payload_len <= cs.payload.size()) {
                         te.payload_offset = static_cast<uint32_t>(tapePayload.size());
                         tapePayload.insert(tapePayload.end(),
@@ -4139,6 +5855,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     if (cr.status == AE_CMD_ACCEPTED) ++acceptedCommands;
                     else ++rejectedCommands;
                 }
+                if (renderSink.hasLastCamera) {
+                    updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+                }
                 if (!cs.audioEvents.empty()) {
                     audioEventsChain.update(cs.audioEvents.data(), cs.audioEvents.size() * sizeof(AeAudioEventV3));
                     for (const auto& aev : cs.audioEvents) {
@@ -4148,21 +5867,32 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                 if (!cs.audioPcm.empty()) {
                     refPcmChain.update(cs.audioPcm.data(), cs.audioPcm.size() * sizeof(float));
                 }
-                const uint32_t blocks = audioPipe.advanceTick();
+                const uint32_t blocks = audioPipe.advanceTick(
+                    nullptr,
+                    cs.audioPcm.empty() ? nullptr : cs.audioPcm.data(),
+                    static_cast<uint32_t>(cs.audioPcm.size() / 2u));
                 if (ringOpened) {
                     fakeDev.pumpDirect(static_cast<int>(blocks * ae::audio::kDeviceBlockFrames));
                 }
 
                 const bool isLast = (t + 1u == totalTicks);
+                auto snap = stepper.acquireCommittedSnapshot();
+                const uint64_t snapTick = snap ? snap->committed_tick : cs.summary.tick;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                    stepper.buildFrame(alpha, rec, ctx);
-                    return AE_V3_OK;
-                }, 1.0, cs.summary.tick, isLast);
+                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, 1.0, snapTick, isLast, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+                if (renderSink.hasLastCamera) {
+                    updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+                }
             }
         }
         fakeDev.close();
 
         if (!recordPath.empty()) {
+            if (baseTick > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                return emitPlayError("TAPE_BASE_TICK_OVERFLOW", "base_tick exceeds uint32 header range", 1);
+            }
             ae::session::TapeV3 tape{};
             std::memcpy(tape.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
             tape.header.version           = AE_INPUT_TAPE_V3_VERSION;
@@ -4176,6 +5906,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             tape.header.payload_bytes     = static_cast<uint32_t>(tapePayload.size());
             tape.header.speed_num         = speed.speed_num;
             tape.header.speed_den         = speed.speed_den;
+            tape.header._pad0             = static_cast<uint32_t>(baseTick);
             std::snprintf(tape.header.game_id, sizeof(tape.header.game_id), "%.*s",
                           static_cast<int>(sizeof(tape.header.game_id) - 1), plugin->spec().game_id);
             tape.events        = tapeEvents;
@@ -4184,7 +5915,7 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         }
 
         if (!saveOutPath.empty()) {
-            stepper.save().write(saveOutPath);
+            writeSaveV3Atomic(stepper.save(), saveOutPath);
         }
 
         renderSink.shutdown();
@@ -4209,6 +5940,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         rep["injected_keys"]          = injectedLog;
         rep["ticks_committed"]        = static_cast<int64_t>(ticksCommitted);
         rep["advanced_ticks"]         = static_cast<int64_t>(ticksCommitted);
+        rep["base_tick"]              = static_cast<int64_t>(baseTick);
+        rep["final_tick"]             = static_cast<int64_t>(baseTick + ticksCommitted);
+        rep["relative_mouse"]         = window.relativeMouseMode();
         rep["paused"]                 = isPaused;
         rep["amended_frames"]         = static_cast<int64_t>(0);
         rep["final_state_hash_64"]    = hexU64(finalStateHash);
@@ -4237,9 +5971,12 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         hasLoadedResumeSave = true;
     }
 
+    const uint64_t rtEffectiveSeed = hasLoadedResumeSave ? loadedResumeSave.seed : seed;
+    const uint64_t rtBaseTick      = hasLoadedResumeSave ? loadedResumeSave.tick : 0ULL;
+
     ae::session::SessionRequestV3 sreq;
     sreq.plugin        = plugin;
-    sreq.seed          = hasLoadedResumeSave ? loadedResumeSave.seed : seed;
+    sreq.seed          = rtEffectiveSeed;
     sreq.configBytes   = cfgBytes;
     sreq.dataPackBytes = dpBytes;
     sreq.resumeSave    = hasLoadedResumeSave ? &loadedResumeSave : nullptr;
@@ -4249,15 +5986,22 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     sreq.initialSpeed  = speed;
 
     auto session = ae::session::SessionV3::open(std::move(sreq));
+    audioPipe.resetAtTick(rtEffectiveSeed, rtBaseTick, false);
 
     const auto initTexts = collectInitialTexts([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) {
-        session->buildFrame(alpha, rec, ctx);
+        const int brc = session->buildFrame(alpha, rec, ctx);
+        if (brc != AE_V3_OK) {
+            throw std::runtime_error("BUILD_FRAME_FAILED: initial build_frame() returned rc=" + std::to_string(brc));
+        }
     });
     std::string gErrCode, gErrMsg;
     if (!renderSink.initGpuIfRequested(hasManifest, manifestLoad, forceNoGpu, headless, wantVal,
                                        tierStr, shaderArg, fontArg, maxInstArg, argv0, window,
-                                       initTexts, gErrCode, gErrMsg)) {
-        return emitPlayError(gErrCode, gErrMsg, 1, "MANIFEST_ERROR");
+                                       initTexts, plugin->lookupSymbol(AE_RIG_POSE_V1_SYMBOL),
+                                       plugin->tickHz(), gErrCode, gErrMsg)) {
+        const char* ab = (gErrCode.find("MANIFEST") != std::string::npos || gErrCode.find("SCENE_MANIFEST") != std::string::npos)
+            ? "MANIFEST_ERROR" : "GPU_INIT_FAILED";
+        return emitPlayError(gErrCode, gErrMsg, 1, ab);
     }
 
     std::unique_ptr<ae::audio::FakeSound> fakeDev;
@@ -4288,17 +6032,19 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     if (headlessPausedNoResume) {
         // Bounded immediate deterministic exit for `--headless-window --speed 0/1` without resume event:
         // renders 1 frame from the initial committed snapshot and terminates immediately (no infinite wait!).
-        uint64_t gen = 0u;
+        auto snap = session->acquireCommittedSnapshot();
+        const uint64_t snapTick = snap ? snap->committed_tick : 0u;
         renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-            session->buildFrame(alpha, rec, ctx, &gen);
-            return AE_V3_OK;
-        }, 1.0, 0u, true);
-        lastRenderedGen = gen;
+            if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
+            return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+        }, 1.0, snapTick, true, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+        lastRenderedGen = snap ? snap->generation : 0u;
     } else {
         session->start();
         uint32_t nextCmdId = 1u;
         uint64_t lastAudioTick = 0;
         bool quitRequested = false;
+        auto lastTickWall = std::chrono::steady_clock::now();
 
         while (!quitRequested) {
             ae::platform::Happen h{};
@@ -4308,12 +6054,19 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
                     break;
                 }
                 if (h.kind == ae::platform::Happen::Resized) {
-                    pxW = h.pixelWidth;
-                    pxH = h.pixelHeight;
+                    if (h.pixelWidth > 0 && h.pixelHeight > 0) {
+                        std::string rErr;
+                        if (renderSink.resize(static_cast<uint32_t>(h.pixelWidth),
+                                              static_cast<uint32_t>(h.pixelHeight), &rErr)) {
+                            pxW = h.pixelWidth;
+                            pxH = h.pixelHeight;
+                        }
+                    }
                 }
                 std::vector<AeInputEventV3> evs;
                 std::vector<uint8_t> pl;
-                actionMap.translate(h, session->stats().ticksCommitted, nextCmdId, evs, pl);
+                actionMap.translate(h, rtBaseTick + session->stats().ticksCommitted, nextCmdId,
+                                    evs, pl, nullptr, window.focused());
                 for (const auto& ev : evs) {
                     std::vector<uint8_t> slice;
                     if (ev.payload_len > 0u && ev.payload_offset + ev.payload_len <= pl.size()) {
@@ -4325,26 +6078,49 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
             }
 
             const auto committedSteps = session->committed(lastAudioTick);
+            if (!committedSteps.empty()) {
+                lastTickWall = std::chrono::steady_clock::now();
+            }
+            if (renderSink.hasLastCamera) {
+                updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+            }
             for (const auto& cs : committedSteps) {
                 for (const auto& aev : cs.audioEvents) {
-                    audioPipe.submitCueEvent(aev, seed, 0.7f);
+                    audioPipe.submitCueEvent(aev, rtEffectiveSeed, 0.7f);
                 }
-                const uint32_t blocks = audioPipe.advanceTick();
+                const uint32_t blocks = audioPipe.advanceTick(
+                    nullptr,
+                    cs.audioPcm.empty() ? nullptr : cs.audioPcm.data(),
+                    static_cast<uint32_t>(cs.audioPcm.size() / 2u));
                 if (fakeDev) {
                     fakeDev->pumpDirect(static_cast<int>(blocks * ae::audio::kDeviceBlockFrames));
                 }
                 lastAudioTick = cs.tick + 1u;
             }
 
-            // Per-frame live render from generation-tagged immutable committed snapshot pair
+            // Per-frame live render from a single generation-locked immutable committed snapshot pair
+            // so build_frame, rig_pose_v1, and frame hashing NEVER mix ticks N and N+1.
             const uint64_t curGen = session->committedSnapshotGeneration();
-            if (curGen != lastRenderedGen || renderSink.framesRendered == 0u) {
-                uint64_t renderedGen = 0u;
+            if (renderSink.swapchainActive || curGen != lastRenderedGen || renderSink.framesRendered == 0u) {
+                double interpAlpha = 1.0;
+                const AeHostSpeedV3 curSpd = session->currentSpeed();
+                if (!headless && curSpd.speed_num > 0u && curSpd.speed_den > 0u) {
+                    const double elapsedSec = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - lastTickWall).count();
+                    const double rateHz = static_cast<double>(plugin->tickHz() ? plugin->tickHz() : 60u) *
+                                          (static_cast<double>(curSpd.speed_num) / static_cast<double>(curSpd.speed_den));
+                    interpAlpha = std::clamp(elapsedSec * rateHz, 0.0, 1.0);
+                }
+                auto snap = session->acquireCommittedSnapshot();
+                const uint64_t snapTick = snap ? snap->committed_tick : lastAudioTick;
                 renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                    session->buildFrame(alpha, rec, ctx, &renderedGen);
-                    return AE_V3_OK;
-                }, 1.0, lastAudioTick, false);
-                lastRenderedGen = renderedGen;
+                    if (!plugin->api()->build_frame || !snap) return AE_V3_OK;
+                    return plugin->api()->build_frame(snap->curr_state, snap->prev_state, alpha, rec, ctx);
+                }, interpAlpha, snapTick, false, snap ? snap->curr_state : nullptr, snap ? snap->prev_state : nullptr);
+                if (renderSink.hasLastCamera) {
+                    updateAudioListenerFromCamera(renderSink.lastCamera, audioPipe);
+                }
+                lastRenderedGen = snap ? snap->generation : curGen;
             }
 
             const auto ph = session->phase();
@@ -4358,31 +6134,48 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         // Drain any final committed steps into audio pipeline
         for (const auto& cs : session->committed(lastAudioTick)) {
             for (const auto& aev : cs.audioEvents) {
-                audioPipe.submitCueEvent(aev, seed, 0.7f);
+                audioPipe.submitCueEvent(aev, rtEffectiveSeed, 0.7f);
             }
-            const uint32_t blocks = audioPipe.advanceTick();
+            const uint32_t blocks = audioPipe.advanceTick(
+                nullptr,
+                cs.audioPcm.empty() ? nullptr : cs.audioPcm.data(),
+                static_cast<uint32_t>(cs.audioPcm.size() / 2u));
             if (fakeDev) {
                 fakeDev->pumpDirect(static_cast<int>(blocks * ae::audio::kDeviceBlockFrames));
             }
             lastAudioTick = cs.tick + 1u;
         }
 
-        // Ensure final committed snapshot is rendered and hashed deterministically
-        const uint64_t finalGen = session->committedSnapshotGeneration();
-        if (finalGen != lastRenderedGen || renderSink.framesRendered == 0u) {
-            uint64_t renderedGen = 0u;
+        // Ensure final committed snapshot is rendered and hashed deterministically from ONE immutable snapshot.
+        auto finalSnap = session->acquireCommittedSnapshot();
+        const uint64_t finalGen = finalSnap ? finalSnap->generation : session->committedSnapshotGeneration();
+        const uint64_t finalTick = finalSnap ? finalSnap->committed_tick : lastAudioTick;
+        if (finalGen != lastRenderedGen || renderSink.framesRendered == 0u ||
+            (renderSink.gpuActive && !renderSink.swapchainActive && !renderSink.gpuPixelsObserved)) {
             renderSink.renderFrame([&](double alpha, const AeFrameRecorderV3* rec, void* ctx) -> int {
-                session->buildFrame(alpha, rec, ctx, &renderedGen);
-                return AE_V3_OK;
-            }, 1.0, lastAudioTick, true);
-            lastRenderedGen = renderedGen;
+                if (!plugin->api()->build_frame || !finalSnap) return AE_V3_OK;
+                return plugin->api()->build_frame(finalSnap->curr_state, finalSnap->prev_state, alpha, rec, ctx);
+            }, 1.0, finalTick, true, finalSnap ? finalSnap->curr_state : nullptr, finalSnap ? finalSnap->prev_state : nullptr);
+            lastRenderedGen = finalGen;
         } else {
             renderSink.frameBridge.reset(renderSink.renderW, renderSink.renderH, dpi, nullptr);
             AeFrameRecorderV3 uiTbl = renderSink.frameBridge.makeV3Recorder();
-            session->buildFrame(1.0, &uiTbl, &renderSink.frameBridge);
+            if (plugin->api()->build_frame && finalSnap) {
+                const int urc = plugin->api()->build_frame(
+                    finalSnap->curr_state, finalSnap->prev_state, 1.0, &uiTbl, &renderSink.frameBridge);
+                if (urc != AE_V3_OK) {
+                    throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(urc));
+                }
+            }
             CanonicalBuildFrameHasher h;
             AeFrameRecorderV3 hTbl = h.table();
-            session->buildFrame(1.0, &hTbl, &h);
+            if (plugin->api()->build_frame && finalSnap) {
+                const int hrc = plugin->api()->build_frame(
+                    finalSnap->curr_state, finalSnap->prev_state, 1.0, &hTbl, &h);
+                if (hrc != AE_V3_OK) {
+                    throw std::runtime_error("BUILD_FRAME_FAILED: build_frame() returned rc=" + std::to_string(hrc));
+                }
+            }
             renderSink.finalFrameSha256 = h.hex();
         }
     }
@@ -4395,14 +6188,50 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
         sysSpeaker.reset();
     }
 
-    if (!recordPath.empty()) {
-        session->writeTape(recordPath);
-    }
-    if (!saveOutPath.empty()) {
-        session->save(saveOutPath);
+    const bool sessionFailed = (session->phase() == ae::session::Phase::Failed);
+    const ae::session::SessionDigestV3 dig = session->digest();
+
+    if (!sessionFailed) {
+        if (!recordPath.empty()) {
+            session->writeTape(recordPath);
+            if (rtBaseTick > 0ULL &&
+                rtBaseTick <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                ae::session::TapeV3 normTape = ae::session::TapeV3::read(recordPath);
+                for (auto& ev : normTape.events) {
+                    ev.tick = (ev.tick >= rtBaseTick) ? (ev.tick - rtBaseTick) : 0ULL;
+                }
+                normTape.header.tick_count = static_cast<uint32_t>(dig.ticksCommitted);
+                normTape.header._pad0      = static_cast<uint32_t>(rtBaseTick);
+                normTape.write(recordPath);
+            }
+        }
+        if (!saveOutPath.empty()) {
+            const fs::path dst(saveOutPath);
+            if (dst.has_parent_path()) {
+                std::error_code ec;
+                fs::create_directories(dst.parent_path(), ec);
+            }
+            const auto stamp = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const fs::path tmp = dst.parent_path() /
+                (dst.filename().string() + ".tmp." + std::to_string(stamp));
+            try {
+                session->save(tmp.string());
+                std::error_code ec;
+                fs::rename(tmp, dst, ec);
+                if (ec) {
+                    std::error_code rmEc;
+                    fs::remove(tmp, rmEc);
+                    throw std::runtime_error("SAVE_OUT_ATOMIC_RENAME_FAILED: " + saveOutPath + ": " + ec.message());
+                }
+            } catch (...) {
+                std::error_code rmEc;
+                fs::remove(tmp, rmEc);
+                throw;
+            }
+        }
     }
 
-    const ae::session::SessionDigestV3 dig = session->digest();
     const bool finalPaused = headlessPausedNoResume || (session->currentSpeed().speed_num == 0u) ||
                              (session->phase() == ae::session::Phase::Paused);
     renderSink.shutdown();
@@ -4412,6 +6241,9 @@ int cmdPlay(const ArgMap& args, const std::string& argv0) {
     rep["mode"]                   = headless ? "headless_realtime" : "realtime";
     rep["input_source"]           = "platform_window";
     rep["window_mode"]            = headless ? "headless_dummy" : "os_window";
+    rep["relative_mouse"]         = window.relativeMouseMode();
+    rep["base_tick"]              = static_cast<int64_t>(rtBaseTick);
+    rep["final_tick"]             = static_cast<int64_t>(rtBaseTick + dig.ticksCommitted);
     rep["audio_backend"]          = audioBackend;
     rep["audio_device_mode"]      = audioBackend;
     rep["audio_frames_queued"]    = static_cast<int64_t>(audioPipe.ring().producedFrames());

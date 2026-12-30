@@ -11,7 +11,7 @@
 namespace ae::physics {
 
 inline constexpr core::u32 kPhysicsSnapMagic   = 0x41455053u; // "AEPS"
-inline constexpr core::u32 kPhysicsSnapVersion = 3u;
+inline constexpr core::u32 kPhysicsSnapVersion = 4u;
 inline constexpr core::u32 kNavSnapMagic       = 0x41454E56u; // "AENV"
 inline constexpr core::u32 kNavSnapVersion     = 2u;
 

@@ -1,5 +1,5 @@
-// tests/gfx_geo/test_gfx_cpu.cpp — Pure-CPU verification of P1-03 (129-light renderer rejection)
-// and P1-04 (honest Metal ABI reflection without unsubstantiated curStor[4] slot-cap claim).
+// tests/gfx_geo/test_gfx_cpu.cpp — Pure-CPU verification of (129-light renderer rejection)
+// and (honest Metal ABI reflection without unsubstantiated curStor[4] slot-cap claim).
 // Runs with 0% GPU usage!
 
 #include "ae/gfx/rhi_metal_abi.hpp"
@@ -16,7 +16,7 @@ int main() {
     bool all_ok = true;
 
     // -------------------------------------------------------------------------
-    // P1-03: Renderer light budget enforcement BEFORE GPU allocation/upload
+    // Renderer light budget enforcement BEFORE GPU allocation/upload
     // -------------------------------------------------------------------------
     const LightBudgetCheck chk128 = validate_light_budget(128);
     const LightBudgetCheck chk129 = validate_light_budget(129);
@@ -40,7 +40,7 @@ int main() {
     if (!p1_03_rejected_129 || !p1_03_rejected_256 || !zero_gpu_alloc) all_ok = false;
 
     // -------------------------------------------------------------------------
-    // P1-04: Honest Metal ABI reflection (NO curStor[4] hard-cap diagnosis!)
+    // Honest Metal ABI reflection (NO curStor[4] hard-cap diagnosis!)
     // -------------------------------------------------------------------------
     const auto f_rgba8 = metal_abi::validate_format_for_legacy_gfx_metal(Format::RGBA8Unorm);
     const auto f_r32u  = metal_abi::validate_format_for_legacy_gfx_metal(Format::R32Uint);

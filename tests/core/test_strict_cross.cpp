@@ -1,4 +1,4 @@
-// Strict cross-header compile verification (P0-03):
+// Strict cross-header compile verification :
 // Includes EVERY core, sim, physics, and ABI v2 header together in ONE translation unit.
 // Must compile with 0 warnings / 0 errors under BOTH clang++ and g++ with:
 //   -std=c++23 -Wall -Wextra -Werror -Wpadded

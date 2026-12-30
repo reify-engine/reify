@@ -4,6 +4,7 @@
 // exact integer-ratio Deterministic Greedy Set-Cover with lexicographical tie-breaking.
 
 #include "ae/verify/obligations_verifier.hpp"
+#include "ae/verify/deadline_analyzer.hpp"
 
 #include "ae/core/canonical_timeline.hpp"
 #include "ae/sha256.hpp"
@@ -230,6 +231,10 @@ std::vector<uint8_t> captureStateMasked(const AlignedStateBuffer& state,
     return out;
 }
 
+struct ObservationOverflowError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 std::vector<uint8_t> capturePublicView(const GamePlugin& plugin,
                                        const AlignedStateBuffer& state,
                                        const AeStepSummaryV3* summary) {
@@ -244,21 +249,45 @@ std::vector<uint8_t> capturePublicView(const GamePlugin& plugin,
     }
 
     if (api && api->extract_entities) {
+        constexpr uint32_t kMaxObsEntities = 4096u;
         AeEntityObsHeader hdr{};
-        const uint32_t cap = std::min<uint32_t>(spec.max_entities ? spec.max_entities : 64u, 4096u);
+        const uint32_t cap = std::min<uint32_t>(spec.max_entities ? spec.max_entities : 64u, kMaxObsEntities);
+        if (summary && summary->entity_count > cap) {
+            throw ObservationOverflowError(
+                "OBSERVATION_OVERFLOW: summary entity_count (" + std::to_string(summary->entity_count) +
+                ") exceeds observation cap (" + std::to_string(cap) + ")");
+        }
         std::vector<AeEntityObsRecord> recs(cap);
         const int rc = plugin.extractEntitiesV3(state.data(), &hdr, recs.data(), cap);
-        if (rc == AE_V3_OK) {
+        if (rc == AE_V3_ERR_BUFFER_TOO_SMALL || rc == AE_V3_ERR_TRUNCATION ||
+            (rc == AE_V3_OK && hdr.entity_count > cap)) {
+            throw ObservationOverflowError(
+                "OBSERVATION_OVERFLOW: extract_entities overflowed observation buffer (rc=" +
+                std::to_string(rc) + ", entity_count=" +
+                std::to_string(hdr.entity_count) + ", cap=" + std::to_string(cap) + ")");
+        }
+        if (rc != AE_V3_OK) {
+            throw std::runtime_error(
+                "extract_entities failed during obligation capture (rc=" + std::to_string(rc) + ")");
+        }
+        {
+            // Invariant: NEVER leak the unmasked global debug `state_hash_64` (offset 12+56=68) into PublicView.
+            // PublicView projects ONLY public-visible channels; masked state bytes are compared on StateMask.
+            hdr.state_hash_64 = 0ULL;
             appendBytes(out, &hdr, sizeof(hdr));
-            const uint32_t cnt = std::min(hdr.entity_count, cap);
-            if (cnt > 0u) appendBytes(out, recs.data(), static_cast<size_t>(cnt) * sizeof(AeEntityObsRecord));
+            if (hdr.entity_count > 0u) {
+                appendBytes(out, recs.data(), static_cast<size_t>(hdr.entity_count) * sizeof(AeEntityObsRecord));
+            }
         }
     }
 
     if (api && api->extract_step_events) {
-        uint32_t hud_n = std::max<uint32_t>(spec.max_hud_slots, 16u);
-        uint32_t cnt_n = 64u;
-        uint32_t aud_n = 64u;
+        constexpr uint32_t kMaxObsContacts = 64u;
+        constexpr uint32_t kMaxObsAudio    = 64u;
+        const uint32_t hud_cap = std::max<uint32_t>(spec.max_hud_slots, 16u);
+        uint32_t hud_n = hud_cap;
+        uint32_t cnt_n = kMaxObsContacts;
+        uint32_t aud_n = kMaxObsAudio;
         std::vector<AeHudSlotV2> hud(hud_n);
         std::vector<AeContactEventV2> contacts(cnt_n);
         std::vector<AeAudioEventV3> audio(aud_n);
@@ -267,7 +296,20 @@ std::vector<uint8_t> capturePublicView(const GamePlugin& plugin,
             hud.data(), &hud_n,
             contacts.data(), &cnt_n,
             audio.data(), &aud_n);
-        if (rc == AE_V3_OK) {
+        if (rc == AE_V3_ERR_BUFFER_TOO_SMALL || rc == AE_V3_ERR_TRUNCATION ||
+            hud_n > hud_cap || cnt_n > kMaxObsContacts || aud_n > kMaxObsAudio) {
+            throw ObservationOverflowError(
+                "OBSERVATION_OVERFLOW: extract_step_events exceeded observation capacity (rc=" +
+                std::to_string(rc) + ", hud=" +
+                std::to_string(hud_n) + "/" + std::to_string(hud_cap) +
+                ", contacts=" + std::to_string(cnt_n) + "/" + std::to_string(kMaxObsContacts) +
+                ", audio=" + std::to_string(aud_n) + "/" + std::to_string(kMaxObsAudio) + ")");
+        }
+        if (rc != AE_V3_OK) {
+            throw std::runtime_error(
+                "extract_step_events failed during obligation capture (rc=" + std::to_string(rc) + ")");
+        }
+        {
             appendLe32(out, hud_n);
             if (hud_n > 0u) appendBytes(out, hud.data(), static_cast<size_t>(hud_n) * sizeof(AeHudSlotV2));
             appendLe32(out, cnt_n);
@@ -356,6 +398,64 @@ bool initCanonicalTapeSpeed(const AeInputTapeHeaderV3& hdr,
         return false;
     }
     return true;
+}
+
+bool validateTapeHeaderForPlugin(const GamePlugin& plugin,
+                                 const InputTapeV3Data& tape,
+                                 const char* label,
+                                 std::string& out_error) {
+    const auto& hdr = tape.header;
+    const bool has_magic = (hdr.magic[0] != 0 || hdr.magic[1] != 0 || hdr.magic[2] != 0 || hdr.magic[3] != 0);
+    if (has_magic && std::memcmp(hdr.magic, "AEI3", 4u) != 0) {
+        out_error = std::string(label) + ": invalid tape magic (expected AEI3)";
+        return false;
+    }
+    if (hdr.version != 0u && hdr.version != 3u) {
+        out_error = std::string(label) + ": unsupported tape version " + std::to_string(hdr.version);
+        return false;
+    }
+    if (hdr.tick_hz != 0u && hdr.tick_hz != plugin.tickHz()) {
+        out_error = std::string(label) + ": tape tick_hz (" + std::to_string(hdr.tick_hz) +
+                    ") mismatches plugin tick_hz (" + std::to_string(plugin.tickHz()) + ")";
+        return false;
+    }
+    if (hdr.game_id[0] != '\0') {
+        const char* spec_id = plugin.v3Spec().game_id;
+        if (spec_id && spec_id[0] != '\0' && std::strncmp(hdr.game_id, spec_id, sizeof(hdr.game_id)) != 0) {
+            out_error = std::string(label) + ": tape game_id mismatches plugin game_id";
+            return false;
+        }
+    }
+    if (hdr.event_count != 0u && hdr.event_count != static_cast<uint32_t>(tape.events.size())) {
+        out_error = std::string(label) + ": tape header event_count mismatch";
+        return false;
+    }
+    if (hdr.payload_bytes != 0u && hdr.payload_bytes != static_cast<uint32_t>(tape.payload_bytes.size())) {
+        out_error = std::string(label) + ": tape header payload_bytes mismatch";
+        return false;
+    }
+    AeHostSpeedV3 spd{};
+    return initCanonicalTapeSpeed(hdr, spd, out_error);
+}
+
+std::vector<ObligationByteRange> extractCutPublicRanges(const ProbedCutDescriptor& cut_desc) {
+    std::vector<ObligationByteRange> out;
+    if (!cut_desc.present || !cut_desc.valid) return out;
+    for (const auto& fd : cut_desc.fields) {
+        const bool is_pub = (fd.flags & AE_FIELD_FLAG_PUBLIC_VIEW) != 0u;
+        const bool is_sec = (fd.flags & AE_FIELD_FLAG_SECRET_STATE) != 0u;
+        if (!is_pub || is_sec || fd.element_count == 0u) continue;
+        const uint32_t elem_sz = ae_cut_v1_scalar_byte_size(fd.scalar_type);
+        if (elem_sz == 0u) continue;
+        if (fd.stride_bytes == elem_sz) {
+            out.push_back(ObligationByteRange{fd.byte_offset, fd.element_count * elem_sz});
+        } else {
+            for (uint32_t ei = 0u; ei < fd.element_count; ++ei) {
+                out.push_back(ObligationByteRange{fd.byte_offset + ei * fd.stride_bytes, elem_sz});
+            }
+        }
+    }
+    return out;
 }
 
 bool extractTickEventsAndSpeed(const std::map<uint64_t, std::vector<AeInputEventV3>>& by_tick,
@@ -594,12 +694,13 @@ ProjectionChannelKind parseProjectionChannelName(const std::string& name) {
 
 const char* obligationVerdictName(ObligationVerdict v) noexcept {
     switch (v) {
-        case ObligationVerdict::Matched:         return "matched";
-        case ObligationVerdict::LeakDetected:    return "leak_detected";
-        case ObligationVerdict::LostDistinction: return "lost_distinction";
-        case ObligationVerdict::Unreachable:     return "unreachable";
-        case ObligationVerdict::Retired:         return "retired";
-        default:                                 return "unknown";
+        case ObligationVerdict::Matched:             return "matched";
+        case ObligationVerdict::LeakDetected:        return "leak_detected";
+        case ObligationVerdict::LostDistinction:     return "lost_distinction";
+        case ObligationVerdict::Unreachable:         return "unreachable";
+        case ObligationVerdict::Retired:             return "retired";
+        case ObligationVerdict::ObservationOverflow: return "observation_overflow";
+        default:                                     return "unknown";
     }
 }
 
@@ -658,6 +759,8 @@ Json PairVerificationResult::toJson() const {
     o["four_run_mode"]            = four_run_mode;
     o["reachable"]                = reachable;
     if (!reachable && !unreachable_reason.empty()) o["unreachable_reason"] = unreachable_reason;
+    o["observation_overflow"]     = observation_overflow;
+    if (observation_overflow && !overflow_reason.empty()) o["overflow_reason"] = overflow_reason;
     o["keep_checked"]             = keep_checked;
     o["keep_ok"]                  = keep_ok;
     if (leak_witness.found) {
@@ -723,8 +826,9 @@ Json ObligationsVerifyResult::toJson() const {
     o["matched_count"]          = matched_count;
     o["leak_detected_count"]    = leak_detected_count;
     o["lost_distinction_count"] = lost_distinction_count;
-    o["unreachable_count"]      = unreachable_count;
-    o["retired_count"]          = retired_count;
+    o["unreachable_count"]          = unreachable_count;
+    o["observation_overflow_count"] = observation_overflow_count;
+    o["retired_count"]              = retired_count;
 
     Json parr = Json::array();
     for (const auto& p : pairs) parr.push(p.toJson());
@@ -838,6 +942,12 @@ ObligationsVerifyResult ObligationsVerifier::verifyCanonicalObservations(
     bool enforce_old_separation) {
     ObligationsVerifyResult res{};
     res.total_pairs = static_cast<uint64_t>(observations.size());
+    if (observations.empty()) {
+        res.ok            = false;
+        res.error_code    = "EMPTY_OBLIGATION_PAIRS";
+        res.error_message = "At least one obligation pair is required";
+        return res;
+    }
 
     // Deterministic sorted policy IDs
     std::vector<std::string> policy_ids;
@@ -857,6 +967,15 @@ ObligationsVerifyResult ObligationsVerifier::verifyCanonicalObservations(
         if (obs.retired) {
             pr.verdict = ObligationVerdict::Retired;
             ++res.retired_count;
+            res.pairs.push_back(std::move(pr));
+            continue;
+        }
+
+        if (obs.observation_overflow) {
+            pr.observation_overflow = true;
+            pr.overflow_reason      = obs.overflow_reason;
+            pr.verdict              = ObligationVerdict::ObservationOverflow;
+            ++res.observation_overflow_count;
             res.pairs.push_back(std::move(pr));
             continue;
         }
@@ -964,9 +1083,11 @@ ObligationsVerifyResult ObligationsVerifier::verifyCanonicalObservations(
     res.minimal_verification_set = solveGreedySetCover(res.pairs, policies);
     res.ok = (res.leak_detected_count == 0ULL &&
               res.lost_distinction_count == 0ULL &&
-              res.unreachable_count == 0ULL);
+              res.unreachable_count == 0ULL &&
+              res.observation_overflow_count == 0ULL);
     if (!res.ok) {
-        if (res.leak_detected_count > 0ULL) res.error_code = "LEAK_DETECTED";
+        if (res.observation_overflow_count > 0ULL) res.error_code = "OBSERVATION_OVERFLOW";
+        else if (res.leak_detected_count > 0ULL) res.error_code = "LEAK_DETECTED";
         else if (res.lost_distinction_count > 0ULL) res.error_code = "LOST_DISTINCTION";
         else res.error_code = "UNREACHABLE_SAVE_PAIR";
         res.error_message = "Obligation verification detected contract violation(s)";
@@ -990,8 +1111,63 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         err.error_message = "ObligationsVerifier::verifyPlugins requires a loaded new_plugin";
         return err;
     }
+    if (pairs.empty()) {
+        ObligationsVerifyResult err{};
+        err.ok            = false;
+        err.error_code    = "EMPTY_OBLIGATION_PAIRS";
+        err.error_message = "At least one obligation pair is required";
+        return err;
+    }
+
+    // Discover optional ae_cut_v1_entry descriptor on loaded plugin(s) (fail-closed if invalid).
+    const ProbedCutDescriptor new_cut = DeadlineAnalyzer::probePluginCutDesc(new_plugin);
+    if (new_cut.present && !new_cut.valid) {
+        ObligationsVerifyResult err{};
+        err.ok            = false;
+        err.error_code    = "CUT_DESC_INVALID";
+        err.error_message = "new_plugin exported ae_cut_v1_entry but validation failed with rc=" +
+                            std::to_string(new_cut.validation_rc);
+        return err;
+    }
+    const std::vector<ObligationByteRange> cut_public_ranges = extractCutPublicRanges(new_cut);
 
     const bool four_run = (old_plugin != nullptr && old_plugin->loaded());
+    if (four_run) {
+        const ProbedCutDescriptor old_cut = DeadlineAnalyzer::probePluginCutDesc(*old_plugin);
+        if (old_cut.present && !old_cut.valid) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = "CUT_DESC_INVALID";
+            err.error_message = "old_plugin exported ae_cut_v1_entry but validation failed with rc=" +
+                                std::to_string(old_cut.validation_rc);
+            return err;
+        }
+    }
+
+    // Validate input tape headers up front against target plugin(s).
+    for (const auto& pair : pairs) {
+        if (pair.retired) continue;
+        std::string hdr_err;
+        const GamePlugin& hist_plugin = four_run ? *old_plugin : new_plugin;
+        if (!validateTapeHeaderForPlugin(hist_plugin, pair.history_a, "history_a", hdr_err) ||
+            !validateTapeHeaderForPlugin(hist_plugin, pair.history_b, "history_b", hdr_err)) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = "INVALID_TAPE_HEADER";
+            err.error_message = "pair '" + pair.pair_id + "': " + hdr_err;
+            return err;
+        }
+    }
+    for (const auto& pol : policies) {
+        std::string hdr_err;
+        if (!validateTapeHeaderForPlugin(new_plugin, pol.tape, "policy_tape", hdr_err)) {
+            ObligationsVerifyResult err{};
+            err.ok            = false;
+            err.error_code    = "INVALID_TAPE_HEADER";
+            err.error_message = "policy '" + pol.policy_id + "': " + hdr_err;
+            return err;
+        }
+    }
 
     std::map<std::string, const FollowUpPolicySpec*> policy_map;
     std::vector<SetCoverPolicyCost> policy_costs;
@@ -1119,17 +1295,33 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         obs.separate_enabled = pair.separate.enabled;
 
         // Evaluate `keep` on new_plugin
+        try {
         if (pair.keep.enabled) {
             std::vector<ProjectionChannelKind> kch = pair.keep.channels;
-            if (kch.empty()) kch = {ProjectionChannelKind::PublicView};
+            std::vector<ObligationByteRange> kmask = pair.keep.state_mask;
+            if (kch.empty()) {
+                kch = {ProjectionChannelKind::PublicView,
+                       ProjectionChannelKind::FrameDraw,
+                       ProjectionChannelKind::AudioPcm};
+                if (!cut_public_ranges.empty()) {
+                    kch.push_back(ProjectionChannelKind::StateMask);
+                    kmask = cut_public_ranges;
+                }
+            } else if (kmask.empty() && !cut_public_ranges.empty()) {
+                const bool has_sm = std::find(kch.begin(), kch.end(), ProjectionChannelKind::StateMask) != kch.end();
+                if (!has_sm) {
+                    kch.push_back(ProjectionChannelKind::StateMask);
+                    kmask = cut_public_ranges;
+                }
+            }
             bool app_a = true, app_b = true;
             std::string keep_err_a, keep_err_b;
             const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
-                                                        kch, pair.keep.state_mask, obs.keep_a, app_a, &keep_err_a);
+                                                        kch, kmask, obs.keep_a, app_a, &keep_err_a);
             const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
                                                         pair.keep.pre_reveal_tape, pair.keep.keep_ticks, true,
-                                                        kch, pair.keep.state_mask, obs.keep_b, app_b, &keep_err_b);
+                                                        kch, kmask, obs.keep_b, app_b, &keep_err_b);
             if (!ok_a || !ok_b) {
                 if (four_run) {
                     old_plugin->destroyV3(old_state_a.data());
@@ -1150,9 +1342,19 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
         // Evaluate `separate` policies
         if (pair.separate.enabled) {
             std::vector<ProjectionChannelKind> sch = pair.separate.channels;
+            std::vector<ObligationByteRange> smask = pair.separate.state_mask;
             if (sch.empty()) {
-                sch = {ProjectionChannelKind::PublicView, ProjectionChannelKind::StateMask,
-                       ProjectionChannelKind::FrameDraw, ProjectionChannelKind::AudioPcm};
+                // Default to public observation channels ONLY (never unmasked raw full-buffer state bytes).
+                // When ae_cut_v1_entry declares explicit public fields, include those exact byte ranges.
+                sch = {ProjectionChannelKind::PublicView,
+                       ProjectionChannelKind::FrameDraw,
+                       ProjectionChannelKind::AudioPcm};
+                if (!smask.empty()) {
+                    sch.push_back(ProjectionChannelKind::StateMask);
+                } else if (!cut_public_ranges.empty()) {
+                    sch.push_back(ProjectionChannelKind::StateMask);
+                    smask = cut_public_ranges;
+                }
             }
 
             std::vector<std::string> pids = pair.separate.candidate_policy_ids;
@@ -1170,10 +1372,10 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
                 bool app_a = true, app_b = true;
                 const bool ok_a = runFollowUpFromCheckpoint(new_plugin, new_state_a, new_sum_a,
                                                             pol.tape, horizon, false,
-                                                            sch, pair.separate.state_mask, new_pt.trace_a, app_a);
+                                                            sch, smask, new_pt.trace_a, app_a);
                 const bool ok_b = runFollowUpFromCheckpoint(new_plugin, new_state_b, new_sum_b,
                                                             pol.tape, horizon, false,
-                                                            sch, pair.separate.state_mask, new_pt.trace_b, app_b);
+                                                            sch, smask, new_pt.trace_b, app_b);
                 new_pt.applicable = ok_a && ok_b && app_a && app_b;
                 obs.new_policy_traces[pid] = std::move(new_pt);
 
@@ -1182,14 +1384,18 @@ ObligationsVerifyResult ObligationsVerifier::verifyPlugins(
                     bool oapp_a = true, oapp_b = true;
                     const bool ook_a = runFollowUpFromCheckpoint(*old_plugin, old_state_a, old_sum_a,
                                                                  pol.tape, horizon, false,
-                                                                 sch, pair.separate.state_mask, old_pt.trace_a, oapp_a);
+                                                                 sch, smask, old_pt.trace_a, oapp_a);
                     const bool ook_b = runFollowUpFromCheckpoint(*old_plugin, old_state_b, old_sum_b,
                                                                  pol.tape, horizon, false,
-                                                                 sch, pair.separate.state_mask, old_pt.trace_b, oapp_b);
+                                                                 sch, smask, old_pt.trace_b, oapp_b);
                     old_pt.applicable = ook_a && ook_b && oapp_a && oapp_b;
                     obs.old_policy_traces[pid] = std::move(old_pt);
                 }
             }
+        }
+        } catch (const ObservationOverflowError& ovf) {
+            obs.observation_overflow = true;
+            obs.overflow_reason      = ovf.what();
         }
 
         if (four_run) {
@@ -1228,6 +1434,9 @@ ObligationsVerifyResult ObligationsVerifier::verifyJsonSpec(
     if (!spec.has("pairs") || !spec.at("pairs").isArray()) {
         throw std::runtime_error("obligations: spec requires 'pairs' array");
     }
+    if (spec.at("pairs").asArray().empty()) {
+        throw std::runtime_error("obligations: spec 'pairs' array must not be empty");
+    }
 
     std::vector<CanonicalPairObservation> observations;
     for (const auto& po : spec.at("pairs").asArray()) {
@@ -1239,7 +1448,12 @@ ObligationsVerifyResult ObligationsVerifier::verifyJsonSpec(
         obs.unreachable_reason = po.has("unreachable_reason") ? po.at("unreachable_reason").asString() : std::string();
         obs.four_run_mode    = po.has("four_run_mode") ? po.at("four_run_mode").asBool() : false;
         obs.separate_enabled = po.has("separate_enabled") ? po.at("separate_enabled").asBool() : true;
+        const bool pair_single_trace = po.has("single_trace") && po.at("single_trace").asBool();
 
+        if (!pair_single_trace && (po.has("keep_a") != po.has("keep_b"))) {
+            throw std::runtime_error("obligations: pair '" + obs.pair_id +
+                                     "' must provide both keep_a and keep_b (or set single_trace:true)");
+        }
         if (po.has("keep_a")) obs.keep_a = parseChannelMapJson(po.at("keep_a"));
         if (po.has("keep_b")) obs.keep_b = parseChannelMapJson(po.at("keep_b"));
 
@@ -1248,6 +1462,14 @@ ObligationsVerifyResult ObligationsVerifier::verifyJsonSpec(
             for (const auto& [pid, pobj] : po.at(key).asObject()) {
                 CanonicalPairObservation::PolicyTrace pt{};
                 pt.applicable = pobj.has("applicable") ? pobj.at("applicable").asBool() : true;
+                const bool allow_single = pair_single_trace ||
+                                          (pobj.has("single_trace") && pobj.at("single_trace").asBool());
+                if (pt.applicable && !allow_single) {
+                    if (!pobj.has("trace_a") || !pobj.has("trace_b")) {
+                        throw std::runtime_error("obligations: pair '" + obs.pair_id + "' policy '" + pid +
+                                                 "' requires both trace_a and trace_b (set single_trace:true for single-trace mode)");
+                    }
+                }
                 if (pobj.has("trace_a")) pt.trace_a = parseChannelMapJson(pobj.at("trace_a"));
                 if (pobj.has("trace_b")) pt.trace_b = parseChannelMapJson(pobj.at("trace_b"));
                 dst[pid] = std::move(pt);

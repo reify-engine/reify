@@ -4,6 +4,7 @@
 #include "ae/core/hash.hpp"
 #include "ae/core/save_format.hpp"
 #include "ae/fd_io.hpp"
+#include "ae/rig_pose_v1.h"
 #include "ae/sha256.hpp"
 
 #include <algorithm>
@@ -21,6 +22,81 @@ namespace ae {
 namespace {
 
 constexpr uint64_t kDrawDigestSeed = 0x5245494659444946ULL;
+
+struct ProbedRigSidecar {
+    bool               present = false;
+    bool               valid   = false;
+    const AeRigPoseV1* api     = nullptr;
+};
+
+ProbedRigSidecar probeRigSidecar(const GamePlugin& plug) noexcept {
+    ProbedRigSidecar out{};
+    void* raw = plug.lookupSymbol(AE_RIG_POSE_V1_SYMBOL);
+    if (!raw) return out;
+    out.present = true;
+    auto entry = reinterpret_cast<AeRigPoseV1EntryFn>(raw);
+    const AeRigPoseV1* api = entry ? entry() : nullptr;
+    if (api && ae_rig_pose_v1_validate(api) == AE_RIG_POSE_OK) {
+        out.valid = true;
+        out.api   = api;
+    }
+    return out;
+}
+
+RigPoseSnapshot captureRigPoseSnapshot(const ProbedRigSidecar& rig,
+                                       const void* state,
+                                       const void* prev_state,
+                                       double alpha) {
+    RigPoseSnapshot snap{};
+    snap.sidecar_present = rig.present;
+    snap.sidecar_valid   = rig.valid;
+    if (!rig.present || !rig.valid || !rig.api || !rig.api->query_frame_rig) {
+        return snap;
+    }
+    const uint32_t scratch_bytes = std::max<uint32_t>(rig.api->scratch_bytes, 65536u);
+    std::vector<uint8_t> scratch(scratch_bytes, 0u);
+    AeRigFrameDescV1 desc{};
+    const int rc = rig.api->query_frame_rig(
+        state, prev_state, alpha, &desc, scratch.data(), scratch_bytes);
+    if (rc != AE_RIG_POSE_OK) {
+        throw std::runtime_error("reify diff: ae_rig_pose_v1 query_frame_rig failed (rc=" + std::to_string(rc) + ")");
+    }
+    const int vrc = ae_rig_frame_desc_v1_validate(&desc);
+    if (vrc != AE_RIG_POSE_OK) {
+        throw std::runtime_error("reify diff: invalid AeRigFrameDescV1 returned by plugin (rc=" + std::to_string(vrc) + ")");
+    }
+    snap.curr_bone_count  = desc.curr_bone_count;
+    snap.prev_bone_count  = desc.prev_bone_count;
+    snap.morph_count      = desc.morph_weight_count;
+    snap.prev_morph_count = desc.prev_morph_count;
+    snap.override_count   = desc.override_count;
+    snap.rig_pose_hash_64 = ae_rig_frame_desc_v1_hash(&desc);
+    return snap;
+}
+
+bool rigPoseSnapshotsEqual(const RigPoseSnapshot& a, const RigPoseSnapshot& b) noexcept {
+    return a.sidecar_present  == b.sidecar_present &&
+           a.sidecar_valid    == b.sidecar_valid &&
+           a.curr_bone_count  == b.curr_bone_count &&
+           a.prev_bone_count  == b.prev_bone_count &&
+           a.morph_count      == b.morph_count &&
+           a.prev_morph_count == b.prev_morph_count &&
+           a.override_count   == b.override_count &&
+           a.rig_pose_hash_64 == b.rig_pose_hash_64;
+}
+
+Json rigPoseSnapToJson(const RigPoseSnapshot& s) {
+    Json j = Json::object();
+    j["sidecar_present"]  = s.sidecar_present;
+    j["sidecar_valid"]    = s.sidecar_valid;
+    j["curr_bone_count"]  = static_cast<int64_t>(s.curr_bone_count);
+    j["prev_bone_count"]  = static_cast<int64_t>(s.prev_bone_count);
+    j["morph_count"]      = static_cast<int64_t>(s.morph_count);
+    j["prev_morph_count"] = static_cast<int64_t>(s.prev_morph_count);
+    j["override_count"]   = static_cast<int64_t>(s.override_count);
+    j["rig_pose_hash_64"] = hexU64(s.rig_pose_hash_64);
+    return j;
+}
 
 bool floatBitsEqual(float a, float b) {
     uint32_t ba = 0, bb = 0;
@@ -602,18 +678,18 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         if (!stPtr) return 0ULL;
         const AeGameV3* api = plugin.v3Api();
         if (api && api->save_state) {
+            thread_local std::vector<uint8_t> buf;
             uint32_t cap = std::max<uint32_t>(
                 static_cast<uint32_t>(std::min<size_t>(plugin.stateBytes(), 1u << 26)) * 2u, 4096u);
-            std::vector<uint8_t> buf(cap);
+            if (buf.size() < cap) buf.resize(cap);
             uint32_t out_len = 0u;
-            int src = api->save_state(stPtr, buf.data(), cap, &out_len);
-            if (src == AE_V3_ERR_BUFFER_TOO_SMALL && out_len > cap) {
-                cap = out_len;
-                buf.resize(cap);
+            int src = api->save_state(stPtr, buf.data(), static_cast<uint32_t>(buf.size()), &out_len);
+            if (src == AE_V3_ERR_BUFFER_TOO_SMALL && out_len > buf.size()) {
+                buf.resize(out_len);
                 out_len = 0u;
-                src = api->save_state(stPtr, buf.data(), cap, &out_len);
+                src = api->save_state(stPtr, buf.data(), static_cast<uint32_t>(buf.size()), &out_len);
             }
-            if (src != AE_V3_OK || out_len > cap) {
+            if (src != AE_V3_OK || out_len > buf.size()) {
                 throw std::runtime_error(
                     "reify diff: save_state() failed while computing state hash (rc=" +
                     std::to_string(src) + ")");
@@ -652,6 +728,9 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             "reify diff: --render-tick (" + std::to_string(opts.render_tick) +
             ") out of executed tick range [0, " + std::to_string(ticks) + ")");
     }
+
+    const ProbedRigSidecar rig_a = probeRigSidecar(before);
+    const ProbedRigSidecar rig_b = probeRigSidecar(after);
 
     auto recordChannelAtTick = [&](uint64_t t, const std::string& ch) {
         if (!res.has_first_divergent_tick) {
@@ -767,15 +846,24 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                                    const std::vector<AeAudioEventV3>& auds_b,
                                    const std::vector<float>& pcm_a,
                                    const std::vector<float>& pcm_b) {
-        // --- Channel 1: Full AeStepSummaryV3 (includes state_hash_64, audio_sample_cursor, speed, exec_state, etc.) ---
-        if (std::memcmp(&sum_a, &sum_b, sizeof(AeStepSummaryV3)) != 0) {
+        // --- Channel 1: Full AeStepSummaryV3 + full serialized save_state raw-byte hash ---
+        const bool summary_diff = (std::memcmp(&sum_a, &sum_b, sizeof(AeStepSummaryV3)) != 0);
+        const uint64_t raw_hash_a = computePluginStateHash(before, st_a);
+        const uint64_t raw_hash_b = computePluginStateHash(after, st_b);
+        const bool raw_state_diff = (raw_hash_a != raw_hash_b);
+        if (summary_diff || raw_state_diff) {
             if (!res.state_hash_diverged) {
                 res.state_hash_diverged = true;
                 res.state_hash_diff_tick = t;
                 res.before_first_summary = sum_a;
                 res.after_first_summary  = sum_b;
+                if (!summary_diff && raw_state_diff) {
+                    res.before_first_summary.state_hash_64 = raw_hash_a;
+                    res.after_first_summary.state_hash_64  = raw_hash_b;
+                }
             }
-            recordChannelAtTick(t, "state_hash");
+            if (summary_diff) recordChannelAtTick(t, "state_hash");
+            if (raw_state_diff) recordChannelAtTick(t, "state_bytes");
         }
 
         // --- Channel 2: Entity array ---
@@ -816,6 +904,17 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                 analyzeDrawCmdDiff(col_a.frame, col_b.frame, res.draw_cmd_diff);
                 recordChannelAtTick(t, "draw_cmds");
             }
+            if (rig_a.present || rig_b.present) {
+                const RigPoseSnapshot rsnap_a = captureRigPoseSnapshot(rig_a, st_a, pv_a, 1.0);
+                const RigPoseSnapshot rsnap_b = captureRigPoseSnapshot(rig_b, st_b, pv_b, 1.0);
+                if (!res.rig_pose_diff.has_diff && !rigPoseSnapshotsEqual(rsnap_a, rsnap_b)) {
+                    res.rig_pose_diff.has_diff = true;
+                    res.rig_pose_diff.tick     = t;
+                    res.rig_pose_diff.before   = rsnap_a;
+                    res.rig_pose_diff.after    = rsnap_b;
+                    recordChannelAtTick(t, "rig_pose");
+                }
+            }
             if (opts.capture_render_frames) {
                 const bool is_target =
                     (opts.render_tick >= 0 && static_cast<int64_t>(t) == opts.render_tick) ||
@@ -826,6 +925,26 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                     res.has_captured_render_frames = true;
                     res.before_render_frame        = std::move(col_a.frame);
                     res.after_render_frame         = std::move(col_b.frame);
+                    if (st_a && before.stateBytes() > 0u) {
+                        res.before_render_state.assign(
+                            static_cast<const uint8_t*>(st_a),
+                            static_cast<const uint8_t*>(st_a) + before.stateBytes());
+                    }
+                    if (pv_a && before.stateBytes() > 0u) {
+                        res.before_render_prev_state.assign(
+                            static_cast<const uint8_t*>(pv_a),
+                            static_cast<const uint8_t*>(pv_a) + before.stateBytes());
+                    }
+                    if (st_b && after.stateBytes() > 0u) {
+                        res.after_render_state.assign(
+                            static_cast<const uint8_t*>(st_b),
+                            static_cast<const uint8_t*>(st_b) + after.stateBytes());
+                    }
+                    if (pv_b && after.stateBytes() > 0u) {
+                        res.after_render_prev_state.assign(
+                            static_cast<const uint8_t*>(pv_b),
+                            static_cast<const uint8_t*>(pv_b) + after.stateBytes());
+                    }
                 }
             }
         }
@@ -1082,6 +1201,7 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         struct BranchTickRec {
             bool                          advanced = false;
             AeStepSummaryV3               summary{};
+            uint64_t                      saved_state_hash = 0ULL;
             std::vector<AeCommandResultV3> cmds;
             std::vector<AeHudSlotV2>       huds;
             std::vector<AeContactEventV2>  contacts;
@@ -1089,6 +1209,9 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             std::vector<AeEntityObsRecord> entities;
             DrawCmdSnapshot                draw_snap{};
             CapturedFrameCommandsV3        draw_frame{};
+            RigPoseSnapshot                rig_snap{};
+            std::vector<uint8_t>           state_bytes;
+            std::vector<uint8_t>           prev_state_bytes;
             std::vector<float>             pcm;
         };
         struct BranchOutput {
@@ -1097,8 +1220,12 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             bool                       paused = false;
             std::vector<AeCommandResultV3> trailing_cmds;
             CapturedFrameCommandsV3    snapshot_frame{};
+            RigPoseSnapshot            snapshot_rig_snap{};
+            std::vector<uint8_t>       snapshot_state_bytes;
+            std::vector<uint8_t>       snapshot_prev_state_bytes;
             uint64_t                   initial_state_hash = 0ULL;
             uint64_t                   final_state_hash = 0ULL;
+            uint64_t                   final_saved_state_hash = 0ULL;
             std::string                state_chain_sha256;
             std::string                pcm_sha256;
             std::exception_ptr         err;
@@ -1136,8 +1263,9 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                                              std::to_string(l_rc) + ")");
                 }
                 std::memcpy(prev.data(), state.data(), plugin.stateBytes());
-                out.initial_state_hash = computePluginStateHash(plugin, state.data());
-                out.final_state_hash   = out.initial_state_hash;
+                out.initial_state_hash     = computePluginStateHash(plugin, state.data());
+                out.final_state_hash       = out.initial_state_hash;
+                out.final_saved_state_hash = out.initial_state_hash;
 
                 out.ticks.resize(win_ticks);
                 Sha256 chain_sha, pcm_sha;
@@ -1190,7 +1318,8 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                                                          std::to_string(prc) + ")");
                             }
                             out_cmd_res.push_back(pr);
-                            out.final_state_hash = computePluginStateHash(plugin, state.data());
+                            out.final_saved_state_hash = computePluginStateHash(plugin, state.data());
+                            out.final_state_hash       = out.final_saved_state_hash;
                         } else {
                             QueuedPausedEv q{};
                             q.ev = norm;
@@ -1207,17 +1336,29 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                 };
 
                 try {
-                    if (win_ticks == 0u && opts.capture_render_frames && api->build_frame) {
-                        DiffFrameCollector col;
-                        col.retain_commands = true;
-                        AeFrameRecorderV3 rec = col.makeRecorder();
-                        const int bfrc = plugin.buildFrameV3(state.data(), prev.data(), 1.0, &rec, &col);
-                        if (bfrc != AE_V3_OK) {
-                            throw std::runtime_error("fork-diff build_frame failed at snapshot tick (rc=" +
-                                                     std::to_string(bfrc) + ")");
+                    const ProbedRigSidecar b_rig = probeRigSidecar(plugin);
+                    if (win_ticks == 0u && (opts.capture_render_frames || opts.compare_draw_cmds)) {
+                        if (opts.capture_render_frames && api->build_frame) {
+                            DiffFrameCollector col;
+                            col.retain_commands = true;
+                            AeFrameRecorderV3 rec = col.makeRecorder();
+                            const int bfrc = plugin.buildFrameV3(state.data(), prev.data(), 1.0, &rec, &col);
+                            if (bfrc != AE_V3_OK) {
+                                throw std::runtime_error("fork-diff build_frame failed at snapshot tick (rc=" +
+                                                         std::to_string(bfrc) + ")");
+                            }
+                            (void)col.finalize();
+                            out.snapshot_frame = std::move(col.frame);
+                            out.snapshot_state_bytes.assign(
+                                static_cast<const uint8_t*>(state.data()),
+                                static_cast<const uint8_t*>(state.data()) + plugin.stateBytes());
+                            out.snapshot_prev_state_bytes.assign(
+                                static_cast<const uint8_t*>(prev.data()),
+                                static_cast<const uint8_t*>(prev.data()) + plugin.stateBytes());
                         }
-                        (void)col.finalize();
-                        out.snapshot_frame = std::move(col.frame);
+                        if (b_rig.present) {
+                            out.snapshot_rig_snap = captureRigPoseSnapshot(b_rig, state.data(), prev.data(), 1.0);
+                        }
                     }
                     for (uint32_t w = 0; w < win_ticks; ++w) {
                         const uint64_t abs_t = start_tick + w;
@@ -1293,7 +1434,9 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                         tr.advanced = true;
                         ++out.ticks_executed;
                         chain_sha.update(&tr.summary, sizeof(tr.summary));
-                        out.final_state_hash = tr.summary.state_hash_64;
+                        tr.saved_state_hash        = computePluginStateHash(plugin, state.data());
+                        out.final_state_hash       = tr.summary.state_hash_64;
+                        out.final_saved_state_hash = tr.saved_state_hash;
 
                         uint32_t hc = AE_ABI_HUD_SLOTS, cc = AE_ABI_MAX_CONTACTS, ac = AE_ABI_MAX_AUDIO_EVENTS;
                         std::memset(hud_buf, 0, sizeof(hud_buf));
@@ -1331,6 +1474,17 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                             }
                             tr.draw_snap  = col.finalize();
                             tr.draw_frame = std::move(col.frame);
+                            if (b_rig.present) {
+                                tr.rig_snap = captureRigPoseSnapshot(b_rig, state.data(), prev.data(), 1.0);
+                            }
+                            if (opts.capture_render_frames && (b_rig.present || rig_a.present || rig_b.present)) {
+                                tr.state_bytes.assign(
+                                    static_cast<const uint8_t*>(state.data()),
+                                    static_cast<const uint8_t*>(state.data()) + plugin.stateBytes());
+                                tr.prev_state_bytes.assign(
+                                    static_cast<const uint8_t*>(prev.data()),
+                                    static_cast<const uint8_t*>(prev.data()) + plugin.stateBytes());
+                            }
                         }
 
                         if (do_pcm) {
@@ -1430,14 +1584,21 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                 break;
             }
 
-            if (std::memcmp(&ta.summary, &tb.summary, sizeof(AeStepSummaryV3)) != 0) {
+            const bool summary_diff   = (std::memcmp(&ta.summary, &tb.summary, sizeof(AeStepSummaryV3)) != 0);
+            const bool raw_state_diff = (ta.saved_state_hash != tb.saved_state_hash);
+            if (summary_diff || raw_state_diff) {
                 if (!res.state_hash_diverged) {
                     res.state_hash_diverged  = true;
                     res.state_hash_diff_tick = abs_t;
                     res.before_first_summary = ta.summary;
                     res.after_first_summary  = tb.summary;
+                    if (!summary_diff && raw_state_diff) {
+                        res.before_first_summary.state_hash_64 = ta.saved_state_hash;
+                        res.after_first_summary.state_hash_64  = tb.saved_state_hash;
+                    }
                 }
-                recordChannelAtTick(abs_t, "state_hash");
+                if (summary_diff) recordChannelAtTick(abs_t, "state_hash");
+                if (raw_state_diff) recordChannelAtTick(abs_t, "state_bytes");
             }
 
             if (!res.entity_diff.has_diff) {
@@ -1491,6 +1652,14 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                 res.draw_cmd_diff.after    = tb.draw_snap;
                 analyzeDrawCmdDiff(ta.draw_frame, tb.draw_frame, res.draw_cmd_diff);
                 recordChannelAtTick(abs_t, "draw_cmds");
+            }
+            if ((rig_a.present || rig_b.present) && !res.rig_pose_diff.has_diff &&
+                !rigPoseSnapshotsEqual(ta.rig_snap, tb.rig_snap)) {
+                res.rig_pose_diff.has_diff = true;
+                res.rig_pose_diff.tick     = abs_t;
+                res.rig_pose_diff.before   = ta.rig_snap;
+                res.rig_pose_diff.after    = tb.rig_snap;
+                recordChannelAtTick(abs_t, "rig_pose");
             }
 
             if (!res.event_diff.has_diff) {
@@ -1550,11 +1719,24 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
         compareCommandVectorsAtTick(start_tick + win_ticks, out_a.trailing_cmds, out_b.trailing_cmds);
 
+        if (res.ticks_executed == 0u && (rig_a.present || rig_b.present) && !res.rig_pose_diff.has_diff &&
+            !rigPoseSnapshotsEqual(out_a.snapshot_rig_snap, out_b.snapshot_rig_snap)) {
+            res.rig_pose_diff.has_diff = true;
+            res.rig_pose_diff.tick     = start_tick;
+            res.rig_pose_diff.before   = out_a.snapshot_rig_snap;
+            res.rig_pose_diff.after    = out_b.snapshot_rig_snap;
+            recordChannelAtTick(start_tick, "rig_pose");
+        }
+
         if (opts.capture_render_frames && res.ticks_executed == 0u) {
             res.effective_render_tick      = start_tick;
             res.has_captured_render_frames = true;
             res.before_render_frame        = std::move(out_a.snapshot_frame);
             res.after_render_frame         = std::move(out_b.snapshot_frame);
+            res.before_render_state        = std::move(out_a.snapshot_state_bytes);
+            res.before_render_prev_state   = std::move(out_a.snapshot_prev_state_bytes);
+            res.after_render_state         = std::move(out_b.snapshot_state_bytes);
+            res.after_render_prev_state    = std::move(out_b.snapshot_prev_state_bytes);
         } else if (opts.capture_render_frames && res.ticks_executed > 0u) {
             const uint32_t exec_w = res.ticks_executed;
             uint32_t pick_w = exec_w - 1u;
@@ -1571,6 +1753,10 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                        res.draw_cmd_diff.tick >= start_tick &&
                        res.draw_cmd_diff.tick < start_tick + exec_w) {
                 pick_w = static_cast<uint32_t>(res.draw_cmd_diff.tick - start_tick);
+            } else if (res.rig_pose_diff.has_diff &&
+                       res.rig_pose_diff.tick >= start_tick &&
+                       res.rig_pose_diff.tick < start_tick + exec_w) {
+                pick_w = static_cast<uint32_t>(res.rig_pose_diff.tick - start_tick);
             } else if (res.has_first_divergent_tick &&
                        res.first_divergent_tick >= start_tick &&
                        res.first_divergent_tick < start_tick + exec_w) {
@@ -1580,6 +1766,10 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             res.has_captured_render_frames = true;
             res.before_render_frame        = std::move(out_a.ticks[pick_w].draw_frame);
             res.after_render_frame         = std::move(out_b.ticks[pick_w].draw_frame);
+            res.before_render_state        = std::move(out_a.ticks[pick_w].state_bytes);
+            res.before_render_prev_state   = std::move(out_a.ticks[pick_w].prev_state_bytes);
+            res.after_render_state         = std::move(out_b.ticks[pick_w].state_bytes);
+            res.after_render_prev_state    = std::move(out_b.ticks[pick_w].prev_state_bytes);
         }
     } else if (has_tape_a || has_tape_b) {
         // Canonical V3 tape runner path (unified header/clock checks, 0x paused start, speed transitions,
@@ -1750,14 +1940,24 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             res.pcm_before_sha256 = ra.reference_pcm_sha256;
             res.pcm_after_sha256  = rb.reference_pcm_sha256;
         }
-        if (res.final_state_hash_before != res.final_state_hash_after && !res.state_hash_diverged) {
+        const uint64_t final_raw_a = computePluginStateHash(before, stepper_a.state());
+        const uint64_t final_raw_b = computePluginStateHash(after, stepper_b.state());
+        if ((res.final_state_hash_before != res.final_state_hash_after || final_raw_a != final_raw_b) &&
+            !res.state_hash_diverged) {
             res.state_hash_diverged  = true;
             res.state_hash_diff_tick = ticks;
             res.before_first_summary = ra.last_summary;
-            res.before_first_summary.state_hash_64 = ra.final_state_hash;
+            res.before_first_summary.state_hash_64 =
+                (res.final_state_hash_before != res.final_state_hash_after) ? ra.final_state_hash : final_raw_a;
             res.after_first_summary  = rb.last_summary;
-            res.after_first_summary.state_hash_64  = rb.final_state_hash;
-            recordChannelAtTick(ticks, "state_hash");
+            res.after_first_summary.state_hash_64  =
+                (res.final_state_hash_before != res.final_state_hash_after) ? rb.final_state_hash : final_raw_b;
+            if (res.final_state_hash_before != res.final_state_hash_after) {
+                recordChannelAtTick(ticks, "state_hash");
+            }
+            if (final_raw_a != final_raw_b) {
+                recordChannelAtTick(ticks, "state_bytes");
+            }
         }
     } else {
         // Pure bot-policy diff mode (no tape or inline events)
@@ -1968,6 +2168,7 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                     !res.event_diff.has_diff &&
                     !res.audio_pcm_diff.has_diff &&
                     !res.draw_cmd_diff.has_diff &&
+                    !res.rig_pose_diff.has_diff &&
                     !res.pixel_diff_bbox.has_diff &&
                     (res.paused_before == res.paused_after) &&
                     !init_hash_mismatch &&
@@ -2127,6 +2328,16 @@ Json diffResultToJson(const DiffResult& res) {
         j["draw_cmd_diff"] = dd;
     } else {
         j["draw_cmd_diff"] = Json(nullptr);
+    }
+
+    if (res.rig_pose_diff.has_diff) {
+        Json rd = Json::object();
+        rd["tick"]   = static_cast<int64_t>(res.rig_pose_diff.tick);
+        rd["before"] = rigPoseSnapToJson(res.rig_pose_diff.before);
+        rd["after"]  = rigPoseSnapToJson(res.rig_pose_diff.after);
+        j["rig_pose_diff"] = std::move(rd);
+    } else {
+        j["rig_pose_diff"] = Json(nullptr);
     }
 
     if (res.pixel_diff_bbox.compared) {
