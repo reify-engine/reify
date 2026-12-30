@@ -1,23 +1,12 @@
-name: Reify Release & Portable SDK Packaging
+name: Release
 
 on:
   push:
     tags:
-      - 'v*.*.*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (select the matching tag ref to publish)'
-        required: false
-        default: 'v0.3.0'
-      dry_run:
-        description: 'Build, verify, and archive artifacts without publishing a GitHub Release'
-        required: false
-        type: boolean
-        default: true
+      - 'v*'
 
 concurrency:
-  group: reify-release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -26,172 +15,211 @@ permissions:
 env:
   REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
   REIFY_RELAX_TIMING_GATES: "1"
+  CCACHE_NOHASHDIR: "1"
+  CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+  CCACHE_MAXSIZE: "2G"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # 1. Preflight Hygiene Gate & Deterministic Source Archives
-  # ---------------------------------------------------------------------------
-  preflight-and-source:
-    name: Preflight Hygiene & Source Archive
+  # ===========================================================================
+  # RC Build-Once Pipeline (`vX.Y.Z-rc.N` tags ONLY — skipped 0s on GA tags)
+  # ===========================================================================
+
+  build-rc-source:
+    name: build-rc-source
     runs-on: ubuntu-24.04
+    if: startsWith(github.ref_name, 'v') && contains(github.ref_name, '-rc.')
+    timeout-minutes: 15
     outputs:
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      dry_run: ${{ steps.meta.outputs.dry_run }}
+      base_ver: ${{ steps.meta.outputs.base_ver }}
+      base_tag: ${{ steps.meta.outputs.base_tag }}
+      rc_tag: ${{ steps.meta.outputs.rc_tag }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve release tag & mode
+      - name: Validate RC tag, clean numeric BASE_VER & CMake version alignment
         id: meta
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          RC_TAG: ${{ github.ref_name }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
-            DRY="$INPUT_DRY_RUN"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            DRY="false"
+          set -euo pipefail
+          if [[ ! "${RC_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.[1-9][0-9]*$ ]]; then
+            echo "[ERROR] Invalid RC tag format '${RC_TAG}' (expected vX.Y.Z-rc.N)" >&2
+            exit 1
           fi
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          grep -Fq "project(Reify VERSION ${TAG#v} " CMakeLists.txt || exit 1
-          if [[ "$GITHUB_REPOSITORY" != reify-engine/reify ]]; then DRY=true; fi
-          if [[ "$DRY" != true ]]; then
-            [[ "$GITHUB_REF" == "refs/tags/$TAG" ]] || exit 1
-            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || exit 1
+          BASE_VER="${BASH_REMATCH[1]}"
+          BASE_TAG="v${BASE_VER}"
+          if ! grep -Fq "project(Reify VERSION ${BASE_VER} " CMakeLists.txt; then
+            echo "[ERROR] CMakeLists.txt project(Reify VERSION ...) does not match clean numeric version ${BASE_VER}" >&2
+            exit 1
           fi
-          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "dry_run=${DRY}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${TAG} (dry_run=${DRY})"
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "base_tag=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "rc_tag=${RC_TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved RC tag=${RC_TAG} -> BASE_VER=${BASE_VER} (BASE_TAG=${BASE_TAG}, SOURCE_DATE_EPOCH=${EPOCH})"
 
-      - name: Run mandatory OSS hygiene & deterministic math lint gates
+      - name: Run mandatory OSS hygiene, det-math lint & static Gate 1 checks
         run: |
+          set -euo pipefail
           bash scripts/scrub_oss_check.sh --root .
           bash tools/lint_det_math.sh
+          bash scripts/gate1_zero_cheat.sh --repo-root .
 
-      - name: Package reproducible source archives (.tar.gz & .tar.zst)
+      - name: Package 0-bit deterministic source archives (.tar.gz & .tar.zst, zero -rc.N in names)
+        env:
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zstd
-          TAG="${{ steps.meta.outputs.release_tag }}"
           mkdir -p release-source
-          git archive --format=tar --prefix="reify-${TAG}/" HEAD | gzip -n -9 > "release-source/reify-${TAG}-source.tar.gz"
-          git archive --format=tar --prefix="reify-${TAG}/" HEAD | zstd -19 -q -o "release-source/reify-${TAG}-source.tar.zst"
+          git archive --format=tar --prefix="reify-${BASE_TAG}/" HEAD \
+            | gzip -n -9 > "release-source/reify-${BASE_TAG}-source.tar.gz"
+          gzip -dc "release-source/reify-${BASE_TAG}-source.tar.gz" \
+            | zstd -19 -q -o "release-source/reify-${BASE_TAG}-source.tar.zst"
           cp PROVENANCE.tsv release-source/PROVENANCE.tsv
-          cp "docs/UNMEASURED_${TAG}.md" "release-source/UNMEASURED_${TAG}.md"
+          if [ -f "docs/UNMEASURED_${BASE_TAG}.md" ]; then
+            cp "docs/UNMEASURED_${BASE_TAG}.md" "release-source/UNMEASURED_${BASE_TAG}.md"
+          elif [ -f "docs/UNMEASURED.md" ]; then
+            cp "docs/UNMEASURED.md" "release-source/UNMEASURED_${BASE_TAG}.md"
+          else
+            echo "[ERROR] Missing docs/UNMEASURED_${BASE_TAG}.md (and fallback docs/UNMEASURED.md)" >&2
+            exit 1
+          fi
 
-      - name: Upload source archive artifacts
+      - name: Upload RC source artifact
         uses: actions/upload-artifact@v4
         with:
-          name: reify-release-source
+          name: reify-rc-source
           path: release-source/
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 2. Portable Release SDK Matrix (Linux x86_64 & macOS ARM64)
-  # ---------------------------------------------------------------------------
-  build-sdk:
-    name: Build Portable SDK (${{ matrix.target }})
-    needs: preflight-and-source
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: linux-x86_64
-          - os: macos-15
-            target: macos-arm64
+  build-rc-linux:
+    name: build-rc-linux
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref_name, 'v') && contains(github.ref_name, '-rc.')
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install Linux x86_64 build dependencies
-        if: matrix.os == 'ubuntu-24.04'
+      - name: Resolve clean numeric BASE_VER & SOURCE_DATE_EPOCH
+        id: meta
+        env:
+          RC_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          if [[ ! "${RC_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.[1-9][0-9]*$ ]]; then
+            echo "[ERROR] Invalid RC tag format '${RC_TAG}'" >&2
+            exit 1
+          fi
+          BASE_VER="${BASH_REMATCH[1]}"
+          BASE_TAG="v${BASE_VER}"
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "base_tag=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux x86_64 build dependencies
+        run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-13 g++-13 \
-            cmake ninja-build pkg-config zstd \
+            cmake ninja-build ccache pkg-config zstd \
             libpng-dev libssl-dev zlib1g-dev \
             libvulkan-dev glslang-tools libshaderc-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols
 
-      - name: Install macOS ARM64 build dependencies
-        if: matrix.os == 'macos-15'
-        run: |
-          brew install ninja libpng openssl@3 zstd
-
       - name: Cache FetchContent third-party sources
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-release-deps-${{ matrix.target }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-release-deps-linux-x86_64-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          restore-keys: |
+            reify-release-deps-linux-x86_64-
 
-      - name: Configure & build Release SDK (Linux x86_64)
-        if: matrix.os == 'ubuntu-24.04'
+      - name: Cache ccache (Release Linux GCC 13)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-release-linux-x86_64-gcc13-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-release-linux-x86_64-gcc13-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-
+            ccache-release-linux-x86_64-gcc13-
+
+      - name: Configure & build Release SDK (Linux x86_64, All 18 modules)
         run: |
-          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache" "$HOME/.cache/ccache"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-Werror" \
             -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
             -DAE_ENABLED_MODULES="${REIFY_FULL_MODULES}" \
             -DAE_BUILD_TESTS=ON \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
           cmake --build build-release --parallel "$(nproc)"
+          ccache -s
 
-      - name: Configure & build Release SDK (macOS ARM64)
-        if: matrix.os == 'macos-15'
+      - name: Run CTest suite in isolated empty HOME (skipped == 0) & Gate 1 symbol audit
         run: |
-          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
-          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
-          PNG_PREFIX="$(brew --prefix libpng)"
-          cmake -S . -B build-release -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="-Werror" \
-            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
-            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
-            -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${PNG_PREFIX}" \
-            -DAE_ENABLED_MODULES="${REIFY_FULL_MODULES}" \
-            -DAE_BUILD_TESTS=ON \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
-          cmake --build build-release --parallel "$(sysctl -n hw.ncpu)"
-
-      - name: Run CTest suite in isolated empty HOME (exclude hardware-GPU suites on GPU-less runners)
-        run: |
+          set -euo pipefail
           EMPTY_HOME="$(mktemp -d)"
-          if [ "${{ matrix.os }}" = "ubuntu-24.04" ]; then
-            HOME="${EMPTY_HOME}" ctest --test-dir build-release --output-on-failure \
-              --label-exclude gpu \
-              -E '^(ae_c10_gpu_driven_50k_test|ae_c14_scan_explore_test|ae_c15_vision_sheet_test|ae_c17_fork_patch_monolithic_test|ae_c24_composite_endurance_test)$'
-          else
-            HOME="${EMPTY_HOME}" ctest --test-dir build-release --output-on-failure \
-              --label-exclude gpu \
-              -E '^ae_c10_gpu_driven_50k_test$'
-          fi
+          HOME="${EMPTY_HOME}" ctest --test-dir build-release --output-on-failure \
+            --label-exclude gpu \
+            -E '^(ae_c10_gpu_driven_50k_test|ae_c14_scan_explore_test|ae_c15_vision_sheet_test|ae_c17_fork_patch_monolithic_test|ae_c24_composite_endurance_test)$' \
+            | tee ctest-release-linux.log
+          python3 - ctest-release-linux.log <<'PY'
+          import re, sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          m = re.search(r"(\d+)% tests passed,\s*(\d+) tests failed out of\s*(\d+)", log)
+          if m:
+              failed, total = int(m.group(2)), int(m.group(3))
+          else:
+              m2 = re.search(r"100% tests passed out of\s*(\d+)", log)
+              if not m2:
+                  raise SystemExit("[build-rc-linux] CTest summary verification failed")
+              failed, total = 0, int(m2.group(1))
+          if failed != 0 or total <= 0:
+              raise SystemExit(f"[build-rc-linux] CTest failed={failed} total={total}")
+          if re.search(r"\*\*\*Skipped|\*\*\*Not Run|\bSkipped\b", log):
+              raise SystemExit("[build-rc-linux] Unexpected skipped tests detected")
+          print(f"[build-rc-linux] PASS: {total}/{total} tests passed, 0 skipped")
+          PY
+          bash scripts/gate1_zero_cheat.sh --repo-root . --build-dir build-release
 
-      - name: Install portable SDK & verify zero runner-path leaks
+      - name: Install portable SDK, verify zero runner-path leaks & identity
+        env:
+          BASE_VER: ${{ steps.meta.outputs.base_ver }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
         run: |
-          TAG="${{ needs.preflight-and-source.outputs.release_tag }}"
-          SDK_NAME="reify-${TAG}-${{ matrix.target }}-sdk"
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-linux-x86_64-sdk"
           SDK_PREFIX="${RUNNER_TEMP}/pkg/${SDK_NAME}"
-          test ! -e "$SDK_PREFIX"
+          rm -rf "${SDK_PREFIX}"
           cmake --install build-release --prefix "${SDK_PREFIX}"
 
-          # Verify zero runner/host paths inside CMake config, headers, docs, metadata, and binary/archive strings
           if grep -rnF -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE" \
               "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/include" "${SDK_PREFIX}/docs" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
-            echo "[ERROR] Installed SDK text/CMake/docs metadata contains host runner paths!" >&2
+            echo "[ERROR] Installed SDK metadata contains host runner paths!" >&2
             exit 1
           fi
           for bin_or_archive in "${SDK_PREFIX}"/bin/* "${SDK_PREFIX}"/lib/*.a "${SDK_PREFIX}"/lib/reify_third_party/*.a; do
@@ -201,11 +229,8 @@ jobs:
               exit 1
             fi
           done
-
-          # Verify 100% SDK universality: zero bundled regional fonts and zero legacy/internal transition headers
           if find "${SDK_PREFIX}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) | grep -q .; then
             echo "[ERROR] Installed SDK must not bundle .ttf/.otf font files!" >&2
-            find "${SDK_PREFIX}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) >&2
             exit 1
           fi
           for forbidden_hdr in combat_feel.hpp legacy_rules_abi.h rules_v2_adapter.hpp; do
@@ -214,173 +239,682 @@ jobs:
               exit 1
             fi
           done
-
-          # Copy root license & provenance notices into SDK root if not already installed by CMake
           for notice in LICENSE-APACHE LICENSE-MIT COPYRIGHT THIRD_PARTY_NOTICES.md PROVENANCE.tsv; do
             if [ ! -f "${SDK_PREFIX}/${notice}" ] && [ -f "${notice}" ]; then
               cp "${notice}" "${SDK_PREFIX}/${notice}"
             fi
           done
 
-          python3 - "$SDK_PREFIX" "$TAG" <<'PY'
-          import json, pathlib, sys, subprocess
+          python3 - "${SDK_PREFIX}" "${BASE_VER}" <<'PY'
+          import json, pathlib, subprocess, sys
           sdk = pathlib.Path(sys.argv[1])
+          base_ver = sys.argv[2]
           revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          for rel in ("bin/reify", "bin/ae", "bin/ae_plugin_worker", "include/ae/abi_v3.h",
-                      "include/ae/cut_desc_v1.h", "include/ae/rig_pose_v1.h",
-                      "lib/cmake/Reify/ReifyConfig.cmake", "share/reify/SUPPORTED_MODULES.json",
-                      "docs/REIFY_SDK.md", "schemas/modules.schema.json", "REIFY_SDK_VERSION.json",
-                      "LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "THIRD_PARTY_NOTICES.md"):
+          for rel in (
+              "bin/reify", "bin/ae", "bin/ae_plugin_worker",
+              "include/ae/abi_v3.h", "include/ae/cut_desc_v1.h", "include/ae/rig_pose_v1.h",
+              "lib/cmake/Reify/ReifyConfig.cmake", "share/reify/SUPPORTED_MODULES.json",
+              "docs/REIFY_SDK.md", "schemas/modules.schema.json", "REIFY_SDK_VERSION.json",
+              "LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "THIRD_PARTY_NOTICES.md",
+          ):
               if not (sdk / rel).is_file():
-                  raise SystemExit(f"Missing SDK file {rel}")
-          for info in (json.loads((sdk / "REIFY_SDK_VERSION.json").read_text()),
-                       json.loads(subprocess.check_output([sdk / "bin/reify", "--version"]))):
-              if "v" + info["version"] != sys.argv[2] or info["git_commit_full"] != revision:
-                  raise SystemExit("SDK identity differs from release")
+                  raise SystemExit(f"Missing required SDK file: {rel}")
+          for info in (
+              json.loads((sdk / "REIFY_SDK_VERSION.json").read_text(encoding="utf-8")),
+              json.loads(subprocess.check_output([sdk / "bin/reify", "--version"], text=True)),
+          ):
+              if info["version"] != base_ver or info["git_commit_full"] != revision:
+                  raise SystemExit(f"SDK identity mismatch: got {info}, expected version={base_ver} commit={revision}")
+          print(f"[build-rc-linux] PASS: SDK identity verified (version={base_ver}, commit={revision[:12]})")
           PY
 
-      - name: Import temporary macOS signing keychain (only when Developer ID secrets are configured)
+      - name: Pack 0-bit deterministic Linux SDK tarballs (.tar.gz & .tar.zst)
+        env:
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-linux-x86_64-sdk"
+          SDK_PREFIX="${RUNNER_TEMP}/pkg/${SDK_NAME}"
+          mkdir -p release-sdk
+          bash scripts/pack_deterministic.sh \
+            "${SDK_PREFIX}" \
+            "${SDK_NAME}" \
+            "release-sdk/${SDK_NAME}.tar.gz" \
+            "${SOURCE_DATE_EPOCH}"
+          gzip -dc "release-sdk/${SDK_NAME}.tar.gz" \
+            | zstd -19 -q -o "release-sdk/${SDK_NAME}.tar.zst"
+
+      - name: Run Gate 2 cleanroom smoke and offline install.sh check (Linux)
+        env:
+          BASE_VER: ${{ steps.meta.outputs.base_ver }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+        run: |
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-linux-x86_64-sdk"
+          bash scripts/gate2_cleanroom_smoke.sh \
+            --tarball "release-sdk/${SDK_NAME}.tar.gz" \
+            --expected-sha "$(git rev-parse HEAD)" \
+            --expected-version "${BASE_VER}" \
+            --mcp-dir adapters/mcp
+
+          (cd release-sdk && sha256sum "${SDK_NAME}.tar.gz" > SHA256SUMS.txt)
+          base="$(mktemp -d)"
+          trap 'rm -rf "${base}"' EXIT
+          REIFY_RELEASE_BASE_URL="$PWD/release-sdk" sh install.sh \
+            --version "${BASE_TAG}" \
+            --prefix "${base}/sdk" \
+            --bin-dir "${base}/bin"
+          export PATH="${base}/bin:${PATH}"
+          reify new-game --name my_game --out "${base}/my_game" --modules 'core;sim;ui;audio'
+          reify build --project "${base}/my_game" --jobs 2
+          python3 "${base}/my_game/verify.py"
+          reify multiverse --synthetic-bench --variants 4 --universes 64 --ticks 16
+
+      - name: Upload Linux RC SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reify-rc-sdk-linux-x86_64
+          path: release-sdk/*.tar.*
+          retention-days: 7
+
+  build-rc-macos:
+    name: build-rc-macos
+    runs-on: macos-15
+    if: startsWith(github.ref_name, 'v') && contains(github.ref_name, '-rc.')
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve clean numeric BASE_VER & SOURCE_DATE_EPOCH
+        id: meta
+        env:
+          RC_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RC_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.[1-9][0-9]*$ ]]; then
+            echo "[ERROR] Invalid RC tag format '${RC_TAG}'" >&2
+            exit 1
+          fi
+          BASE_VER="${BASH_REMATCH[1]}"
+          BASE_TAG="v${BASE_VER}"
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "base_tag=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=${EPOCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Install ccache binary directly (no bare brew install) and ensure bottle deps
+        run: |
+          set -euo pipefail
+          TOOLS_BIN="${RUNNER_TEMP}/tools/bin"
+          mkdir -p "${TOOLS_BIN}"
+          CCACHE_VER="4.14.4"
+          CCACHE_TGZ="${RUNNER_TEMP}/ccache-${CCACHE_VER}-darwin.tar.gz"
+          curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
+            -o "${CCACHE_TGZ}"
+          tar -xzf "${CCACHE_TGZ}" -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/ccache-${CCACHE_VER}-darwin/ccache" "${TOOLS_BIN}/ccache"
+          echo "${TOOLS_BIN}" >> "$GITHUB_PATH"
+          "${TOOLS_BIN}/ccache" --version
+
+          MISSING_PKGS=()
+          for pkg in ninja libpng openssl@3 zstd; do
+            if ! brew list --versions "${pkg}" >/dev/null 2>&1; then
+              MISSING_PKGS+=("${pkg}")
+            fi
+          done
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 \
+            HOMEBREW_NO_INSTALL_CLEANUP=1 \
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+            HOMEBREW_NO_INSTALL_UPGRADE=1 \
+            brew install --force-bottle "${MISSING_PKGS[@]}"
+          fi
+
+      - name: Cache FetchContent third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/reify-deps-cache
+          key: reify-release-deps-macos-arm64-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          restore-keys: |
+            reify-release-deps-macos-arm64-
+
+      - name: Cache ccache (Release macOS AppleClang ARM64)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-release-macos-arm64-appleclang-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-release-macos-arm64-appleclang-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-
+            ccache-release-macos-arm64-appleclang-
+
+      - name: Configure & build Release SDK (macOS ARM64, All 18 modules)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache" "$HOME/Library/Caches/ccache"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          PNG_PREFIX="$(brew --prefix libpng)"
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_FLAGS="-Werror" \
+            -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+            -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${PNG_PREFIX}" \
+            -DAE_ENABLED_MODULES="${REIFY_FULL_MODULES}" \
+            -DAE_BUILD_TESTS=ON \
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
+          cmake --build build-release --parallel "$(sysctl -n hw.ncpu)"
+          ccache -s
+
+      - name: Run CTest suite in isolated empty HOME (skipped == 0) & Gate 1 symbol audit
+        run: |
+          set -euo pipefail
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" ctest --test-dir build-release --output-on-failure \
+            --label-exclude gpu \
+            -E '^ae_c10_gpu_driven_50k_test$' \
+            | tee ctest-release-macos.log
+          python3 - ctest-release-macos.log <<'PY'
+          import re, sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          m = re.search(r"(\d+)% tests passed,\s*(\d+) tests failed out of\s*(\d+)", log)
+          if m:
+              failed, total = int(m.group(2)), int(m.group(3))
+          else:
+              m2 = re.search(r"100% tests passed out of\s*(\d+)", log)
+              if not m2:
+                  raise SystemExit("[build-rc-macos] CTest summary verification failed")
+              failed, total = 0, int(m2.group(1))
+          if failed != 0 or total <= 0:
+              raise SystemExit(f"[build-rc-macos] CTest failed={failed} total={total}")
+          if re.search(r"\*\*\*Skipped|\*\*\*Not Run|\bSkipped\b", log):
+              raise SystemExit("[build-rc-macos] Unexpected skipped tests detected")
+          print(f"[build-rc-macos] PASS: {total}/{total} tests passed, 0 skipped")
+          PY
+          bash scripts/gate1_zero_cheat.sh --repo-root . --build-dir build-release
+
+      - name: Install portable SDK, verify zero runner-path leaks & identity
+        env:
+          BASE_VER: ${{ steps.meta.outputs.base_ver }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+        run: |
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-macos-arm64-sdk"
+          SDK_PREFIX="${RUNNER_TEMP}/pkg/${SDK_NAME}"
+          rm -rf "${SDK_PREFIX}"
+          cmake --install build-release --prefix "${SDK_PREFIX}"
+
+          if grep -rnF -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE" \
+              "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/include" "${SDK_PREFIX}/docs" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
+            echo "[ERROR] Installed SDK metadata contains host runner paths!" >&2
+            exit 1
+          fi
+          for bin_or_archive in "${SDK_PREFIX}"/bin/* "${SDK_PREFIX}"/lib/*.a "${SDK_PREFIX}"/lib/reify_third_party/*.a; do
+            [ -f "$bin_or_archive" ] || continue
+            if strings "$bin_or_archive" | grep -F -e "$HOME" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE"; then
+              echo "[ERROR] Installed binary/archive contains host runner paths: ${bin_or_archive}" >&2
+              exit 1
+            fi
+          done
+          if find "${SDK_PREFIX}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) | grep -q .; then
+            echo "[ERROR] Installed SDK must not bundle .ttf/.otf font files!" >&2
+            exit 1
+          fi
+          for forbidden_hdr in combat_feel.hpp legacy_rules_abi.h rules_v2_adapter.hpp; do
+            if find "${SDK_PREFIX}" -type f -name "$forbidden_hdr" | grep -q .; then
+              echo "[ERROR] Installed SDK contains forbidden legacy header: ${forbidden_hdr}" >&2
+              exit 1
+            fi
+          done
+          for notice in LICENSE-APACHE LICENSE-MIT COPYRIGHT THIRD_PARTY_NOTICES.md PROVENANCE.tsv; do
+            if [ ! -f "${SDK_PREFIX}/${notice}" ] && [ -f "${notice}" ]; then
+              cp "${notice}" "${SDK_PREFIX}/${notice}"
+            fi
+          done
+
+          python3 - "${SDK_PREFIX}" "${BASE_VER}" <<'PY'
+          import json, pathlib, subprocess, sys
+          sdk = pathlib.Path(sys.argv[1])
+          base_ver = sys.argv[2]
+          revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          for rel in (
+              "bin/reify", "bin/ae", "bin/ae_plugin_worker",
+              "include/ae/abi_v3.h", "include/ae/cut_desc_v1.h", "include/ae/rig_pose_v1.h",
+              "lib/cmake/Reify/ReifyConfig.cmake", "share/reify/SUPPORTED_MODULES.json",
+              "docs/REIFY_SDK.md", "schemas/modules.schema.json", "REIFY_SDK_VERSION.json",
+              "LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "THIRD_PARTY_NOTICES.md",
+          ):
+              if not (sdk / rel).is_file():
+                  raise SystemExit(f"Missing required SDK file: {rel}")
+          for info in (
+              json.loads((sdk / "REIFY_SDK_VERSION.json").read_text(encoding="utf-8")),
+              json.loads(subprocess.check_output([sdk / "bin/reify", "--version"], text=True)),
+          ):
+              if info["version"] != base_ver or info["git_commit_full"] != revision:
+                  raise SystemExit(f"SDK identity mismatch: got {info}, expected version={base_ver} commit={revision}")
+          print(f"[build-rc-macos] PASS: SDK identity verified (version={base_ver}, commit={revision[:12]})")
+          PY
+
+      - name: Import temporary macOS signing keychain (only when Developer ID secrets exist)
         id: macos_cert
-        if: matrix.os == 'macos-15'
         env:
           SIGN_ID: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
           NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
         run: |
-          if [[ "${{ needs.preflight-and-source.outputs.dry_run }}" == true ]]; then exit 0; fi
-          if [[ -z "$P12_B64" || -z "$SIGN_ID" ]]; then exit 0; fi
+          set -euo pipefail
+          if [[ -z "${P12_B64}" || -z "${SIGN_ID}" ]]; then
+            echo "sign_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "notarize_enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           umask 077
           KEYCHAIN_PATH="${RUNNER_TEMP}/reify-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           P12_FILE="${RUNNER_TEMP}/developer_id.p12"
           API_KEY_FILE="${RUNNER_TEMP}/AuthKey.p8"
 
-          printf '%s' "$P12_B64" | base64 --decode > "$P12_FILE"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$P12_FILE" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          rm -f "$P12_FILE"
+          printf '%s' "${P12_B64}" | base64 --decode > "${P12_FILE}"
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_FILE}" -P "${P12_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychain -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          rm -f "${P12_FILE}"
 
-          if [ -n "$NOTARY_KEY_B64" ]; then
-            printf '%s' "$NOTARY_KEY_B64" | base64 --decode > "$API_KEY_FILE"
+          echo "sign_enabled=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${NOTARY_KEY_B64}" ]; then
+            printf '%s' "${NOTARY_KEY_B64}" | base64 --decode > "${API_KEY_FILE}"
             echo "api_key_path=${API_KEY_FILE}" >> "$GITHUB_OUTPUT"
+            echo "notarize_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notarize_enabled=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "notarize_enabled=true" >> "$GITHUB_OUTPUT"
 
-      - name: Sign and notarize macOS SDK binaries (graceful ad-hoc fallback when APPLE_* secrets are unset)
-        if: matrix.os == 'macos-15'
+      - name: Sign & notarize macOS SDK binaries (hardened ad-hoc fallback when APPLE_* secrets unset)
         env:
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          SIGN_ENABLED: ${{ steps.macos_cert.outputs.sign_enabled }}
+          NOTARIZE_ENABLED: ${{ steps.macos_cert.outputs.notarize_enabled }}
           APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
           APPLE_API_KEY_PATH: ${{ steps.macos_cert.outputs.api_key_path }}
         run: |
-          TAG="${{ needs.preflight-and-source.outputs.release_tag }}"
-          SDK_PREFIX="${RUNNER_TEMP}/pkg/reify-${TAG}-${{ matrix.target }}-sdk"
-          if [ "${{ steps.macos_cert.outputs.notarize_enabled }}" = "true" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ] && [ -n "${APPLE_API_KEY_PATH}" ]; then
-            bash scripts/sign_macos_release.sh --target "${SDK_PREFIX}" --mode notarize --entitlements scripts/macos_entitlements.plist
+          set -euo pipefail
+          SDK_PREFIX="${RUNNER_TEMP}/pkg/reify-${BASE_TAG}-macos-arm64-sdk"
+          if [ "${NOTARIZE_ENABLED}" = "true" ] && [ -n "${APPLE_API_KEY_ID}" ] && [ -n "${APPLE_API_ISSUER_ID}" ] && [ -n "${APPLE_API_KEY_PATH}" ]; then
+            bash scripts/sign_macos_release.sh \
+              --target "${SDK_PREFIX}" \
+              --mode notarize \
+              --entitlements scripts/macos_entitlements.plist \
+              --verify-negative-probe
+          elif [ "${SIGN_ENABLED}" = "true" ]; then
+            echo "::warning::Apple Notary API secrets are unset; using Developer ID sign-only mode with Hardened Runtime."
+            bash scripts/sign_macos_release.sh \
+              --target "${SDK_PREFIX}" \
+              --mode sign \
+              --entitlements scripts/macos_entitlements.plist \
+              --verify-negative-probe
           else
-            echo "::warning::APPLE_* signing/notarization secrets are unset; falling back to ad-hoc signing with scripts/macos_entitlements.plist."
-            bash scripts/sign_macos_release.sh --target "${SDK_PREFIX}" --mode adhoc --entitlements scripts/macos_entitlements.plist
+            echo "::warning::APPLE_* signing/notarization secrets are unset; falling back to hardened ad-hoc (--options runtime) signing."
+            bash scripts/sign_macos_release.sh \
+              --target "${SDK_PREFIX}" \
+              --mode adhoc \
+              --entitlements scripts/macos_entitlements.plist \
+              --verify-negative-probe
           fi
 
       - name: Clean up temporary macOS signing keychain
-        if: always() && matrix.os == 'macos-15'
+        if: always()
         run: |
+          set -euo pipefail
           security delete-keychain "${RUNNER_TEMP}/reify-signing.keychain-db" 2>/dev/null || true
           rm -f "${RUNNER_TEMP}/developer_id.p12" "${RUNNER_TEMP}/AuthKey.p8"
 
-      - name: Package SDK tarballs (.tar.gz & .tar.zst)
+      - name: Pack 0-bit deterministic macOS SDK tarballs (.tar.gz & .tar.zst)
+        env:
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
         run: |
-          TAG="${{ needs.preflight-and-source.outputs.release_tag }}"
-          SDK_NAME="reify-${TAG}-${{ matrix.target }}-sdk"
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-macos-arm64-sdk"
+          SDK_PREFIX="${RUNNER_TEMP}/pkg/${SDK_NAME}"
           mkdir -p release-sdk
-          export COPYFILE_DISABLE=1
-          tar -C "${RUNNER_TEMP}/pkg" -cf - "${SDK_NAME}" | gzip -n -9 > "release-sdk/${SDK_NAME}.tar.gz"
-          tar -C "${RUNNER_TEMP}/pkg" -cf - "${SDK_NAME}" | zstd -19 -q -o "release-sdk/${SDK_NAME}.tar.zst"
+          bash scripts/pack_deterministic.sh \
+            "${SDK_PREFIX}" \
+            "${SDK_NAME}" \
+            "release-sdk/${SDK_NAME}.tar.gz" \
+            "${SOURCE_DATE_EPOCH}"
+          gzip -dc "release-sdk/${SDK_NAME}.tar.gz" \
+            | zstd -19 -q -o "release-sdk/${SDK_NAME}.tar.zst"
 
-      - name: Check the packaged SDK through the offline installer
+      - name: Run Gate 2 cleanroom smoke and offline install.sh check (macOS)
+        env:
+          BASE_VER: ${{ steps.meta.outputs.base_ver }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
         run: |
-          TAG="${{ needs.preflight-and-source.outputs.release_tag }}"
-          (cd release-sdk && shasum -a 256 *.tar.gz > SHA256SUMS.txt)
+          set -euo pipefail
+          SDK_NAME="reify-${BASE_TAG}-macos-arm64-sdk"
+          bash scripts/gate2_cleanroom_smoke.sh \
+            --tarball "release-sdk/${SDK_NAME}.tar.gz" \
+            --expected-sha "$(git rev-parse HEAD)" \
+            --expected-version "${BASE_VER}" \
+            --mcp-dir adapters/mcp
+
+          (cd release-sdk && shasum -a 256 "${SDK_NAME}.tar.gz" > SHA256SUMS.txt)
           base="$(mktemp -d)"
-          REIFY_RELEASE_BASE_URL="$PWD/release-sdk" sh install.sh --version "$TAG" \
-            --prefix "$base/sdk" --bin-dir "$base/bin"
-          export PATH="$base/bin:$PATH"
-          reify new-game --name my_game --out "$base/my_game" --modules 'core;sim;ui;audio'
-          grep -Fq "Reify $TAG Game Project" "$base/my_game/CMakeLists.txt"
-          grep -Fq "Reify $TAG ABI" "$base/my_game/verify.py"
-          reify build --project "$base/my_game" --jobs 2
-          python3 "$base/my_game/verify.py"
+          trap 'rm -rf "${base}"' EXIT
+          REIFY_RELEASE_BASE_URL="$PWD/release-sdk" sh install.sh \
+            --version "${BASE_TAG}" \
+            --prefix "${base}/sdk" \
+            --bin-dir "${base}/bin"
+          export PATH="${base}/bin:${PATH}"
+          reify new-game --name my_game --out "${base}/my_game" --modules 'core;sim;ui;audio'
+          reify build --project "${base}/my_game" --jobs 2
+          python3 "${base}/my_game/verify.py"
           reify multiverse --synthetic-bench --variants 4 --universes 64 --ticks 16
 
-      - name: Upload portable SDK artifact
+      - name: Upload macOS RC SDK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: reify-sdk-${{ matrix.target }}
+          name: reify-rc-sdk-macos-arm64
           path: release-sdk/*.tar.*
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 3. Assemble SHA256SUMS.txt & Publish GitHub Release
-  # ---------------------------------------------------------------------------
-  publish-release:
+  publish-rc:
+    name: publish-rc
+    runs-on: ubuntu-24.04
+    needs: [build-rc-source, build-rc-linux, build-rc-macos]
+    if: startsWith(github.ref_name, 'v') && contains(github.ref_name, '-rc.')
     permissions:
       contents: write
-    name: Assemble Checksums & Publish GitHub Release
-    needs: [preflight-and-source, build-sdk]
-    runs-on: ubuntu-24.04
+      id-token: write
+      attestations: write
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all release artifacts
+      - name: Verify all upstream RC build jobs succeeded
+        env:
+          R_SRC: ${{ needs.build-rc-source.result }}
+          R_LINUX: ${{ needs.build-rc-linux.result }}
+          R_MACOS: ${{ needs.build-rc-macos.result }}
+        run: |
+          set -euo pipefail
+          for pair in "build-rc-source:${R_SRC}" "build-rc-linux:${R_LINUX}" "build-rc-macos:${R_MACOS}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "${res}" != "success" ]; then
+              echo "::error::RC build job '${job}' did not succeed (result=${res})"
+              exit 1
+            fi
+          done
+
+      - name: Download all RC artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-dist
           merge-multiple: true
 
       - name: Generate and verify SHA256SUMS.txt
+        env:
+          BASE_TAG: ${{ needs.build-rc-source.outputs.base_tag }}
         run: |
+          set -euo pipefail
           cd release-dist
           LC_ALL=C sha256sum \
-            reify-*-source.tar.gz \
-            reify-*-source.tar.zst \
-            reify-*-linux-x86_64-sdk.tar.gz \
-            reify-*-linux-x86_64-sdk.tar.zst \
-            reify-*-macos-arm64-sdk.tar.gz \
-            reify-*-macos-arm64-sdk.tar.zst \
+            "reify-${BASE_TAG}-source.tar.gz" \
+            "reify-${BASE_TAG}-source.tar.zst" \
+            "reify-${BASE_TAG}-linux-x86_64-sdk.tar.gz" \
+            "reify-${BASE_TAG}-linux-x86_64-sdk.tar.zst" \
+            "reify-${BASE_TAG}-macos-arm64-sdk.tar.gz" \
+            "reify-${BASE_TAG}-macos-arm64-sdk.tar.zst" \
             PROVENANCE.tsv \
-            UNMEASURED_*.md > SHA256SUMS.txt
+            "UNMEASURED_${BASE_TAG}.md" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload complete release bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: reify-release-bundle-${{ needs.preflight-and-source.outputs.release_tag }}
-          path: release-dist/
-          retention-days: 14
+      - name: Stamp RC-scoped install.sh for unauthenticated RC verification
+        env:
+          RC_TAG: ${{ github.ref_name }}
+          BASE_TAG: ${{ needs.build-rc-source.outputs.base_tag }}
+        run: |
+          set -euo pipefail
+          python3 - install.sh release-dist/install.sh "${RC_TAG}" "${BASE_TAG}" <<'PY'
+          import re, sys
+          from pathlib import Path
 
-      - name: Create or update GitHub Release
-        if: needs.preflight-and-source.outputs.dry_run != 'true'
+          src = Path(sys.argv[1]).read_text(encoding="utf-8")
+          dst = Path(sys.argv[2])
+          rc_tag = sys.argv[3]
+          base_tag = sys.argv[4]
+
+          if not re.search(r'^DEFAULT_VERSION="[^"]*"$', src, re.MULTILINE):
+              raise SystemExit("Could not find DEFAULT_VERSION in install.sh")
+          if not re.search(r'^BASE_URL="\$\{REIFY_RELEASE_BASE_URL:-\}"$', src, re.MULTILINE):
+              raise SystemExit("Could not find BASE_URL in install.sh")
+
+          stamped = re.sub(
+              r'^DEFAULT_VERSION="[^"]*"$',
+              f'DEFAULT_VERSION="{base_tag}"\nDEFAULT_REIFY_TAG="{rc_tag}"',
+              src,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          stamped = re.sub(
+              r'^BASE_URL="\$\{REIFY_RELEASE_BASE_URL:-\}"$',
+              'BASE_URL="${REIFY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${DEFAULT_REIFY_TAG}}"',
+              stamped,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          dst.write_text(stamped, encoding="utf-8")
+          dst.chmod(0o755)
+          PY
+          sh -n release-dist/install.sh
+          grep -Fq "DEFAULT_REIFY_TAG=\"${RC_TAG}\"" release-dist/install.sh
+          echo "[publish-rc] Stamped RC install.sh for ${RC_TAG} (SDK payload ${BASE_TAG})"
+
+      - name: Generate SLSA v1 build provenance attestations for tarballs and SHA256SUMS.txt
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-dist/reify-*.tar.gz
+            release-dist/reify-*.tar.zst
+            release-dist/SHA256SUMS.txt
+
+      - name: Publish public pre-release (--prerelease --latest=false)
         env:
           GH_TOKEN: ${{ github.token }}
+          RC_TAG: ${{ github.ref_name }}
+          BASE_TAG: ${{ needs.build-rc-source.outputs.base_tag }}
         run: |
-          TAG="${{ needs.preflight-and-source.outputs.release_tag }}"
-          NOTES_ARGS=(--generate-notes)
-          if [ -f "RELEASE_NOTES_${TAG}.md" ]; then
-            NOTES_ARGS=(--notes-file "RELEASE_NOTES_${TAG}.md")
+          set -euo pipefail
+          if gh release view "${RC_TAG}" >/dev/null 2>&1; then
+            echo "[ERROR] Release ${RC_TAG} already exists; refusing to clobber immutable release." >&2
+            exit 1
           fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists (preserving signed release assets); skipping clobber."
+          SUMS_SHA="$(sha256sum release-dist/SHA256SUMS.txt | awk '{print $1}')"
+          NOTES="Release Candidate ${RC_TAG} (sealed Build-Once payload for ${BASE_TAG})."$'\n\n'"- Commit: \`${GITHUB_SHA}\`"$'\n'"- SHA256SUMS.txt SHA-256: \`${SUMS_SHA}\`"$'\n'"- Pre-release only (\`--prerelease --latest=false\`)."
+          gh release create "${RC_TAG}" \
+            --verify-tag \
+            --prerelease \
+            --latest=false \
+            --title "Reify ${RC_TAG} (Release Candidate)" \
+            --notes "${NOTES}" \
+            release-dist/*
+
+  # ===========================================================================
+  # Zero-Rebuild GA Promotion (`vX.Y.Z` tags ONLY — skips all build jobs 0s)
+  # ===========================================================================
+
+  promote:
+    name: promote
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref_name, 'v') && !contains(github.ref_name, '-rc.')
+    permissions:
+      contents: write
+      attestations: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository at GA tag commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify GA tag format and gate/release commit status binding
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GA_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${GA_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "[ERROR] Invalid GA tag format '${GA_TAG}' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          if gh release view "${GA_TAG}" >/dev/null 2>&1; then
+            echo "[ERROR] Release ${GA_TAG} already exists; refusing to clobber immutable GA release." >&2
+            exit 1
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/status" > commit_status.json
+
+          python3 - commit_status.json "${GA_TAG}" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          ga_tag = sys.argv[2]
+          out_path = Path(sys.argv[3])
+
+          statuses = [s for s in doc.get("statuses", []) if s.get("context") == "gate/release"]
+          if not statuses:
+              raise SystemExit("[promote FAIL] Missing required commit status context 'gate/release'")
+
+          gate = statuses[0]
+          if gate.get("state") != "success":
+              raise SystemExit(f"[promote FAIL] Commit status 'gate/release' state is '{gate.get('state')}' (expected 'success')")
+
+          desc = str(gate.get("description") or "").strip()
+          kv = {}
+          for part in desc.split(";"):
+              part = part.strip()
+              if "=" in part:
+                  k, v = part.split("=", 1)
+                  kv[k.strip()] = v.strip()
+
+          rc_tag = kv.get("rc", "")
+          sums_sha = kv.get("sums_sha256", "")
+
+          if not rc_tag.startswith(f"{ga_tag}-rc."):
+              raise SystemExit(f"[promote FAIL] gate/release rc='{rc_tag}' does not match '{ga_tag}-rc.*'")
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*", rc_tag):
+              raise SystemExit(f"[promote FAIL] Malformed rc tag '{rc_tag}'")
+          if not re.fullmatch(r"[0-9a-f]{64}", sums_sha):
+              raise SystemExit(f"[promote FAIL] Invalid sums_sha256='{sums_sha}' in gate/release description '{desc}'")
+
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"rc_tag={rc_tag}\n")
+              fh.write(f"sums_sha256={sums_sha}\n")
+          print(f"[promote] Verified gate/release status: rc_tag={rc_tag}, sums_sha256={sums_sha}")
+          PY
+
+      - name: Verify RC tag points to the exact same commit SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC_TAG: ${{ steps.gate.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          RC_OBJ_TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RC_TAG}" --jq '.object.type')"
+          RC_OBJ_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RC_TAG}" --jq '.object.sha')"
+          if [ "${RC_OBJ_TYPE}" = "tag" ]; then
+            RC_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${RC_OBJ_SHA}" --jq '.object.sha')"
           else
-            gh release create "${TAG}" --verify-tag \
-              --title "Reify ${TAG} — Pure Deterministic C++23 Game Engine for AI Agents" \
-              "${NOTES_ARGS[@]}" \
-              release-dist/*
+            RC_COMMIT_SHA="${RC_OBJ_SHA}"
           fi
+          if [ "${RC_COMMIT_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "[ERROR] RC tag ${RC_TAG} resolves to ${RC_COMMIT_SHA}, but GA tag points to ${GITHUB_SHA}!" >&2
+            exit 1
+          fi
+          echo "[promote] Verified ${RC_TAG} and ${GITHUB_REF_NAME} share identical commit ${GITHUB_SHA}"
+
+      - name: Download RC assets, verify SHA256SUMS.txt & SLSA v1 attestations (ZERO REBUILD)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC_TAG: ${{ steps.gate.outputs.rc_tag }}
+          EXPECTED_SUMS_SHA: ${{ steps.gate.outputs.sums_sha256 }}
+          GA_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          rm -rf promoted
+          mkdir -p promoted
+          gh release download "${RC_TAG}" --dir promoted
+
+          ACTUAL_SUMS_SHA="$(sha256sum promoted/SHA256SUMS.txt | awk '{print $1}')"
+          echo "SHA256SUMS.txt expected: ${EXPECTED_SUMS_SHA}"
+          echo "SHA256SUMS.txt actual:   ${ACTUAL_SUMS_SHA}"
+          if [ "${ACTUAL_SUMS_SHA}" != "${EXPECTED_SUMS_SHA}" ]; then
+            echo "[ERROR] SHA256SUMS.txt digest mismatch against gate/release status!" >&2
+            exit 1
+          fi
+
+          (cd promoted && sha256sum -c SHA256SUMS.txt)
+
+          VERIFIED=0
+          for f in promoted/reify-*.tar.gz promoted/reify-*.tar.zst promoted/SHA256SUMS.txt; do
+            [ -f "$f" ] || { echo "[ERROR] Expected release asset missing: $f" >&2; exit 1; }
+            echo "Verifying SLSA v1 attestation: $f"
+            gh attestation verify "$f" \
+              -R "${GITHUB_REPOSITORY}" \
+              --source-digest "${GITHUB_SHA}" \
+              --source-ref "refs/tags/${RC_TAG}"
+            VERIFIED=$((VERIFIED + 1))
+          done
+          if [ "${VERIFIED}" -lt 7 ]; then
+            echo "[ERROR] Expected >= 7 attested assets (6 tarballs + SHA256SUMS.txt), verified ${VERIFIED}" >&2
+            exit 1
+          fi
+          echo "[promote] PASS: Verified ${VERIFIED} SLSA v1 attestations bound to ${GITHUB_SHA} @ refs/tags/${RC_TAG}"
+
+          # Replace RC-stamped install.sh with canonical install.sh from this exact GA commit
+          cp install.sh promoted/install.sh
+          chmod 0755 promoted/install.sh
+          sh -n promoted/install.sh
+          if grep -Fq -- "-rc." promoted/install.sh; then
+            echo "[ERROR] Canonical GA install.sh must not reference any -rc. tag!" >&2
+            exit 1
+          fi
+
+      - name: Publish Immutable GA Release (--latest=false; Stage 3 flips --latest after smoke)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GA_TAG: ${{ github.ref_name }}
+          RC_TAG: ${{ steps.gate.outputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          NOTES_ARGS=(--generate-notes)
+          if [ -f "RELEASE_NOTES_${GA_TAG}.md" ]; then
+            NOTES_ARGS=(--notes-file "RELEASE_NOTES_${GA_TAG}.md")
+          fi
+          gh release create "${GA_TAG}" \
+            --verify-tag \
+            --latest=false \
+            --title "Reify ${GA_TAG} — Pure Deterministic C++23 Game Engine for AI Agents" \
+            "${NOTES_ARGS[@]}" \
+            promoted/*
+          echo "[promote] Published immutable GA release ${GA_TAG} promoted byte-for-byte from ${RC_TAG} (--latest=false)."
