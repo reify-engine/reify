@@ -159,7 +159,7 @@ struct SaveV3 {
     std::vector<uint8_t> encodeLss1() const; // Legacy "LSS1" (backward-compat testing)
     static SaveV3        parse(const uint8_t* data, size_t len, const std::string& file);
     static SaveV3        read(const std::string& file);
-    void                 write(const std::string& file) const; // Atomic .part -> rename
+    void                 write(const std::string& file) const; // Atomic unique-sibling temp -> rename
 };
 
 struct PendingPausedCommandV3 {
@@ -168,8 +168,9 @@ struct PendingPausedCommandV3 {
 };
 
 // Companion host-state checkpoint combining a canonical LSS2 SaveV3 with any unconsumed
-// paused commands queued outside plugin state bytes. Preserves 100% LSS2 binary compatibility
-// when pending_paused is empty while guaranteeing zero silent loss across disk boundaries.
+// paused commands queued outside plugin state bytes. Always persists both the LSS2 file and
+// its tick/hash-bound `.aehc` companion atomically (companion written before LSS2) so empty
+// queues round-trip cleanly and missing, truncated, or stale companions fail closed.
 struct HostCheckpointV3 {
     SaveV3                              save;
     std::vector<PendingPausedCommandV3> pending_paused;
@@ -447,9 +448,12 @@ public:
     std::vector<PendingPausedCommandV3> pendingPausedCommands() const;
     void                                clearPendingPaused() noexcept;
 
-    // Host-owned zero-copy hot-swap (preserves immutable configBytes_/dataPackBytes_ and seed_).
-    // Loads via content-addressed `fork_<sha12>.so` staging; same-schema = 0B state copy;
-    // schema upgrade = atomic shadow migrate with 0B rollback on failure.
+    // Host-owned plugin hot-swap (preserves immutable configBytes_/dataPackBytes_ and seed_).
+    // Loads via content-addressed `fork_<sha12>.so` staging.
+    // Same-schema plugins exporting `ae_game_v3_on_hot_reload` use copy-on-write staging into a
+    // candidate slot (`zero_copy_handoff = false`) so held snapshots remain immutable and rejected
+    // hooks roll back with 0-byte mutation; plugins without `on_hot_reload` or with a schema upgrade
+    // run atomic `save_state` -> `create_v3` -> `load_state`/`migrate` handoff (`zero_copy_handoff = false`).
     HotReloadResultV3 hotReload(const std::string& newLibraryPath);
 
     const std::vector<uint8_t>& configBytes() const noexcept { return configBytes_; }
@@ -478,8 +482,8 @@ public:
     size_t                 allocated_bytes() const noexcept;
     uint64_t               stateCopyCount() const noexcept { return stateCopyCount_; }
     uint64_t               stateCopyBytesTotal() const noexcept { return stateCopyBytesTotal_; }
-    size_t                 pendingPausedCount() const noexcept { return pausedQueue_.size(); }
-    size_t                 pendingInputCount() const noexcept { return pausedQueue_.size(); }
+    size_t                 pendingPausedCount() const noexcept { return pausedQueue_.size() + openDrainedPaused_.size(); }
+    size_t                 pendingInputCount() const noexcept { return pausedQueue_.size() + openDrainedPaused_.size(); }
     void                   adoptPendingPausedFrom(const StepperV3& src);
 
 private:
@@ -670,6 +674,7 @@ struct SessionDigestV3 {
     uint64_t    ticksCommitted = 0;
     uint64_t    amendedFrames = 0;
     uint64_t    finalStateHash = 0;
+    bool        finished = false;
     std::string stateChainSha256;
     std::string commandResultsSha256;
     std::string audioEventsSha256;
@@ -747,8 +752,8 @@ private:
     size_t queueMemoryBytesLocked() const noexcept;
     void appendTapeEventLocked(const AeInputEventV3& ev, const uint8_t* payload, uint32_t payloadLen);
     void appendCmdResultLocked(const AeCommandResultV3& r);
-    void finalizeCommittedStep();
-    void commitOpenStep();
+    uint32_t finalizeCommittedStep();
+    uint32_t commitOpenStep();
     void finish(Phase p, std::string failMsg = {});
 
     SessionRequestV3             req_;
@@ -782,6 +787,7 @@ private:
     bool                                    stepInProgress_ = false;
     bool                                    pauseTransitioning_ = false;
     bool                                    hotReloading_ = false;
+    mutable uint32_t                        quiesceWaiters_ = 0u;
     bool                                    resumedFromSave_ = false;
     uint64_t                                initialTick_ = 0u;
     uint64_t                                nextTicket_ = 0;

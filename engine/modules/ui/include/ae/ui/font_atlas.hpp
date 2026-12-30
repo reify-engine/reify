@@ -71,12 +71,13 @@ class FontAtlas {
 public:
     FontAtlas() = default;
 
-    // Locate the officially bundled OFL-1.1 Hangul font (NanumGothic.ttf) without any personal HOME paths:
+    // Locate an optional host-provided TTF font path without any personal HOME paths
+    // (the SDK ships zero bundled font binaries; callers without an external TTF use
+    // `build_fallback_only()` or the CLI built-in ASCII SDF atlas):
     //   1. $REIFY_FONT_PATH (if set and exists)
-    //   2. Executable-relative `../share/reify/fonts/NanumGothic.ttf` (relocated SDK & in-tree build dir)
-    //   3. Executable-relative `share/reify/fonts/NanumGothic.ttf` or `../../engine/assets/fonts/NanumGothic.ttf`
-    //   4. Relocated CMake INTERFACE fallback `AE_DEFAULT_FONT_PATH` (from ReifyConfig.cmake)
-    //   5. System font directory fallback (`/usr/share/fonts/truetype/nanum/NanumGothic.ttf`, `/Library/Fonts/NanumGothic.ttf`)
+    //   2. Executable-relative project font paths (if supplied by the caller's deployment)
+    //   3. Optional caller-defined compile-time override `AE_DEFAULT_FONT_PATH` (not set by ReifyConfig.cmake)
+    //   4. System font directory fallback (if installed on the host OS)
     [[nodiscard]] static std::string default_sdk_font_path_impl(const char* compile_time_fallback) noexcept;
 
     [[nodiscard]] static std::string default_sdk_font_path() {

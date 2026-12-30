@@ -987,6 +987,57 @@ void testKinematicsHardeningRegressions() {
         }
         check(parityOk, "ae::anim::detSqrt must be 0-bit identical to ae::core::det_sqrt across 100k+ edge/random bit patterns");
     }
+
+    // 5d. Skirt helper direction cache must invalidate when an earlier rule mutates srcBoneA/srcBoneB in the same tick
+    {
+        RigTopology64 rig{};
+        rig.count = 6u;
+        rig.parent[0] = -1; // root
+        rig.parent[1] = 0;  // driver shoulder/pelvis
+        rig.parent[2] = 0;  // thighA (mutated by PauldronFollow!)
+        rig.parent[3] = 0;  // thighB
+        rig.parent[4] = 0;  // skirtFront helper
+        rig.parent[5] = 0;  // skirtBack helper
+        rig.isHelper[4] = 1u;
+        rig.isHelper[5] = 1u;
+        rig.finalizeHierarchy();
+
+        // Rule 0: SkirtFlareFront caches (srcBoneA=2, srcBoneB=3) BEFORE rule 1 mutates bone 2
+        rig.helperDrivers[0] = {4, 2, 3, ae::anim::HelperDriverKind::SkirtFlareFront, 0.8f, {1.0f, 0.0f, 0.0f}};
+        // Rule 1: PauldronFollow mutates bone 2 from bone 1's large rotation!
+        rig.helperDrivers[1] = {2, 1, -1, ae::anim::HelperDriverKind::PauldronFollow, 0.9f, {0.0f, 0.0f, 1.0f}};
+        // Rule 2: SkirtFlareBack reads (srcBoneA=2, srcBoneB=3) and MUST observe bone 2's updated rotation!
+        rig.helperDrivers[2] = {5, 2, 3, ae::anim::HelperDriverKind::SkirtFlareBack, 0.8f, {1.0f, 0.0f, 0.0f}};
+        rig.helperCount = 3u;
+
+        Pose64 pCombined{};
+        rig.makeBindPose(pCombined);
+        pCombined.local[1].r = Quat::fromAxisAngle({1.0f, 0.0f, 0.0f}, 1.1f); // strong backward pitch on bone 1
+        pCombined.local[2].r = Quat::identity();
+        pCombined.local[3].r = Quat::identity();
+        rig.driveHelpers(pCombined);
+
+        // Reference: run PauldronFollow first, then run SkirtFlareBack alone on the already-mutated pose
+        RigTopology64 rigRef = rig;
+        rigRef.helperDrivers[0] = rig.helperDrivers[1];
+        rigRef.helperDrivers[1] = rig.helperDrivers[2];
+        rigRef.helperCount = 2u;
+        Pose64 pRef{};
+        rigRef.makeBindPose(pRef);
+        pRef.local[1].r = Quat::fromAxisAngle({1.0f, 0.0f, 0.0f}, 1.1f);
+        pRef.local[2].r = Quat::identity();
+        pRef.local[3].r = Quat::identity();
+        rigRef.driveHelpers(pRef);
+
+        const Quat qGot = pCombined.local[5].r;
+        const Quat qRef = pRef.local[5].r;
+        const float dotQ = detAbs(qGot.x * qRef.x + qGot.y * qRef.y + qGot.z * qRef.z + qGot.w * qRef.w);
+        check(dotQ > 0.999999f,
+              "SkirtFlareBack must observe bone 2 rotation mutated by preceding PauldronFollow rule (cache invalidation)");
+        // Also ensure bone 5 actually moved away from identity (proving the test distinguishes stale vs live!)
+        check(detAbs(qGot.w) < 0.999f,
+              "SkirtFlareBack must produce non-identity flare after PauldronFollow mutates thigh");
+    }
 }
 
 } // namespace

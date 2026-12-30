@@ -519,6 +519,9 @@ int opVerifyBundle(const WorkerArgs& args) {
                 }
                 liveChain.update(&lsum, sizeof(lsum));
                 ++liveTicksExecuted;
+                if (lsum.exec_state == AE_EXEC_FINISHED) {
+                    break;
+                }
             }
 
             // A159: Execute terminal paused / host-control events at tick == total_ticks (if reached)
@@ -1768,6 +1771,9 @@ int opRun(const WorkerArgs& args) {
                                   img.width, img.height, img.rgb.data());
                 }
             }
+            if (st.exec_state == AE_EXEC_FINISHED) {
+                break;
+            }
         }
 
         if (is_paused_speed) {
@@ -1816,10 +1822,16 @@ int opRun(const WorkerArgs& args) {
     rep["speed_num"] = static_cast<int64_t>(host_speed.speed_num);
     rep["speed_den"] = static_cast<int64_t>(host_speed.speed_den);
     rep["paused"] = is_paused_speed;
+    const bool run_finished = (last_sum.exec_state == AE_EXEC_FINISHED);
+    rep["finished"] = run_finished;
+    if (run_finished) {
+        rep["stopped_reason"] = "finished";
+    }
     rep["seed"] = seed;
     rep["ticks_requested"] = static_cast<int64_t>(ticks);
     rep["ticks_advanced"] = static_cast<int64_t>(ticks_advanced);
     rep["ticks"] = static_cast<int64_t>(ticks_advanced);
+    rep["final_tick"] = static_cast<int64_t>(ticks_advanced);
     rep["elapsed_ms"] = elapsed_ms;
     rep["exec_state"] = static_cast<int64_t>(last_sum.exec_state);
     rep["outcome_id"] = static_cast<int64_t>(last_sum.outcome_id);

@@ -1170,7 +1170,10 @@ void ftGetSpec(AeGameSpecV3* out) {
     std::snprintf(out->version, sizeof(out->version), "1.0");
 }
 
+static std::atomic<uint64_t> g_ftCreateCount{0u};
+
 int ftCreate(uint64_t seed, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* buf) {
+    g_ftCreateCount.fetch_add(1u, std::memory_order_relaxed);
     auto* s = static_cast<FenceTestState*>(buf);
     *s = FenceTestState{};
     s->seed = seed;
@@ -1557,6 +1560,63 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
         StepperV3 checkPlain(ftPlug, 202ULL, {}, {}, &plainSave);
         EXPECT(checkPlain.lastCommitted().state_hash_64 == plainSave.state_hash_64);
 
+        // Empty-queue HostCheckpointV3::write(path, custom) MUST keep custom companion and roundtrip cleanly;
+        // missing or mismatched tick/hash companion MUST fail closed!
+        {
+            const fs::path emptyCpSave   = tmpRoot / "empty_cp.lss2";
+            const fs::path emptyCpCustom = tmpRoot / "empty_cp_custom.sidecar";
+            const HostCheckpointV3 emptyCp = checkPlain.saveHostCheckpoint();
+            EXPECT(emptyCp.pending_paused.empty());
+            emptyCp.write(emptyCpSave.string(), emptyCpCustom.string());
+            EXPECT(fs::exists(emptyCpSave) && fs::exists(emptyCpCustom));
+            const HostCheckpointV3 emptyRead = HostCheckpointV3::read(emptyCpSave.string(), emptyCpCustom.string());
+            EXPECT(emptyRead.pending_paused.empty() &&
+                   emptyRead.save.tick == emptyCp.save.tick &&
+                   emptyRead.save.state_hash_64 == emptyCp.save.state_hash_64);
+
+            // Deleting companion must fail closed (never silently load empty queue!)
+            fs::remove(emptyCpCustom, ec);
+            bool missingCpThrew = false;
+            try { (void)HostCheckpointV3::read(emptyCpSave.string(), emptyCpCustom.string()); }
+            catch (const SessionError& e) { missingCpThrew = (e.code == "CHECKPOINT_MISSING"); }
+            EXPECT(missingCpThrew);
+
+            // Stale companion from a different save tick/hash must fail closed with CHECKPOINT_MISMATCH
+            const fs::path otherSave = tmpRoot / "other_t0.lss2";
+            const fs::path otherComp = tmpRoot / "other_t0.sidecar";
+            StepperV3 t0St(ftPlug, 202ULL);
+            t0St.saveHostCheckpoint().write(otherSave.string(), otherComp.string());
+            bool mismatchCpThrew = false;
+            try { (void)HostCheckpointV3::read(emptyCpSave.string(), otherComp.string()); }
+            catch (const SessionError& e) { mismatchCpThrew = (e.code == "CHECKPOINT_MISMATCH"); }
+            EXPECT(mismatchCpThrew);
+        }
+
+        // saveHostCheckpoint() called between begin() and commit() MUST preserve the drained paused command!
+        {
+            StepperV3 inflightSt(ftPlug, 202ULL);
+            AeInputEventV3 iq{};
+            iq.command_id = 777u; iq.v[0] = 55;
+            AeCommandResultV3 icr{};
+            EXPECT(!inflightSt.applyPausedCommand(iq, p1Bytes, 1u, icr));
+            EXPECT(inflightSt.pendingPausedCount() == 1u);
+
+            // begin() drains pausedQueue_ into openDrainedPaused_, NOT yet committed
+            (void)inflightSt.begin({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(inflightSt.pendingPausedCount() == 1u);
+            const HostCheckpointV3 midCp = inflightSt.saveHostCheckpoint();
+            EXPECT(midCp.save.tick == 0u && midCp.pending_paused.size() == 1u &&
+                   midCp.pending_paused[0].event.command_id == 777u &&
+                   midCp.pending_paused[0].payload == std::vector<uint8_t>{5u});
+
+            const auto committedLive = inflightSt.commit();
+            StepperV3 restoredMid(ftPlug, 202ULL);
+            EXPECT(restoredMid.loadHostCheckpointAtomic(midCp).ok);
+            const auto committedRestored = restoredMid.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+            EXPECT(committedRestored.summary.tick == committedLive.summary.tick &&
+                   committedRestored.summary.state_hash_64 == committedLive.summary.state_hash_64);
+        }
+
         // SessionV3 standalone save refuses when paused queue is non-empty, saveHostCheckpoint succeeds
         {
             SessionRequestV3 sreq{};
@@ -1823,6 +1883,79 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
             EXPECT(replayTailRes.final_state_hash == sessFinalHash);
             sess->stop();
         }
+
+        // replaySaveWithWalBytesV3 must validate planReplay BEFORE invoking plugin->create_v3!
+        {
+            const auto save3Enc = save3.encode();
+            TapeV3 wrongBase{};
+            std::memcpy(wrongBase.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+            wrongBase.header.version     = AE_INPUT_TAPE_V3_VERSION;
+            wrongBase.header.tick_hz     = ftPlug->tickHz();
+            wrongBase.header.seed        = save3.seed;
+            wrongBase.header.layout_hash = ae_abi_v3_compute_layout_hash();
+            wrongBase.header._pad0       = 99u; // mismatched base_tick vs save3.tick == 3
+            wrongBase.header.tick_count  = 2u;
+            wrongBase.header.speed_num   = 1u;
+            wrongBase.header.speed_den   = 1u;
+            std::snprintf(wrongBase.header.game_id, sizeof(wrongBase.header.game_id), "fence_planner_test");
+            const auto badBaseEnc = encodeTape(wrongBase, "wrong_base_no_create.aei3");
+
+            const uint64_t createsBefore = g_ftCreateCount.load(std::memory_order_relaxed);
+            const auto misRes = replayBytes(save3Enc, badBaseEnc);
+            const uint64_t createsAfter  = g_ftCreateCount.load(std::memory_order_relaxed);
+            EXPECT(!misRes.ok && misRes.error_code == "TAPE_BASE_TICK_MISMATCH");
+            EXPECT(createsAfter == createsBefore);
+        }
+
+        // setSpeed() called on a resumed session before/during step 0 must never emit out-of-range WAL ticks
+        {
+            const fs::path save3File   = tmpRoot / "save3_speed_base.lss2";
+            const fs::path spdTailFile = tmpRoot / "save3_speed_tail.aei3";
+            save3.write(save3File.string());
+            SessionRequestV3 sreq{};
+            sreq.plugin       = ftPlug;
+            sreq.seed         = save3.seed;
+            sreq.resumeSave   = &save3;
+            sreq.initialSpeed = ae_host_speed_v3_make(0u, 1u);
+            sreq.paced        = false;
+            auto sess = SessionV3::open(sreq);
+            sess->start();
+            sess->setSpeed(2u, 1u);
+            sess->writeWalTail(spdTailFile.string());
+            sess->stop();
+            const auto spdRep = replaySaveWithWalFilesV3(
+                ftPlug, save3File.string(), spdTailFile.string(), {}, {}, autoOpts);
+            EXPECT(spdRep.ok);
+        }
+
+        // Concurrent buildHostCheckpoint() + stop() during active stepping (TSan soundness)
+        {
+            SessionRequestV3 sreq{};
+            sreq.plugin   = ftPlug;
+            sreq.seed     = 404ULL;
+            sreq.paced    = false;
+            sreq.maxSteps = 0u;
+            auto sess = SessionV3::open(sreq);
+            sess->start();
+            std::atomic<bool> stopCp{false};
+            std::atomic<int>  cpErrs{0};
+            std::thread cpThread([&]() {
+                while (!stopCp.load(std::memory_order_acquire)) {
+                    try {
+                        const auto cp = sess->buildHostCheckpoint();
+                        if (cp.save.payload.empty()) cpErrs.fetch_add(1, std::memory_order_relaxed);
+                    } catch (...) {
+                        cpErrs.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            sess->stop();
+            stopCp.store(true, std::memory_order_release);
+            cpThread.join();
+            EXPECT(cpErrs.load() == 0);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1834,7 +1967,8 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
         const std::string coreInc = findCoreIncludeDir(argv0);
         EXPECT(!coreInc.empty());
         if (!coreInc.empty()) {
-            auto writePluginSrc = [&](const fs::path& p, int tickHz, int extraStateBytes, int reloadBonus) {
+            auto writePluginSrc = [&](const fs::path& p, int tickHz, int extraStateBytes, int reloadBonus,
+                                      bool emitReloadHook = true) {
                 std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
                 ofs << "#include \"ae/abi_v3.h\"\n"
                     << "#include <cstdint>\n"
@@ -1885,7 +2019,9 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     << "                   AeStepSummaryV3* outSum, AeCommandResultV3* outRes, uint32_t* ioResCnt) {\n"
                     << "    auto* s = static_cast<HrState*>(state);\n"
                     << "    s->tick += 1u;\n"
+                    << "    bool finished = false;\n"
                     << "    for (uint32_t i = 0u; i < evCnt; ++i) {\n"
+                    << "        if (evs[i].action == 4u) finished = true;\n"
                     << "        if (outRes && ioResCnt && i < *ioResCnt) {\n"
                     << "            std::memset(&outRes[i], 0, sizeof(outRes[i]));\n"
                     << "            outRes[i].command_id = evs[i].command_id;\n"
@@ -1898,6 +2034,8 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     << "        outSum->tick                 = s->tick;\n"
                     << "        outSum->elapsed_ms           = static_cast<int32_t>(s->tick * 16u);\n"
                     << "        outSum->state_schema_version = 2u;\n"
+                    << "        outSum->exec_state           = finished ? AE_EXEC_FINISHED : AE_EXEC_RUNNING;\n"
+                    << "        outSum->outcome_id           = finished ? 1u : 0u;\n"
                     << "        outSum->speed_num            = spd ? spd->speed_num : 1u;\n"
                     << "        outSum->speed_den            = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
                     << "        outSum->command_result_count = ioResCnt ? *ioResCnt : 0u;\n"
@@ -1982,33 +2120,39 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                     << "        g_api.get_outcome_name     = get_outcome_name;\n"
                     << "    }\n"
                     << "    return &g_api;\n"
-                    << "}\n"
-                    << "extern \"C\" int ae_game_v3_on_hot_reload(void* st, const uint8_t*, uint32_t, const uint8_t*, uint32_t) {\n"
-                    << "    auto* s = static_cast<HrState*>(st);\n"
-                    << "    s->score += " << reloadBonus << ";\n"
-                    << "    s->reload_gen += 1u;\n"
-                    << "    return AE_V3_OK;\n"
                     << "}\n";
+                if (emitReloadHook) {
+                    ofs << "extern \"C\" int ae_game_v3_on_hot_reload(void* st, const uint8_t*, uint32_t, const uint8_t*, uint32_t) {\n"
+                        << "    auto* s = static_cast<HrState*>(st);\n"
+                        << "    s->score += " << reloadBonus << ";\n"
+                        << "    s->reload_gen += 1u;\n"
+                        << "    return AE_V3_OK;\n"
+                        << "}\n";
+                }
             };
 
             const fs::path baseSrc      = tmpRoot / "hr_base.cpp";
             const fs::path v2Src        = tmpRoot / "hr_v2.cpp";
+            const fs::path noHookSrc    = tmpRoot / "hr_nohook.cpp";
             const fs::path bad30Src     = tmpRoot / "hr_bad30.cpp";
             const fs::path badLayoutSrc = tmpRoot / "hr_badlayout.cpp";
             const fs::path baseSo       = tmpRoot / "libhr_base.so";
             const fs::path v2So         = tmpRoot / "libhr_v2.so";
+            const fs::path noHookSo     = tmpRoot / "libhr_nohook.so";
             const fs::path bad30So      = tmpRoot / "libhr_bad30.so";
             const fs::path badLayoutSo  = tmpRoot / "libhr_badlayout.so";
 
-            writePluginSrc(baseSrc,      60,  0, 2000);
-            writePluginSrc(v2Src,        60,  0, 2000);
-            writePluginSrc(bad30Src,     30,  0, 2000);
-            writePluginSrc(badLayoutSrc, 60, 64, 2000);
+            writePluginSrc(baseSrc,      60,  0, 2000, true);
+            writePluginSrc(v2Src,        60,  0, 2000, true);
+            writePluginSrc(noHookSrc,    60,  0, 0,    false);
+            writePluginSrc(bad30Src,     30,  0, 2000, true);
+            writePluginSrc(badLayoutSrc, 60, 64, 2000, true);
 
             std::string compLog;
             const bool cOk =
                 compileTempPluginSo(baseSrc,      baseSo,      coreInc, compLog) &&
                 compileTempPluginSo(v2Src,        v2So,        coreInc, compLog) &&
+                compileTempPluginSo(noHookSrc,    noHookSo,    coreInc, compLog) &&
                 compileTempPluginSo(bad30Src,     bad30So,     coreInc, compLog) &&
                 compileTempPluginSo(badLayoutSrc, badLayoutSo, coreInc, compLog);
             if (!cOk) {
@@ -2066,10 +2210,53 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
                 EXPECT(hrSt.lastCommitted().state_hash_64 == hashBefore);
 
                 // Valid hotReload: held snapBefore MUST remain 100% immutable (old score 0, old hash),
-                // while new snapshot & save() reflect new score 2000 & recomputed hash & prev_is_rebased = true
+                // while new snapshot & save() reflect new score 2000 & recomputed hash & prev_is_rebased = true.
+                // Because v2So exports on_hot_reload and snapBefore holds baseSlot_, copy-on-write is used (zero_copy_handoff == false).
                 const auto okHr = hrSt.hotReload(v2So.string());
                 EXPECT(okHr.ok);
-                EXPECT(okHr.zero_copy_handoff);
+                EXPECT(!okHr.zero_copy_handoff);
+
+                // Same-schema plugin without on_hot_reload uses atomic save/create/load handoff (zero_copy_handoff == false)
+                {
+                    StepperV3 zcSt(basePlug, 89ULL);
+                    zcSt.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                    const uint64_t hashBeforeHr = zcSt.lastCommitted().state_hash_64;
+                    const auto zcHr = zcSt.hotReload(noHookSo.string());
+                    EXPECT(zcHr.ok && !zcHr.zero_copy_handoff);
+                    EXPECT(zcSt.lastCommitted().state_hash_64 == hashBeforeHr);
+                }
+
+                // SessionV3::hotReload must immediately refresh digest().finalStateHash before any subsequent tick!
+                {
+                    SessionRequestV3 sreq{};
+                    sreq.plugin   = basePlug;
+                    sreq.seed     = 90ULL;
+                    sreq.paced    = false;
+                    sreq.maxSteps = 2u;
+                    auto sess = SessionV3::open(sreq);
+                    sess->start();
+                    EXPECT(sess->wait(5000.0));
+                    const uint64_t digestBefore = sess->digest().finalStateHash;
+                    const auto sHr = sess->hotReload(v2So.string());
+                    EXPECT(sHr.ok);
+                    const uint64_t digestAfter = sess->digest().finalStateHash;
+                    const uint64_t saveHashAfter = sess->buildHostCheckpoint().save.state_hash_64;
+                    EXPECT(digestAfter != digestBefore && digestAfter == saveHashAfter);
+                    sess->stop();
+                }
+
+                // StepperV3::hotReload must preserve AE_EXEC_FINISHED in lastCommitted().exec_state
+                {
+                    // Compile a tiny plugin that finishes on action 4 so we can test hotReload after AE_EXEC_FINISHED
+                    StepperV3 finSt(basePlug, 91ULL);
+                    AeInputEventV3 fEv{};
+                    fEv.action = 4u;
+                    finSt.stepCommitted({fEv}, {}, ae_host_speed_v3_make(1u, 1u));
+                    EXPECT(finSt.lastCommitted().exec_state == AE_EXEC_FINISHED);
+                    const auto finHr = finSt.hotReload(v2So.string());
+                    EXPECT(finHr.ok);
+                    EXPECT(finSt.lastCommitted().exec_state == AE_EXEC_FINISHED);
+                }
                 const auto snapAfter = hrSt.acquireCommittedSnapshot();
                 EXPECT(snapAfter != nullptr);
                 EXPECT(snapAfter->prev_is_rebased);

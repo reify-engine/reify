@@ -209,7 +209,9 @@ struct VerifyProof {
     return canonicalizeNaNF32((b < a) ? a : b);
 }
 
-// IEEE-754 exact-rounded single-precision sqrt + CANON_FP (hardware vsqrtss / fsqrt).
+// IEEE-754 exact-rounded single-precision sqrt + CANON_FP (hardware vsqrtss / fsqrt with
+// 0-ULP pure-integer portable fallback, zero libm calls).
+[[nodiscard]] f32 detSqrtIeeeF32Generic(f32 x) noexcept;
 [[nodiscard]] f32 detSqrtIeeeF32(f32 x) noexcept;
 
 // Binary serialization (little-endian, 0-padding, validated on deserialize).

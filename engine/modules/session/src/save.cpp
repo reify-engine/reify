@@ -5,12 +5,20 @@
 #include "sha256_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace ae::session {
 
@@ -49,25 +57,57 @@ std::vector<uint8_t> readFileBytes(const std::string& path) {
     return buf;
 }
 
+std::filesystem::path makeUniqueSiblingTempPath(const std::filesystem::path& dst) {
+    static std::atomic<uint64_t> sSeq{0u};
+    const uint64_t seq = sSeq.fetch_add(1u, std::memory_order_relaxed);
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long long>(_getpid());
+#else
+    const auto pid = static_cast<unsigned long long>(::getpid());
+#endif
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string base = dst.filename().string();
+    const std::string name = ".reify-tmp-" + (base.empty() ? std::string("out") : base) +
+                             "." + std::to_string(pid) + "." + std::to_string(stamp) +
+                             "." + std::to_string(seq);
+    return dst.parent_path() / name;
+}
+
 void writeFileAtomic(const std::string& path, const uint8_t* data, size_t len) {
     std::filesystem::path dst(path);
+    {
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(dst, dirEc)) {
+            throw SessionError("WRITE_FAILED", "Target path is a directory: " + path, path);
+        }
+    }
     if (dst.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
-    const std::string tmpPath = path + ".part";
+    const std::filesystem::path tmpPath = makeUniqueSiblingTempPath(dst);
     {
         std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!f) throw SessionError("WRITE_FAILED", "Cannot open temporary file: " + tmpPath, path);
+        if (!f) {
+            throw SessionError("WRITE_FAILED", "Cannot open temporary file: " + tmpPath.string(), path);
+        }
         if (len > 0) {
             f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
         }
         f.flush();
-        if (!f) throw SessionError("WRITE_FAILED", "Failed writing temporary file: " + tmpPath, path);
+        if (!f) {
+            f.close();
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            throw SessionError("WRITE_FAILED", "Failed writing temporary file: " + tmpPath.string(), path);
+        }
     }
     std::error_code ec;
-    std::filesystem::rename(std::filesystem::path(tmpPath), dst, ec);
+    std::filesystem::rename(tmpPath, dst, ec);
     if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
         throw SessionError("WRITE_FAILED", "Atomic rename failed: " + ec.message(), path);
     }
 }
@@ -292,28 +332,26 @@ std::vector<PendingPausedCommandV3> HostCheckpointV3::parsePendingQueue(const ui
 }
 
 void HostCheckpointV3::write(const std::string& lss2Path, const std::string& companionPath) const {
-    save.write(lss2Path);
     const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
-    if (!pending_paused.empty()) {
-        const auto raw = encodePendingQueue();
-        writeFileAtomic(cpPath, raw.data(), raw.size());
-    } else {
-        std::error_code ec;
-        std::filesystem::remove(std::filesystem::path(cpPath), ec);
-    }
+    // Always write the tick/hash-bound companion atomically BEFORE writing LSS2 — even when
+    // pending_paused is empty — so empty-queue custom companion round-trips succeed and a crash
+    // between writes never leaves a fresh LSS2 with a missing companion.
+    const auto raw = encodePendingQueue();
+    writeFileAtomic(cpPath, raw.data(), raw.size());
+    save.write(lss2Path);
 }
 
 HostCheckpointV3 HostCheckpointV3::read(const std::string& lss2Path, const std::string& companionPath) {
     HostCheckpointV3 cp;
     cp.save = SaveV3::read(lss2Path);
     const std::string cpPath = companionPath.empty() ? defaultCompanionPath(lss2Path) : companionPath;
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(std::filesystem::path(cpPath), ec);
-    if (!companionPath.empty() || exists) {
-        const auto raw = readFileBytes(cpPath);
-        cp.pending_paused = parsePendingQueue(
-            raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath);
+    std::error_code exEc;
+    if (!std::filesystem::exists(cpPath, exEc)) {
+        throw SessionError("CHECKPOINT_MISSING", "Missing host checkpoint companion: " + cpPath, cpPath);
     }
+    const auto raw = readFileBytes(cpPath);
+    cp.pending_paused = parsePendingQueue(
+        raw.data(), raw.size(), cp.save.tick, cp.save.state_hash_64, cpPath);
     return cp;
 }
 
@@ -590,11 +628,18 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
 
     // Pass 2: Atomic write [Header | Events | Payloads] via fixed 64 KiB chunks
     std::filesystem::path dst(outPath);
+    {
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(dst, dirEc)) {
+            throw SessionError("WRITE_FAILED", "Target tape path is a directory: " + outPath, outPath);
+        }
+    }
     if (dst.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
-    const std::string partPath = outPath + ".part";
+    const std::filesystem::path tmpPath = makeUniqueSiblingTempPath(dst);
+    const std::string partPath = tmpPath.string();
     FILE* outF = std::fopen(partPath.c_str(), "wb");
     if (!outF) {
         throw SessionError("WRITE_FAILED", "Cannot open temporary tape file: " + partPath, outPath);
@@ -605,9 +650,14 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
             outF = nullptr;
         }
     };
+    auto abortOut = [&]() {
+        closeOut();
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+    };
 
     if (std::fwrite(&hdr, 1u, sizeof(hdr), outF) != sizeof(hdr)) {
-        closeOut();
+        abortOut();
         throw SessionError("WRITE_FAILED", "Failed writing AEI3 header: " + partPath, outPath);
     }
 
@@ -618,7 +668,7 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
             const size_t want = static_cast<size_t>(std::min<uint64_t>(ioBuf.size(), rem));
             const size_t got  = std::fread(ioBuf.data(), 1u, want, srcF);
             if (got != want || std::fwrite(ioBuf.data(), 1u, got, outF) != got) {
-                closeOut();
+                abortOut();
                 throw SessionError("WRITE_FAILED", "Failed streaming staging file to output: " + label, outPath);
             }
             rem -= got;
@@ -628,7 +678,7 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
     copyFile(evFile_, evTotalBytes, evTmpPath_);
     copyFile(plFile_, payloadBytes_, plTmpPath_);
     if (std::fflush(outF) != 0) {
-        closeOut();
+        abortOut();
         throw SessionError("WRITE_FAILED", "Failed flushing temporary tape file: " + partPath, outPath);
     }
     closeOut();
@@ -638,8 +688,10 @@ void StreamingTapeWriterV3::writeTo(const AeInputTapeHeaderV3& headerTemplate, c
     std::fseek(plFile_, 0, SEEK_END);
 
     std::error_code ec;
-    std::filesystem::rename(std::filesystem::path(partPath), dst, ec);
+    std::filesystem::rename(tmpPath, dst, ec);
     if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
         throw SessionError("WRITE_FAILED", "Atomic rename failed for tape: " + ec.message(), outPath);
     }
 }
@@ -670,28 +722,43 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
         throw SessionError("TAPE_DAMAGED", "StreamingTapeWriterV3::writeTailTo: invalid header speed: " + spErr.message, outPath);
     }
 
+    const uint64_t maxAbsTick = baseTick + static_cast<uint64_t>(hdr.tick_count);
     const size_t evChunkCap = std::max<size_t>(1u, kChunkBufferBytes / sizeof(AeInputEventV3));
     std::vector<AeInputEventV3> evChunk(evChunkCap);
+    std::vector<AeInputEventV3> keptChunk;
+    keptChunk.reserve(evChunkCap);
     std::vector<uint8_t>        plBuf(kChunkBufferBytes);
 
-    // Pass 1: Compute SHA-256 over rebased events (tick -= baseTick) + raw payloads
+    // Pass 1: Compute SHA-256 over rebased events (tick -= baseTick) within [baseTick, maxAbsTick] + raw payloads.
+    // Skip any uncommitted future host-control speed events beyond maxAbsTick so WAL replay never sees out-of-range ticks.
     detail::Sha256 sha;
     std::rewind(evFile_);
     uint64_t remEv = eventCount_;
+    uint64_t keptEvCount = 0u;
     while (remEv > 0u) {
         const size_t take = static_cast<size_t>(std::min<uint64_t>(evChunkCap, remEv));
         if (std::fread(evChunk.data(), sizeof(AeInputEventV3), take, evFile_) != take) {
             throw SessionError("READ_FAILED", "Short read from event staging file: " + evTmpPath_, evTmpPath_);
         }
+        keptChunk.clear();
         for (size_t i = 0u; i < take; ++i) {
             if (evChunk[i].tick < baseTick) {
                 throw SessionError("TAPE_DAMAGED", "StreamingTapeWriterV3::writeTailTo: event tick < baseTick", outPath);
             }
-            evChunk[i].tick -= baseTick;
+            if (evChunk[i].tick > maxAbsTick) {
+                continue;
+            }
+            AeInputEventV3 rel = evChunk[i];
+            rel.tick -= baseTick;
+            keptChunk.push_back(rel);
         }
-        sha.update(evChunk.data(), take * sizeof(AeInputEventV3));
+        if (!keptChunk.empty()) {
+            sha.update(keptChunk.data(), keptChunk.size() * sizeof(AeInputEventV3));
+            keptEvCount += keptChunk.size();
+        }
         remEv -= take;
     }
+    hdr.event_count = static_cast<uint32_t>(keptEvCount);
     std::rewind(plFile_);
     uint64_t remPl = payloadBytes_;
     while (remPl > 0u) {
@@ -707,11 +774,18 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
 
     // Pass 2: Atomic write [Header | Rebased Events | Payloads]
     std::filesystem::path dst(outPath);
+    {
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(dst, dirEc)) {
+            throw SessionError("WRITE_FAILED", "Target tail tape path is a directory: " + outPath, outPath);
+        }
+    }
     if (dst.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
-    const std::string partPath = outPath + ".part";
+    const std::filesystem::path tmpPath = makeUniqueSiblingTempPath(dst);
+    const std::string partPath = tmpPath.string();
     FILE* outF = std::fopen(partPath.c_str(), "wb");
     if (!outF) {
         throw SessionError("WRITE_FAILED", "Cannot open temporary tail tape file: " + partPath, outPath);
@@ -722,8 +796,13 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
             outF = nullptr;
         }
     };
-    if (std::fwrite(&hdr, 1u, sizeof(hdr), outF) != sizeof(hdr)) {
+    auto abortOut = [&]() {
         closeOut();
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+    };
+    if (std::fwrite(&hdr, 1u, sizeof(hdr), outF) != sizeof(hdr)) {
+        abortOut();
         throw SessionError("WRITE_FAILED", "Failed writing AEI3 tail header: " + partPath, outPath);
     }
     std::rewind(evFile_);
@@ -731,14 +810,21 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
     while (remEv > 0u) {
         const size_t take = static_cast<size_t>(std::min<uint64_t>(evChunkCap, remEv));
         if (std::fread(evChunk.data(), sizeof(AeInputEventV3), take, evFile_) != take) {
-            closeOut();
+            abortOut();
             throw SessionError("READ_FAILED", "Short read from event staging file: " + evTmpPath_, outPath);
         }
+        keptChunk.clear();
         for (size_t i = 0u; i < take; ++i) {
-            evChunk[i].tick -= baseTick;
+            if (evChunk[i].tick > maxAbsTick) {
+                continue;
+            }
+            AeInputEventV3 rel = evChunk[i];
+            rel.tick -= baseTick;
+            keptChunk.push_back(rel);
         }
-        if (std::fwrite(evChunk.data(), sizeof(AeInputEventV3), take, outF) != take) {
-            closeOut();
+        if (!keptChunk.empty() &&
+            std::fwrite(keptChunk.data(), sizeof(AeInputEventV3), keptChunk.size(), outF) != keptChunk.size()) {
+            abortOut();
             throw SessionError("WRITE_FAILED", "Failed writing rebased events: " + partPath, outPath);
         }
         remEv -= take;
@@ -749,13 +835,13 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
         const size_t take = static_cast<size_t>(std::min<uint64_t>(plBuf.size(), remPl));
         if (std::fread(plBuf.data(), 1u, take, plFile_) != take ||
             std::fwrite(plBuf.data(), 1u, take, outF) != take) {
-            closeOut();
+            abortOut();
             throw SessionError("WRITE_FAILED", "Failed streaming payload to tail tape: " + partPath, outPath);
         }
         remPl -= take;
     }
     if (std::fflush(outF) != 0) {
-        closeOut();
+        abortOut();
         throw SessionError("WRITE_FAILED", "Failed flushing temporary tail tape file: " + partPath, outPath);
     }
     closeOut();
@@ -764,8 +850,10 @@ void StreamingTapeWriterV3::writeTailTo(const AeInputTapeHeaderV3& headerTemplat
     std::fseek(plFile_, 0, SEEK_END);
 
     std::error_code ec;
-    std::filesystem::rename(std::filesystem::path(partPath), dst, ec);
+    std::filesystem::rename(tmpPath, dst, ec);
     if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
         throw SessionError("WRITE_FAILED", "Atomic rename failed for tail tape: " + ec.message(), outPath);
     }
 }
@@ -844,27 +932,10 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                         ") != WAL tape seed (" + std::to_string(walTape.header.seed) + ")");
     }
 
-    std::unique_ptr<StepperV3> staging;
-    try {
-        staging = std::make_unique<StepperV3>(plugin, parsedSave.seed, configBytes, dataPackBytes);
-    } catch (const SessionError& e) {
-        return fail(e.code, e.what());
-    } catch (const std::exception& e) {
-        return fail("RULES_FAILED", e.what());
-    }
-
-    const SaveLoadResult slr = staging->loadSaveAtomic(saveBytes, saveLen, saveLabel, opts.save_opts);
-    if (!slr.ok) {
-        return fail(saveLoadErrorCodeName(slr.error_code), slr.message);
-    }
-
     const uint64_t baseTick = parsedSave.tick;
-    out.migrated            = slr.migrated;
-    out.from_schema_version = slr.from_schema_version;
-    out.to_schema_version   = slr.to_schema_version;
     out.base_tick           = baseTick;
 
-    // 3. Resolve WAL replay plan via the single canonical planner (`ae::core::planReplay`).
+    // 3. Validate WAL replay plan BEFORE allocating plugin state or invoking create_v3.
     ae::core::ReplayPlanRequest planReq{};
     planReq.header           = walTape.header;
     planReq.events           = walTape.events.empty() ? nullptr : walTape.events.data();
@@ -886,6 +957,24 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     if (!planErr.ok) {
         return fail(planErr.code, planErr.message);
     }
+
+    std::unique_ptr<StepperV3> staging;
+    try {
+        staging = std::make_unique<StepperV3>(plugin, parsedSave.seed, configBytes, dataPackBytes);
+    } catch (const SessionError& e) {
+        return fail(e.code, e.what());
+    } catch (const std::exception& e) {
+        return fail("RULES_FAILED", e.what());
+    }
+
+    const SaveLoadResult slr = staging->loadSaveAtomic(saveBytes, saveLen, saveLabel, opts.save_opts);
+    if (!slr.ok) {
+        return fail(saveLoadErrorCodeName(slr.error_code), slr.message);
+    }
+
+    out.migrated            = slr.migrated;
+    out.from_schema_version = slr.from_schema_version;
+    out.to_schema_version   = slr.to_schema_version;
 
     // Bucket normalized events by absolute tick in [baseTick .. plan.declared_end].
     struct RawEv {

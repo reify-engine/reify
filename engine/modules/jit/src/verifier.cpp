@@ -38,6 +38,53 @@ const char* verifyErrorName(VerifyError err) noexcept {
     return "UNKNOWN_ERROR";
 }
 
+f32 detSqrtIeeeF32Generic(f32 x) noexcept {
+    const u32 bits = std::bit_cast<u32>(x);
+    const u32 abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits == 0u) {
+        return 0.0f; // canonicalizeF32(+-0.0f) == +0.0f
+    }
+    if (abs_bits > 0x7F800000u || (bits & 0x80000000u) != 0u) {
+        return std::bit_cast<f32>(kCanonicalQNaNBits);
+    }
+    if (bits == 0x7F800000u) {
+        return x; // +Inf
+    }
+
+    i32 exp = static_cast<i32>((bits >> 23u) & 0xFFu) - 127;
+    u64 sig = static_cast<u64>(bits & 0x007FFFFFu);
+    if ((bits >> 23u) == 0u) {
+        exp = -126;
+        while ((sig & (1ULL << 23u)) == 0u) {
+            sig <<= 1u;
+            --exp;
+        }
+    } else {
+        sig |= (1ULL << 23u);
+    }
+    if ((exp & 1) != 0) {
+        sig <<= 1u;
+        --exp;
+    }
+
+    // Exact 25-bit integer sqrt of rad = sig * 2^25 gives 24-bit significand + exact halfway bit.
+    // Because rad is even while any odd square is odd, exact halfway ties cannot occur, so
+    // rounding up iff bit 0 is set matches IEEE-754 FE_TONEAREST to 0 ULP for all binary32 inputs.
+    u64 rem = sig << 25u;
+    u64 q = 0u;
+    for (int shift = 24; shift >= 0; --shift) {
+        const u64 cand = ((q << 1u) + (1ULL << shift)) << shift;
+        if (rem >= cand) {
+            rem -= cand;
+            q |= (1ULL << shift);
+        }
+    }
+    const u32 mant = static_cast<u32>((q >> 1u) + (q & 1u));
+    const u32 out_biased_exp = static_cast<u32>((exp >> 1) + 127);
+    const u32 out_bits = (out_biased_exp << 23u) | (mant & 0x007FFFFFu);
+    return canonicalizeF32(std::bit_cast<f32>(out_bits));
+}
+
 f32 detSqrtIeeeF32(f32 x) noexcept {
     f32 out = 0.0f;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -45,7 +92,7 @@ f32 detSqrtIeeeF32(f32 x) noexcept {
 #elif defined(__aarch64__) || defined(_M_ARM64)
     asm("fsqrt %s0, %s1" : "=w"(out) : "w"(x));
 #else
-    out = ae::core::det_sqrt(x);
+    return detSqrtIeeeF32Generic(x);
 #endif
     return canonicalizeF32(out);
 }

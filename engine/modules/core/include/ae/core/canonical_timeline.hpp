@@ -123,6 +123,7 @@ struct CanonicalStepOutputV3 {
     uint32_t                       tick_index = 0; // 0-based input tick index
     bool                           advanced   = true;  // false if tape remained 0/1 paused without a resume event
     bool                           paused     = false; // true if speed_num == 0
+    bool                           finished   = false; // true if step committed AE_EXEC_FINISHED
     AeStepSummaryV3                summary{};
     AeHostSpeedV3                  step_speed{};
     std::vector<AeInputEventV3>    live_events;        // Non-host, non-paused events executed on this tick
@@ -146,6 +147,7 @@ struct CanonicalTapeResultV3 {
     AeStepSummaryV3   last_summary{};
     AeHostSpeedV3     final_speed{};
     bool              paused                 = false;
+    bool              finished               = false;
     uint64_t          config_hash            = 0;
     uint64_t          data_pack_hash         = 0;
     RationalClockInfo clock{};
@@ -203,6 +205,7 @@ public:
     [[nodiscard]] uint64_t                 finalStateHash() const noexcept;
     [[nodiscard]] AeHostSpeedV3            currentSpeed() const noexcept;
     [[nodiscard]] bool                     haltedWhilePaused() const noexcept;
+    [[nodiscard]] bool                     haltedFinished() const noexcept;
     [[nodiscard]] const AeStepSummaryV3&   lastSummary() const noexcept;
     [[nodiscard]] const RationalClockInfo& clockInfo() const noexcept;
     [[nodiscard]] const void*              state() const noexcept;

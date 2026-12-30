@@ -447,6 +447,12 @@ TapeHeaderCheckResult validateTapeHeaderForPlugin(const GamePlugin& plugin,
             std::string(label) + ": tape layout_hash (" + ae::hexU64(hdr.layout_hash) +
                 ") mismatches ABI v3 layout_hash (" + ae::hexU64(ae_abi_v3_compute_layout_hash()) + ")");
     }
+    if (!tape.is_legacy_v1 && hdr._pad0 != 0u) {
+        return TapeHeaderCheckResult::fail(
+            "NONZERO_BASE_TICK_UNSUPPORTED",
+            std::string(label) + ": resumed WAL tail tape with non-zero base_tick (" +
+                std::to_string(hdr._pad0) + ") cannot be replayed from tick 0");
+    }
 
     ae::core::RationalClockInfo clk{};
     if (const auto clk_err = ae::core::validateRationalClock(spec.clock, &clk); !clk_err.ok) {
@@ -496,7 +502,7 @@ TapeHeaderCheckResult validateTapeHeaderForPlugin(const GamePlugin& plugin,
         }
         if (hdr.data_pack_xxh3_64 != 0ULL && hdr.data_pack_xxh3_64 != actual_dp_hash) {
             return TapeHeaderCheckResult::fail(
-                "DATA_PACK_HASH_MISMATCH",
+                "DATAPACK_HASH_MISMATCH",
                 std::string(label) + ": tape data_pack_xxh3_64 (" + ae::hexU64(hdr.data_pack_xxh3_64) +
                     ") does not match provided data_pack hash (" + ae::hexU64(actual_dp_hash) + ")");
         }
@@ -532,7 +538,7 @@ TapeHeaderCheckResult validatePairTraceConsistency(const InputTapeV3Data& tape_a
         }
         if (tape_a.header.data_pack_xxh3_64 != tape_b.header.data_pack_xxh3_64) {
             return TapeHeaderCheckResult::fail(
-                "DATA_PACK_HASH_MISMATCH",
+                "DATAPACK_HASH_MISMATCH",
                 "history_a data_pack_xxh3_64 (" + ae::hexU64(tape_a.header.data_pack_xxh3_64) +
                     ") differs from history_b data_pack_xxh3_64 (" + ae::hexU64(tape_b.header.data_pack_xxh3_64) + ")");
         }

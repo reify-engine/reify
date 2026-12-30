@@ -231,13 +231,19 @@ private:
         }
 
         void assign(const u8* src, usize n) {
-            reset();
-            if (n == 0u) return;
-            ptr = static_cast<u8*>(::operator new(n, std::align_val_t{kAlignment}));
-            len = n;
-            if (src != nullptr) {
-                std::memcpy(ptr, src, n);
+            if (n == 0u) {
+                reset();
+                return;
             }
+            // Allocate and copy BEFORE releasing old storage so self-aliasing
+            // (e.g. reset(tl.stateBytesPtr(), tl.stateSize(), tick)) is memory-safe.
+            u8* next_ptr = static_cast<u8*>(::operator new(n, std::align_val_t{kAlignment}));
+            if (src != nullptr) {
+                std::memcpy(next_ptr, src, n);
+            }
+            reset();
+            ptr = next_ptr;
+            len = n;
         }
 
         [[nodiscard]] u8*       data() noexcept { return ptr; }

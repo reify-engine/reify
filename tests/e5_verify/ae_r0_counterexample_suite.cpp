@@ -329,9 +329,10 @@ Built3DBundle buildClean3DV3Bundle(const std::string& reify_bin,
     b["abi_layout_hash"] = hexU64(ae_abi_v3_compute_layout_hash());
     b["plugin_sha256"] = arts["plugin_so"].at("sha256");
     b["input_tape_sha256"] = arts["input_tape"].at("sha256");
-    b["tick_count"] = 60;
+    const int64_t actualBotTicks = bj.at("ticks").asInt();
+    b["tick_count"] = actualBotTicks;
     b["sample_rate"] = 48000;
-    b["audio_frames"] = 60 * 800;
+    b["audio_frames"] = actualBotTicks * 800;
     b["artifacts"] = arts;
     fs::path bpath = dir / "bundle.json";
     writeTextFile(bpath, b.dump(2) + "\n");
@@ -450,7 +451,7 @@ int main(int argc, char** argv) {
             b["abi_layout_hash"] = hexU64(ae_abi_v3_compute_layout_hash());
             b["plugin_sha256"] = arts["plugin_so"].at("sha256");
             b["input_tape_sha256"] = arts["input_tape"].at("sha256");
-            b["tick_count"] = 40;
+            b["tick_count"] = bj.at("ticks").asInt();
             b["sample_rate"] = 0;
             b["audio_frames"] = 0;
             b["artifacts"] = arts;
