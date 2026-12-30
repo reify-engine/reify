@@ -1,101 +1,224 @@
-name: Reify v0.3.0 Deterministic CI
+name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  push:
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: reify-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
   # Canonical CPU + runtime module set executable on GPU-less CI runners.
-  # Vulkan (`gfx`) SPIR-V + C++23 compilation is additionally verified under -Werror below.
+  # Vulkan (`gfx`) SPIR-V + C++23 compilation is additionally verified under -Werror.
   REIFY_CPU_MODULES: "core;sim;physics;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
   REIFY_FULL_MODULES: "core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus"
-  # Shared 4-vCPU CI VMs run 100% of Zone A determinism & correctness checks with Zone D wall-clock budgets relaxed.
+  # Shared CI VMs run 100% of Zone A determinism & correctness checks with Zone D wall-clock budgets relaxed.
   REIFY_RELAX_TIMING_GATES: "1"
+  CCACHE_NOHASHDIR: "1"
+  CCACHE_SLOPPINESS: "pch_defines,time_macros,locale"
+  CCACHE_MAXSIZE: "2G"
+  REIFY_MIN_CTEST_LINUX: "65"
+  REIFY_MIN_CTEST_ASAN: "65"
+  REIFY_MIN_CTEST_MACOS: "65"
+  REIFY_MIN_PUBLIC_HEADERS: "140"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # 1. Hygiene, Deterministic Math Lint, License Provenance & JSON Schemas
-  # ---------------------------------------------------------------------------
-  hygiene-and-determinism-lint:
-    name: Hygiene, Det-Math Lint & Schemas (Ubuntu 24.04)
+  # ===========================================================================
+  # Tier 1 (4 Parallel Jobs): lint, linux-x86_64, asan-ubsan, macos-arm64
+  # ===========================================================================
+
+  lint:
+    name: lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
           fetch-depth: 0
 
       - name: OSS hygiene & zero-leak check
         run: |
+          set -euo pipefail
           bash scripts/scrub_oss_check.sh --root .
+
+      - name: Commit identity & private-email guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow
+          fi
+
+          RANGE=""
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            fi
+          elif [ "${EVENT_NAME}" = "merge_group" ] && [ -n "${MG_BASE_SHA}" ] && [ -n "${MG_HEAD_SHA}" ]; then
+            if git cat-file -e "${MG_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${MG_HEAD_SHA}^{commit}" 2>/dev/null; then
+              RANGE="${MG_BASE_SHA}..${MG_HEAD_SHA}"
+            fi
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "${ZERO_SHA}" ]; then
+            if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null && git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+              RANGE="${PUSH_BEFORE}..${GITHUB_SHA}"
+            fi
+          fi
+
+          if [ -z "${RANGE}" ]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              RANGE="HEAD~1..HEAD"
+            else
+              RANGE="HEAD"
+            fi
+          fi
+
+          python3 - "${RANGE}" <<'PY'
+          import hashlib
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          rev_range = sys.argv[1]
+          fmt = "%H%x09%an%x09%ae%x09%cn%x09%ce"
+          cmd = ["git", "log", f"--format={fmt}"]
+          if ".." in rev_range:
+              cmd.append(rev_range)
+          else:
+              cmd.extend(["-n", "1", rev_range])
+
+          out = subprocess.check_output(cmd, text=True).strip()
+          if not out:
+              out = subprocess.check_output(["git", "log", "-n", "1", f"--format={fmt}", "HEAD"], text=True).strip()
+
+          # Reuse salted forbidden identity digests from scripts/scrub_oss_check.sh (zero literals here)
+          scrub_src = Path("scripts/scrub_oss_check.sh").read_text(encoding="utf-8")
+          salt_m = re.search(r'_IDENTITY_DIGEST_SALT\s*=\s*"([^"]+)"', scrub_src)
+          block_m = re.search(r'FORBIDDEN_IDENTITY_DIGESTS\s*=\s*\{([^}]+)\}', scrub_src, re.DOTALL)
+          salt = salt_m.group(1) if salt_m else ""
+          blocked_digests = set(re.findall(r'"([0-9a-f]{64})"', block_m.group(1))) if block_m else set()
+
+          def has_blocked_identity(text: str) -> bool:
+              if not salt or not blocked_digests:
+                  return False
+              low = text.lower()
+              for tok in set(re.findall(r"[a-z0-9]+", low) + re.findall(r"[a-z]+", low)):
+                  if len(tok) >= 5 and hashlib.sha256((salt + tok).encode("utf-8")).hexdigest() in blocked_digests:
+                      return True
+              return False
+
+          bad_domains = (".local", ".internal", ".ts.net", "localhost")
+          violations = []
+          checked = 0
+
+          for line in out.splitlines():
+              parts = line.split("\t")
+              if len(parts) != 5:
+                  continue
+              sha, an, ae, cn, ce = parts
+              checked += 1
+              for role, name, email in (("author", an, ae), ("committer", cn, ce)):
+                  name_l = name.strip().lower()
+                  email_l = email.strip().lower()
+                  if not email_l or "@" not in email_l:
+                      violations.append(f"{sha[:12]} ({role}): missing or invalid email")
+                      continue
+                  domain = email_l.rsplit("@", 1)[1]
+                  if any(domain == d or domain.endswith(d) for d in bad_domains):
+                      violations.append(f"{sha[:12]} ({role}): non-public local/internal email domain")
+                  if has_blocked_identity(name_l) or has_blocked_identity(email_l):
+                      violations.append(f"{sha[:12]} ({role}): blocked private identity token (redacted)")
+                  is_maintainer = (
+                      "moonsun kim" in name_l
+                      or "moonsunkim" in name_l
+                      or "moonsunkim" in email_l
+                  )
+                  if is_maintainer and not email_l.endswith("@users.noreply.github.com"):
+                      violations.append(
+                          f"{sha[:12]} ({role}): maintainer commits must use @users.noreply.github.com"
+                      )
+
+          if checked == 0:
+              raise SystemExit("[commit-identity] FAIL: 0 commits inspected")
+          if violations:
+              print("[commit-identity] FAIL: Private/non-compliant commit identity detected:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+          print(f"[commit-identity] PASS: Verified {checked} commit(s) in range '{rev_range}' (0 private-email leaks)")
+          PY
 
       - name: Enforce 0 libm transcendental calls in Zone A modules
         run: |
+          set -euo pipefail
           bash tools/lint_det_math.sh
 
-      - name: Audit PROVENANCE.tsv license allowlist (reject GPL/AGPL/LGPL third-party deps)
+      - name: Static Gate 1 Zero-Cheat check (without --build-dir)
         run: |
-          python3 - <<'PY'
-          import csv
-          import hashlib
-          from pathlib import Path
+          set -euo pipefail
+          bash scripts/gate1_zero_cheat.sh --repo-root .
 
-          root = Path("PROVENANCE.tsv")
-          if root.read_bytes() != Path("engine/PROVENANCE.tsv").read_bytes():
-              raise SystemExit("Provenance mirrors differ")
-          allowed = {"MIT", "Zlib", "Apache-2.0", "Apache-2.0 OR MIT", "Apache-2.0 AND BSD-3-Clause",
-                     "libpng-2.0", "OFL-1.1", "Unlicense OR MIT-0", "MIT OR Unlicense"}
-          external = {"(note: OS runtime boundary) Linux standard system runtime",
-                      "(system framework) Apple Metal / QuartzCore / Foundation / AppKit / CoreAudio / AudioToolbox"}
-          with root.open(encoding="utf-8") as handle:
-              records = list(csv.DictReader(handle, delimiter="\t"))
-          if not records:
-              raise SystemExit("Empty provenance table")
-          files = {p.as_posix() for base in ("engine/third_party", "engine/assets/fonts")
-                   for p in Path(base).rglob("*") if p.is_file()}
-          for row in records:
-              item = row["File_or_Component"]
-              license_id = row["SPDX_or_boundary"]
-              if license_id not in ({"System-ABI"} if item in external else allowed):
-                  raise SystemExit(f"Unapproved license for {item}")
-              if item in files:
-                  if hashlib.sha256(Path(item).read_bytes()).hexdigest() != row["SHA256_or_Commit"].split()[0]:
-                      raise SystemExit(f"Vendored digest mismatch for {item}")
-                  files.remove(item)
-          if files:
-              raise SystemExit(f"Missing provenance for {sorted(files)}")
-          print(f"Validated {len(records)} rows in both provenance manifests")
-          PY
-
-      - name: Validate JSON Schemas (Draft 2020-12 syntax & structural checks)
+      - name: Validate registry JSON, module schema, and single canonical PROVENANCE.tsv
         run: |
+          set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/schema-env"
+          # shellcheck disable=SC1091
           source "$RUNNER_TEMP/schema-env/bin/activate"
           python3 -m pip install --quiet jsonschema
           python3 - <<'PY'
+          import csv
           import glob
+          import hashlib
           import json
           import os
           import sys
+          from pathlib import Path
           from jsonschema import Draft202012Validator
 
+          # 1. Validate tests/mutants/registry.json (and SUPPORTED_MODULES.json if tracked)
+          reg_path = Path("tests/mutants/registry.json")
+          if not reg_path.is_file():
+              raise SystemExit("Missing tests/mutants/registry.json")
+          reg = json.loads(reg_path.read_text(encoding="utf-8"))
+          mutants = reg.get("mutants")
+          if not isinstance(mutants, list) or len(mutants) < 6:
+              raise SystemExit(f"Expected >=6 mutants in tests/mutants/registry.json, got {len(mutants) if isinstance(mutants, list) else type(mutants)}")
+          for m in mutants:
+              for req in ("id", "expected_error_code", "hostile_args", "clean_args"):
+                  if not m.get(req):
+                      raise SystemExit(f"Mutant entry missing '{req}': {m}")
+          print(f"[lint] PASS: Validated tests/mutants/registry.json ({len(mutants)} twin mutants)")
+
+          for sm_cand in sorted(Path(".").rglob("SUPPORTED_MODULES.json")):
+              if ".git" in sm_cand.parts:
+                  continue
+              sm_doc = json.loads(sm_cand.read_text(encoding="utf-8"))
+              if not isinstance(sm_doc, dict):
+                  raise SystemExit(f"{sm_cand} is not a JSON object")
+              print(f"[lint] PASS: Validated tracked {sm_cand}")
+
+          # 2. Validate Draft 2020-12 JSON Schemas (including modules.schema.json)
           schema_dir = "engine/modules/verify/schemas"
           files = sorted(glob.glob(os.path.join(schema_dir, "*.json")))
           if not files:
-              print(f"[schema-check] FAIL: No JSON schema files found in {schema_dir}", file=sys.stderr)
-              sys.exit(1)
-
+              raise SystemExit(f"No JSON schema files found in {schema_dir}")
           checked_schemas = 0
           for path in files:
               with open(path, "r", encoding="utf-8") as f:
@@ -103,94 +226,80 @@ jobs:
               if path.endswith(".schema.json"):
                   Draft202012Validator.check_schema(doc)
                   checked_schemas += 1
+          if not os.path.isfile(os.path.join(schema_dir, "modules.schema.json")):
+              raise SystemExit("Missing engine/modules/verify/schemas/modules.schema.json")
+          print(f"[lint] PASS: Parsed {len(files)} JSON files and validated {checked_schemas} Draft 2020-12 schemas")
 
-          print(f"[schema-check] PASS: Parsed {len(files)} JSON files and validated {checked_schemas} Draft 2020-12 schemas in {schema_dir}.")
+          # 3. Verify single canonical PROVENANCE.tsv (no duplicate/conflicting provenance files)
+          prov_files = sorted(
+              p.as_posix()
+              for p in Path(".").rglob("*PROVENANCE*")
+              if p.is_file() and ".git" not in p.parts
+          )
+          root = Path("PROVENANCE.tsv")
+          if not root.is_file():
+              raise SystemExit("Missing root PROVENANCE.tsv")
+          allowed_prov = {"PROVENANCE.tsv", "engine/PROVENANCE.tsv"}
+          unexpected = [p for p in prov_files if p not in allowed_prov]
+          if unexpected:
+              raise SystemExit(f"Duplicate/conflicting provenance files detected: {unexpected}")
+          mirror = Path("engine/PROVENANCE.tsv")
+          if mirror.is_file() and root.read_bytes() != mirror.read_bytes():
+              raise SystemExit("PROVENANCE.tsv and engine/PROVENANCE.tsv differ")
+
+          allowed_licenses = {
+              "MIT", "Zlib", "Apache-2.0", "Apache-2.0 OR MIT",
+              "Apache-2.0 AND BSD-3-Clause", "libpng-2.0", "OFL-1.1",
+              "Unlicense OR MIT-0", "MIT OR Unlicense",
+          }
+          external_boundaries = {
+              "(note: OS runtime boundary) Linux standard system runtime",
+              "(system framework) Apple Metal / QuartzCore / Foundation / AppKit / CoreAudio / AudioToolbox",
+          }
+          with root.open(encoding="utf-8") as handle:
+              records = list(csv.DictReader(handle, delimiter="\t"))
+          if not records:
+              raise SystemExit("Empty PROVENANCE.tsv")
+          vendored_files = {
+              p.as_posix()
+              for base in ("engine/third_party", "engine/assets/fonts")
+              for p in Path(base).rglob("*")
+              if p.is_file()
+          }
+          for row in records:
+              item = row["File_or_Component"]
+              license_id = row["SPDX_or_boundary"]
+              expected_set = {"System-ABI"} if item in external_boundaries else allowed_licenses
+              if license_id not in expected_set:
+                  raise SystemExit(f"Unapproved license '{license_id}' for {item}")
+              if item in vendored_files:
+                  actual_sha = hashlib.sha256(Path(item).read_bytes()).hexdigest()
+                  expected_sha = row["SHA256_or_Commit"].split()[0]
+                  if actual_sha != expected_sha:
+                      raise SystemExit(f"Vendored digest mismatch for {item}: {actual_sha} != {expected_sha}")
+                  vendored_files.remove(item)
+          if vendored_files:
+              raise SystemExit(f"Missing PROVENANCE.tsv entries for vendored files: {sorted(vendored_files)}")
+          print(f"[lint] PASS: Validated {len(records)} rows in canonical PROVENANCE.tsv (files checked: {prov_files})")
           PY
 
-  # ---------------------------------------------------------------------------
-  # 2. Linux x86_64 Clang 18 + ASan + UBSan + -Werror
-  # ---------------------------------------------------------------------------
-  linux-clang18-asan-ubsan:
-    name: Linux x86_64 Clang 18 ASan+UBSan (-Werror)
+  linux-x86_64:
+    name: linux-x86_64
     runs-on: ubuntu-24.04
-    needs: hygiene-and-determinism-lint
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Clang 18 & build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-18 lld-18 llvm-18 \
-            cmake ninja-build pkg-config \
-            libpng-dev libssl-dev zlib1g-dev \
-            libvulkan-dev glslang-tools libshaderc-dev \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
-            libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols
-
-      - name: Cache FetchContent third-party sources
-        uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-v0.3.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          fetch-depth: 0
 
-      - name: Configure Clang 18 ASan+UBSan (CPU + Runtime modules)
+      - name: Install GCC 13, Ninja, ccache & build dependencies
         run: |
-          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
-          cmake -S . -B build-clang-asan -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_C_COMPILER=clang-18 \
-            -DCMAKE_CXX_COMPILER=clang++-18 \
-            -DCMAKE_C_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DAE_ENABLED_MODULES="${REIFY_CPU_MODULES}" \
-            -DAE_BUILD_TESTS=ON \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
-
-      - name: Build Clang 18 ASan+UBSan
-        run: |
-          cmake --build build-clang-asan --parallel "$(nproc)"
-
-      - name: Run CTest under ASan+UBSan (empty HOME isolation)
-        env:
-          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:strict_string_checks=1"
-          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
-        run: |
-          EMPTY_HOME="$(mktemp -d)"
-          HOME="${EMPTY_HOME}" ctest --test-dir build-clang-asan --output-on-failure --label-exclude gpu
-
-      - name: Verify sanitizer SDK install guard fails closed
-        run: |
-          sdk="$RUNNER_TEMP/blocked-san-sdk"
-          if cmake --install build-clang-asan --prefix "$sdk" > guard.log 2>&1; then
-            echo "[ERROR] Expected cmake --install to refuse sanitizer-instrumented SDK install!" >&2
-            exit 1
-          fi
-          grep -F "Refusing to install sanitizer-instrumented" guard.log
-          test ! -d "$sdk" || test -z "$(find "$sdk" -type f -print -quit)"
-          echo "[PASS] guard refused sanitizer-instrumented SDK install with 0 files installed."
-
-  # ---------------------------------------------------------------------------
-  # 3. Linux x86_64 GCC 13 Release (-Werror, -ffp-contract=off) + Hash Manifest
-  # ---------------------------------------------------------------------------
-  linux-gcc13-release:
-    name: Linux x86_64 GCC 13 Release & x86_64 Hash Manifest
-    runs-on: ubuntu-24.04
-    needs: hygiene-and-determinism-lint
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install GCC 13 & build dependencies
-        run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-13 g++-13 \
-            cmake ninja-build pkg-config \
+            cmake ninja-build ccache pkg-config zstd \
             libpng-dev libssl-dev zlib1g-dev \
             libvulkan-dev glslang-tools libshaderc-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
@@ -201,45 +310,265 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-v0.3.0-${{ github.job }}-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-deps-v0.3.1-linux-x86_64-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          restore-keys: |
+            reify-deps-v0.3.1-linux-x86_64-
 
-      - name: Configure GCC 13 Release (CPU + Runtime modules)
+      - name: Cache ccache (GCC 13)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-x86_64-gcc13-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-linux-x86_64-gcc13-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-
+            ccache-linux-x86_64-gcc13-
+
+      - name: Configure & build GCC 13 Release (CPU + Runtime modules)
         run: |
-          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache" "$HOME/.cache/ccache"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
           cmake -S . -B build-gcc-rel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-Werror" \
             -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
             -DAE_ENABLED_MODULES="${REIFY_CPU_MODULES}" \
             -DAE_BUILD_TESTS=ON \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
-
-      - name: Build GCC 13 Release
-        run: |
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
           cmake --build build-gcc-rel --parallel "$(nproc)"
+          ccache -s
 
-      - name: Run full CPU/Runtime CTest suite (empty HOME)
+      - name: Run full CPU/Runtime CTest suite (executed > 0, skipped == 0)
         run: |
+          set -euo pipefail
+          mkdir -p determinism-manifest
           EMPTY_HOME="$(mktemp -d)"
-          HOME="${EMPTY_HOME}" ctest --test-dir build-gcc-rel --output-on-failure --label-exclude gpu
+          HOME="${EMPTY_HOME}" ctest --test-dir build-gcc-rel --output-on-failure --label-exclude gpu \
+            | tee determinism-manifest/ctest.log
+          python3 - determinism-manifest/ctest.log determinism-manifest/test_summary.json "${REIFY_MIN_CTEST_LINUX}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
 
-      - name: Verify Vulkan + SPIR-V (`ae_gfx`) compile-only build under -Werror
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          out_path = Path(sys.argv[2])
+          min_tests = int(sys.argv[3])
+
+          m = re.search(r"(\d+)% tests passed,\s*(\d+) tests failed out of\s*(\d+)", log)
+          if m:
+              failed = int(m.group(2))
+              total = int(m.group(3))
+          else:
+              m2 = re.search(r"100% tests passed out of\s*(\d+)", log)
+              if not m2:
+                  raise SystemExit("[linux-x86_64] FAIL: Could not parse CTest summary line")
+              failed = 0
+              total = int(m2.group(1))
+          skipped = len(re.findall(r"\*\*\*Skipped|\*\*\*Not Run|\bSkipped\b", log))
+          passed = total - failed - skipped
+
+          summary = {
+              "job": "linux-x86_64",
+              "executed": total,
+              "passed": passed,
+              "failed": failed,
+              "skipped": skipped,
+              "floor": min_tests,
+          }
+          out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(summary, indent=2))
+
+          if total <= 0 or total < min_tests:
+              raise SystemExit(f"[linux-x86_64] FAIL: executed={total} below floor={min_tests}")
+          if failed != 0:
+              raise SystemExit(f"[linux-x86_64] FAIL: failed={failed}")
+          if skipped != 0:
+              raise SystemExit(f"[linux-x86_64] FAIL: skipped={skipped} (must be 0)")
+          PY
+
+      - name: Run Gate 1 Zero-Cheat symbol audit (nm -u Zone-A libm == 0)
         run: |
+          set -euo pipefail
+          bash scripts/gate1_zero_cheat.sh --repo-root . --build-dir build-gcc-rel
+
+      - name: Verify Vulkan + SPIR-V (ae_gfx, ae_vfx) compile-only build under -Werror
+        run: |
+          set -euo pipefail
           cmake -S . -B build-gcc-gfx-compile -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-Werror" \
             -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
             -DAE_ENABLED_MODULES="core;gfx;vfx" \
             -DAE_BUILD_TESTS=OFF \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
-          cmake --build build-gcc-gfx-compile --target ae_gfx ae_vfx --parallel "$(nproc)"
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
+          cmake --build build-gcc-gfx-compile --parallel "$(nproc)"
+          ccache -s
 
-      - name: Generate canonical x86_64 GCC 13 Zone A determinism hash manifest
+      - name: Verify SUPPORTED_MODULES.json <-> reify --list-commands (29) <-> docs/REIFY_SDK.md parity
         run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          from pathlib import Path
+
+          sm_path = Path("build-gcc-rel/SUPPORTED_MODULES.json")
+          if not sm_path.is_file():
+              raise SystemExit(f"Missing generated {sm_path}")
+          sm = json.loads(sm_path.read_text(encoding="utf-8"))
+          if sm.get("protocol") != "reify.supported_modules/1":
+              raise SystemExit(f"Unexpected SUPPORTED_MODULES.json protocol: {sm.get('protocol')}")
+          installed = sm.get("installed_modules", [])
+          if not isinstance(installed, list) or len(installed) < 17:
+              raise SystemExit(f"Unexpected installed_modules count: {installed}")
+          modules_map = sm.get("modules", {})
+          for mod in installed:
+              if mod not in modules_map or not modules_map[mod].get("installed"):
+                  raise SystemExit(f"Installed module '{mod}' inconsistent in SUPPORTED_MODULES.json")
+
+          raw_cmds = subprocess.check_output(
+              ["./build-gcc-rel/bin/reify", "--list-commands"],
+              text=True,
+          )
+          cmds_doc = json.loads(raw_cmds)
+          if cmds_doc.get("protocol") != "reify.cli_commands/1":
+              raise SystemExit(f"Unexpected --list-commands protocol: {cmds_doc.get('protocol')}")
+          cmd_names = sorted(c["name"] for c in cmds_doc.get("commands", []))
+          if len(cmd_names) != 29 or cmds_doc.get("command_count") != 29:
+              raise SystemExit(f"Expected 29 CLI commands, got count={cmds_doc.get('command_count')} names={cmd_names}")
+
+          sdk_doc = Path("docs/REIFY_SDK.md").read_text(encoding="utf-8")
+          doc_cmds = set(re.findall(r"^\|\s*`reify ([a-z][a-z0-9-]*)`\s*\|", sdk_doc, re.MULTILINE))
+          missing_in_doc = [c for c in cmd_names if c not in doc_cmds]
+          extra_in_doc = sorted(c for c in doc_cmds if c not in set(cmd_names))
+          if missing_in_doc or extra_in_doc:
+              raise SystemExit(
+                  f"CLI/docs parity mismatch: missing_in_doc={missing_in_doc}, extra_in_doc={extra_in_doc}"
+              )
+
+          print(f"[parity] PASS: SUPPORTED_MODULES.json ({len(installed)} installed) <-> reify --list-commands ({len(cmd_names)}) <-> docs/REIFY_SDK.md (29/29)")
+          PY
+
+      - name: Run Twin Mutant Suite (6/6 PASS) + Negative Check (/usr/bin/false must FAIL)
+        run: |
+          set -euo pipefail
+          bash scripts/run_twin_mutants.sh \
+            --reify-bin ./build-gcc-rel/bin/reify \
+            --registry tests/mutants/registry.json \
+            --out determinism-manifest/twin_mutants_report.json
+
+          python3 - determinism-manifest/twin_mutants_report.json <<'PY'
+          import json, sys
+          rep = json.load(open(sys.argv[1], encoding="utf-8"))
+          if not rep.get("ok") or rep.get("passed") != 6 or rep.get("failed") != 0:
+              raise SystemExit(f"Twin mutant report invalid: {rep}")
+          print(f"[twin-mutants] Verified {rep['passed']}/{rep['total']} PASS")
+          PY
+
+          if bash scripts/run_twin_mutants.sh \
+              --reify-bin /usr/bin/false \
+              --registry tests/mutants/registry.json > determinism-manifest/twin_mutants_neg.log 2>&1; then
+            echo "[ERROR] Negative check failed: run_twin_mutants.sh unexpectedly passed with /usr/bin/false!" >&2
+            exit 1
+          fi
+          echo "[twin-mutants] PASS: Negative check with /usr/bin/false failed closed as required."
+
+      - name: Install SDK, pack deterministically, run Gate 2 cleanroom smoke & fresh-process restore parity
+        run: |
+          set -euo pipefail
+          SDK_STAGE="${RUNNER_TEMP}/reify-sdk-stage"
+          rm -rf "${SDK_STAGE}"
+          cmake --install build-gcc-rel --prefix "${SDK_STAGE}"
+
+          for notice in LICENSE-APACHE LICENSE-MIT COPYRIGHT THIRD_PARTY_NOTICES.md PROVENANCE.tsv; do
+            if [ ! -f "${SDK_STAGE}/${notice}" ] && [ -f "${notice}" ]; then
+              cp "${notice}" "${SDK_STAGE}/${notice}"
+            fi
+          done
+
+          if find "${SDK_STAGE}" -type f \( -iname '*.ttf' -o -iname '*.otf' \) | grep -q .; then
+            echo "[ERROR] Installed SDK contains bundled font files!" >&2
+            exit 1
+          fi
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          TARBALL="${RUNNER_TEMP}/reify-ci-linux-x86_64-sdk.tar.gz"
+          bash scripts/pack_deterministic.sh \
+            "${SDK_STAGE}" \
+            "reify-ci-linux-x86_64-sdk" \
+            "${TARBALL}" \
+            "${SOURCE_DATE_EPOCH}"
+
+          bash scripts/gate2_cleanroom_smoke.sh \
+            --tarball "${TARBALL}" \
+            --expected-sha "$(git rev-parse HEAD)" \
+            --mcp-dir adapters/mcp
+
+          # Explicit fresh-process snapshot restore hash parity check (0-bit continuous == save->fresh-process resume)
+          RESTORE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${RESTORE_DIR}"' EXIT
+          ./build-gcc-rel/bin/reify play \
+            --game ./build-gcc-rel/bin/libgame_r1a_runtime.so \
+            --headless-window --audio-backend headless --no-gpu \
+            --seed 42 --ticks 60 \
+            > "${RESTORE_DIR}/continuous.json"
+          ./build-gcc-rel/bin/reify play \
+            --game ./build-gcc-rel/bin/libgame_r1a_runtime.so \
+            --headless-window --audio-backend headless --no-gpu \
+            --seed 42 --ticks 30 \
+            --save-out "${RESTORE_DIR}/mid.lss2" \
+            > "${RESTORE_DIR}/part1.json"
+          ./build-gcc-rel/bin/reify play \
+            --game ./build-gcc-rel/bin/libgame_r1a_runtime.so \
+            --headless-window --audio-backend headless --no-gpu \
+            --seed 42 --resume-save "${RESTORE_DIR}/mid.lss2" --ticks 30 \
+            > "${RESTORE_DIR}/part2.json"
+
+          python3 - "${RESTORE_DIR}/continuous.json" "${RESTORE_DIR}/part1.json" "${RESTORE_DIR}/part2.json" <<'PY'
+          import json, sys
+          c = json.load(open(sys.argv[1], encoding="utf-8"))
+          p1 = json.load(open(sys.argv[2], encoding="utf-8"))
+          p2 = json.load(open(sys.argv[3], encoding="utf-8"))
+          assert c["audio_backend"] == "headless_ring", c
+          assert c["final_tick"] == 60, c
+          assert p1["final_tick"] == 30, p1
+          assert p2["base_tick"] == 30 and p2["final_tick"] == 60, p2
+          if c["final_state_hash_64"] != p2["final_state_hash_64"]:
+              raise SystemExit(
+                  f"Fresh-process snapshot restore mismatch: continuous={c['final_state_hash_64']} vs resumed={p2['final_state_hash_64']}"
+              )
+          print(f"[snapshot-restore] PASS: Fresh-process LSS2 restore 0-bit parity verified ({c['final_state_hash_64']})")
+          PY
+
+      - name: Stage complete installed SDK public headers (all 18 modules including ae/gfx) for Tier 2
+        run: |
+          set -euo pipefail
+          HEADERS_STAGE="${RUNNER_TEMP}/reify-sdk-headers-stage"
+          rm -rf "${HEADERS_STAGE}"
+          cmake --install build-gcc-rel --prefix "${HEADERS_STAGE}"
+          cmake --install build-gcc-gfx-compile --prefix "${HEADERS_STAGE}"
+          HDR_COUNT="$(find "${HEADERS_STAGE}/include/ae" -type f \( -name '*.h' -o -name '*.hpp' \) | wc -l | tr -d '[:space:]')"
+          echo "[headers-stage] Staged ${HDR_COUNT} public headers under include/ae"
+          if [ "${HDR_COUNT}" -lt "${REIFY_MIN_PUBLIC_HEADERS}" ]; then
+            echo "[ERROR] Expected >= ${REIFY_MIN_PUBLIC_HEADERS} installed public headers, got ${HDR_COUNT}" >&2
+            exit 1
+          fi
+
+      - name: Extract GCC 13 Zone-A hash manifest and Zone-B 600-tick physics hashes
+        run: |
+          set -euo pipefail
           mkdir -p determinism-manifest/physics_ticks
           ./build-gcc-rel/bin/ae_r4a_cross_isa_zone_a_test \
             --plugin ./build-gcc-rel/bin/libgame_r1a_runtime.so \
@@ -297,69 +626,354 @@ jobs:
           print(json.dumps(manifest, indent=2, sort_keys=True))
           PY
 
-      - name: Upload x86_64 determinism manifest artifact
+      - name: Upload Linux x86_64 hashes & test summary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: reify-x86_64-gcc13-determinism-manifest
-          path: determinism-manifest/
+          name: reify-linux-x86_64-hashes
+          path: |
+            determinism-manifest/x86_64_gcc13_manifest.json
+            determinism-manifest/physics_parity.json
+            determinism-manifest/physics_ticks/
+            determinism-manifest/test_summary.json
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 4. macOS ARM64 (Apple Silicon) + 0-Bit Cross-ISA / Cross-Compiler Parity Gate
-  # ---------------------------------------------------------------------------
-  macos-arm64-cross-isa:
-    name: macOS ARM64 (Metal + 0-Bit Cross-ISA vs x86_64 GCC 13)
-    runs-on: macos-15
-    needs: linux-gcc13-release
+      - name: Upload installed SDK headers artifact for Tier 2 bare-headers check
+        uses: actions/upload-artifact@v4
+        with:
+          name: reify-sdk-headers
+          path: ${{ runner.temp }}/reify-sdk-headers-stage/include
+          retention-days: 7
+
+  asan-ubsan:
+    name: asan-ubsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Install Ninja, libpng & OpenSSL 3
+      - name: Install Clang 18, Ninja, ccache & build dependencies
         run: |
-          brew install ninja libpng openssl@3
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 \
+            cmake ninja-build ccache pkg-config \
+            libpng-dev libssl-dev zlib1g-dev \
+            libvulkan-dev glslang-tools libshaderc-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols
 
       - name: Cache FetchContent third-party sources
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/reify-deps-cache
-          key: reify-deps-macos-v0.3.0-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          key: reify-deps-v0.3.1-asan-ubsan-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          restore-keys: |
+            reify-deps-v0.3.1-asan-ubsan-
 
-      - name: Configure AppleClang ARM64 Release (All 18 modules incl. Native Metal T1, ae::jit, ae::continuum, ae::consensus)
+      - name: Cache ccache (Clang 18 ASan+UBSan)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-x86_64-clang18-asan-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-linux-x86_64-clang18-asan-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-
+            ccache-linux-x86_64-clang18-asan-
+
+      - name: Configure & build Clang 18 ASan+UBSan (CPU + Runtime modules, -Werror)
         run: |
-          mkdir -p "$RUNNER_TEMP/reify-deps-cache"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache" "$HOME/.cache/ccache"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
+          cmake -S . -B build-clang-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-Werror -fsanitize=address,undefined -fno-omit-frame-pointer -ffp-contract=off -fno-fast-math" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DAE_ENABLED_MODULES="${REIFY_CPU_MODULES}" \
+            -DAE_BUILD_TESTS=ON \
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
+          cmake --build build-clang-asan --parallel "$(nproc)"
+          ccache -s
+
+      - name: Run CTest under ASan+UBSan (empty HOME isolation, skipped == 0)
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          mkdir -p clang18-manifest
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" ctest --test-dir build-clang-asan --output-on-failure --label-exclude gpu \
+            | tee clang18-manifest/ctest.log
+          python3 - clang18-manifest/ctest.log clang18-manifest/test_summary.json "${REIFY_MIN_CTEST_ASAN}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          out_path = Path(sys.argv[2])
+          min_tests = int(sys.argv[3])
+
+          m = re.search(r"(\d+)% tests passed,\s*(\d+) tests failed out of\s*(\d+)", log)
+          if m:
+              failed = int(m.group(2))
+              total = int(m.group(3))
+          else:
+              m2 = re.search(r"100% tests passed out of\s*(\d+)", log)
+              if not m2:
+                  raise SystemExit("[asan-ubsan] FAIL: Could not parse CTest summary line")
+              failed = 0
+              total = int(m2.group(1))
+          skipped = len(re.findall(r"\*\*\*Skipped|\*\*\*Not Run|\bSkipped\b", log))
+          passed = total - failed - skipped
+
+          summary = {
+              "job": "asan-ubsan",
+              "executed": total,
+              "passed": passed,
+              "failed": failed,
+              "skipped": skipped,
+              "floor": min_tests,
+          }
+          out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(summary, indent=2))
+
+          if total <= 0 or total < min_tests:
+              raise SystemExit(f"[asan-ubsan] FAIL: executed={total} below floor={min_tests}")
+          if failed != 0:
+              raise SystemExit(f"[asan-ubsan] FAIL: failed={failed}")
+          if skipped != 0:
+              raise SystemExit(f"[asan-ubsan] FAIL: skipped={skipped} (must be 0)")
+          PY
+
+      - name: Verify sanitizer SDK install guard fails closed
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/blocked-san-sdk"
+          if cmake --install build-clang-asan --prefix "$sdk" > guard.log 2>&1; then
+            echo "[ERROR] Expected cmake --install to refuse sanitizer-instrumented SDK install!" >&2
+            exit 1
+          fi
+          grep -F "Refusing to install sanitizer-instrumented" guard.log
+          test ! -d "$sdk" || test -z "$(find "$sdk" -type f -print -quit)"
+          echo "[PASS] Guard refused sanitizer-instrumented SDK install with 0 files installed."
+
+      - name: Extract Clang 18 Zone-A hash manifest
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          mkdir -p clang18-manifest
+          ./build-clang-asan/bin/ae_r4a_cross_isa_zone_a_test \
+            --plugin ./build-clang-asan/bin/libgame_r1a_runtime.so \
+            > clang18-manifest/zone_a.json
+          python3 - <<'PY'
+          import json
+
+          zone_a = json.load(open("clang18-manifest/zone_a.json", encoding="utf-8"))
+          assert zone_a["ok"] is True and zone_a["replay_tested"] is True, f"zone_a failed: {zone_a}"
+          manifest = {
+              "toolchain": "linux-x86_64-clang18-asan-ubsan",
+              "abi_v3_layout_hash": zone_a["abi_v3_layout_hash"],
+              "scene_abi_layout_hash": zone_a["scene_abi_layout_hash"],
+              "det_math_2048_xxh3": zone_a["det_math_2048_xxh3"],
+              "replay_final_state_hash": zone_a["replay_final_state_hash"],
+              "state_chain_sha256": zone_a["state_chain_sha256"],
+              "command_results_sha256": zone_a["command_results_sha256"],
+              "audio_events_sha256": zone_a["audio_events_sha256"],
+              "reference_pcm_sha256": zone_a["reference_pcm_sha256"],
+          }
+          with open("clang18-manifest/x86_64_clang18_manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+
+      - name: Upload Clang 18 Zone-A hash manifest & test summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reify-clang18-asan-hashes
+          path: |
+            clang18-manifest/x86_64_clang18_manifest.json
+            clang18-manifest/test_summary.json
+          retention-days: 7
+
+  macos-arm64:
+    name: macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ccache binary directly (no bare brew install) and ensure bottle deps
+        run: |
+          set -euo pipefail
+          TOOLS_BIN="${RUNNER_TEMP}/tools/bin"
+          mkdir -p "${TOOLS_BIN}"
+          CCACHE_VER="4.14.4"
+          CCACHE_TGZ="${RUNNER_TEMP}/ccache-${CCACHE_VER}-darwin.tar.gz"
+          curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
+            -o "${CCACHE_TGZ}"
+          tar -xzf "${CCACHE_TGZ}" -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/ccache-${CCACHE_VER}-darwin/ccache" "${TOOLS_BIN}/ccache"
+          echo "${TOOLS_BIN}" >> "$GITHUB_PATH"
+          "${TOOLS_BIN}/ccache" --version
+
+          MISSING_PKGS=()
+          for pkg in ninja libpng openssl@3; do
+            if ! brew list --versions "${pkg}" >/dev/null 2>&1; then
+              MISSING_PKGS+=("${pkg}")
+            fi
+          done
+          if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 \
+            HOMEBREW_NO_INSTALL_CLEANUP=1 \
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+            HOMEBREW_NO_INSTALL_UPGRADE=1 \
+            brew install --force-bottle "${MISSING_PKGS[@]}"
+          fi
+
+      - name: Cache FetchContent third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/reify-deps-cache
+          key: reify-deps-v0.3.1-macos-arm64-${{ hashFiles('cmake/ae_third_party.cmake') }}
+          restore-keys: |
+            reify-deps-v0.3.1-macos-arm64-
+
+      - name: Cache ccache (AppleClang ARM64)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-arm64-appleclang-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-macos-arm64-appleclang-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'engine/modules/*/CMakeLists.txt') }}-
+            ccache-macos-arm64-appleclang-
+
+      - name: Configure & build AppleClang ARM64 Release (All 18 modules incl. Metal)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reify-deps-cache" "$HOME/Library/Caches/ccache"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
           OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           PNG_PREFIX="$(brew --prefix libpng)"
           cmake -S . -B build-macos-arm64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-Werror" \
             -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
             -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
             -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${PNG_PREFIX}" \
             -DAE_ENABLED_MODULES="${REIFY_FULL_MODULES}" \
             -DAE_BUILD_TESTS=ON \
-            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/reify-deps-cache"
-
-      - name: Build macOS ARM64 Release (CPU + Metal backend)
-        run: |
+            -DFETCHCONTENT_BASE_DIR="${RUNNER_TEMP}/reify-deps-cache"
           cmake --build build-macos-arm64 --parallel "$(sysctl -n hw.ncpu)"
+          ccache -s
 
-      - name: Run macOS ARM64 CTest suite (empty HOME; exclude Metal GPU hardware tests on VM runners)
+      - name: Hardened Runtime ad-hoc signing + bitmask verification + MAP_JIT negative probe
         run: |
+          set -euo pipefail
+          bash scripts/sign_macos_release.sh \
+            --target build-macos-arm64/bin/reify \
+            --mode adhoc \
+            --entitlements scripts/macos_entitlements.plist \
+            --verify-negative-probe
+          bash scripts/sign_macos_release.sh \
+            --target build-macos-arm64/bin/ae \
+            --mode adhoc \
+            --entitlements scripts/macos_entitlements.plist
+          bash scripts/sign_macos_release.sh \
+            --target build-macos-arm64/bin/ae_plugin_worker \
+            --mode adhoc \
+            --entitlements scripts/macos_entitlements.plist
+
+      - name: Run macOS ARM64 CTest suite (empty HOME, skipped == 0)
+        run: |
+          set -euo pipefail
+          mkdir -p arm64-manifest
           EMPTY_HOME="$(mktemp -d)"
           HOME="${EMPTY_HOME}" ctest --test-dir build-macos-arm64 --output-on-failure \
             --label-exclude gpu \
-            -E '^ae_c10_gpu_driven_50k_test$'
+            -E '^ae_c10_gpu_driven_50k_test$' \
+            | tee arm64-manifest/ctest.log
+          python3 - arm64-manifest/ctest.log arm64-manifest/test_summary.json "${REIFY_MIN_CTEST_MACOS}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
 
-      - name: Download x86_64 GCC 13 determinism hash manifest
-        uses: actions/download-artifact@v4
-        with:
-          name: reify-x86_64-gcc13-determinism-manifest
-          path: x86_64-manifest
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          out_path = Path(sys.argv[2])
+          min_tests = int(sys.argv[3])
 
-      - name: Assert 0-bit cross-ISA & cross-compiler hash equality (x86_64 GCC 13 == ARM64 Clang)
+          m = re.search(r"(\d+)% tests passed,\s*(\d+) tests failed out of\s*(\d+)", log)
+          if not m:
+              m2 = re.search(r"100% tests passed out of\s*(\d+)", log)
+              if not m2:
+                  raise SystemExit("[macos-arm64] FAIL: Could not parse CTest summary line")
+              failed = 0
+              total = int(m2.group(1))
+          else:
+              failed = int(m.group(2))
+              total = int(m.group(3))
+          skipped = len(re.findall(r"\*\*\*Skipped|\*\*\*Not Run|\bSkipped\b", log))
+          passed = total - failed - skipped
+
+          summary = {
+              "job": "macos-arm64",
+              "executed": total,
+              "passed": passed,
+              "failed": failed,
+              "skipped": skipped,
+              "floor": min_tests,
+          }
+          out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(summary, indent=2))
+
+          if total <= 0 or total < min_tests:
+              raise SystemExit(f"[macos-arm64] FAIL: executed={total} below floor={min_tests}")
+          if failed != 0:
+              raise SystemExit(f"[macos-arm64] FAIL: failed={failed}")
+          if skipped != 0:
+              raise SystemExit(f"[macos-arm64] FAIL: skipped={skipped} (must be 0)")
+          PY
+
+      - name: Verify relative-path reify run and Hardened Runtime MAP_JIT multiverse
         run: |
-          mkdir -p arm64-manifest
+          set -euo pipefail
+          R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.so"
+          if [ ! -f "${R1A_PLUGIN}" ]; then
+            R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.dylib"
+          fi
+          rm -rf ./macos_rel_run
+          ./build-macos-arm64/bin/reify run \
+            --game "${R1A_PLUGIN}" \
+            --mode bot --seed 42 --ticks 30 \
+            --out ./macos_rel_run
+          ./build-macos-arm64/bin/reify multiverse \
+            --synthetic-bench --variants 4 --universes 64 --ticks 16
+
+      - name: Extract ARM64 Zone-A hash manifest and Zone-B 600-tick physics hashes
+        run: |
+          set -euo pipefail
+          mkdir -p arm64-manifest/physics_ticks
           R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.so"
           if [ ! -f "${R1A_PLUGIN}" ]; then
             R1A_PLUGIN="./build-macos-arm64/bin/libgame_r1a_runtime.dylib"
@@ -377,15 +991,13 @@ jobs:
           ./build-macos-arm64/bin/ae_c22_vfx_test \
             > arm64-manifest/vfx.log
           ./build-macos-arm64/bin/ae_r4a_physics_tick_parity \
-            --compare-ticks x86_64-manifest/physics_ticks \
+            --dump-ticks arm64-manifest/physics_ticks \
             > arm64-manifest/physics_parity.json
 
           python3 - <<'PY'
           import json
           import re
-          import sys
 
-          ref = json.load(open("x86_64-manifest/x86_64_gcc13_manifest.json", encoding="utf-8"))
           zone_a = json.load(open("arm64-manifest/zone_a.json", encoding="utf-8"))
           audio = json.load(open("arm64-manifest/audio_10min.json", encoding="utf-8"))
           geo_log = open("arm64-manifest/geo_op.log", encoding="utf-8").read()
@@ -396,9 +1008,14 @@ jobs:
           c21_pcm = re.findall(r'^C21_PCM_48KHZ_SHA256=([0-9a-f]{64})$', acoustics_log, re.MULTILINE)
           c22_vfx = re.findall(r'^CROSS_ARCH_60TICK_SHA256=([0-9a-f]{64})$', vfx_log, re.MULTILINE)
 
-          if not zone_a["ok"] or not zone_a["replay_tested"] or not audio["passed"]:
-              raise SystemExit("Missing or failed ARM64 replay/audio evidence")
-          got = {
+          assert zone_a["ok"] is True and zone_a["replay_tested"] is True, "ARM64 zone_a failed"
+          assert audio["passed"] is True, "ARM64 audio_10min failed"
+          assert len(geo_hashes) >= 4, f"expected >=4 geo_op assets, got {geo_hashes}"
+          assert c21_pcm, "missing C21_PCM_48KHZ_SHA256"
+          assert c22_vfx, "missing CROSS_ARCH_60TICK_SHA256"
+
+          manifest = {
+              "toolchain": "macos-arm64-appleclang-release",
               "abi_v3_layout_hash": zone_a["abi_v3_layout_hash"],
               "scene_abi_layout_hash": zone_a["scene_abi_layout_hash"],
               "det_math_2048_xxh3": zone_a["det_math_2048_xxh3"],
@@ -409,48 +1026,119 @@ jobs:
               "reference_pcm_sha256": zone_a["reference_pcm_sha256"],
               "audio_10min_pcm_sha256": audio["stream_10min"]["reference_pcm_sha256"],
               "geo_op_sha256": geo_hashes,
-              "acoustics_48khz_pcm_sha256": c21_pcm[-1] if c21_pcm else "",
-              "vfx_60tick_sha256": c22_vfx[-1] if c22_vfx else "",
+              "acoustics_48khz_pcm_sha256": c21_pcm[-1],
+              "vfx_60tick_sha256": c22_vfx[-1],
           }
-
-          mismatches = []
-          for key, expected in ref.items():
-              if key == "toolchain":
-                  continue
-              actual = got.get(key)
-              if actual != expected:
-                  mismatches.append((key, expected, actual))
-
-          if mismatches:
-              print("[CROSS-ISA FAIL] 0-bit parity broken between Linux x86_64 GCC 13 and macOS ARM64 Clang:", file=sys.stderr)
-              for key, expected, actual in mismatches:
-                  print(f"  - {key}:\n      x86_64 GCC13: {expected}\n      ARM64  Clang: {actual}", file=sys.stderr)
-              sys.exit(1)
-
-          print("[CROSS-ISA PASS] 0-bit exact parity verified across all Zone A state, audio, geometry, acoustics, and VFX digests (x86_64 GCC 13 == ARM64 Clang)!")
+          with open("arm64-manifest/arm64_appleclang_manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+          print(json.dumps(manifest, indent=2, sort_keys=True))
           PY
 
-  # ---------------------------------------------------------------------------
-  # 5. Modular SDK Isolation (Empty HOME, Pure core-only C & C++ Consumers)
-  # ---------------------------------------------------------------------------
-  modular-sdk-isolation:
-    name: Modular SDK Isolation (core-only empty HOME)
+      - name: Upload macOS ARM64 hashes & test summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reify-macos-arm64-hashes
+          path: |
+            arm64-manifest/arm64_appleclang_manifest.json
+            arm64-manifest/physics_parity.json
+            arm64-manifest/physics_ticks/
+            arm64-manifest/test_summary.json
+          retention-days: 7
+
+  # ===========================================================================
+  # Tier 2 (Fan-In): bare-headers-and-modular-sdk, gate/merge
+  # ===========================================================================
+
+  bare-headers-and-modular-sdk:
+    name: bare-headers-and-modular-sdk
     runs-on: ubuntu-24.04
-    needs: hygiene-and-determinism-lint
+    needs: [linux-x86_64]
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install minimal compiler & CMake/Ninja (deliberately NO Vulkan/OpenSSL/SDL3)
+      - name: Install minimal compilers & CMake/Ninja (deliberately NO Vulkan/PNG/OpenSSL/SDL3)
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-18 cmake ninja-build
+            gcc-13 g++-13 clang-18 cmake ninja-build
 
-      - name: Build and install core-only SDK to a clean relocatable prefix
+      - name: Verify NO <vulkan/vulkan.h> is installed on the runner
         run: |
-          SDK_PREFIX="${{ runner.temp }}/reify-core-sdk"
-          cmake -S . -B build-core-sdk -G Ninja \
+          set -euo pipefail
+          if [ -e /usr/include/vulkan/vulkan.h ] || [ -e /usr/local/include/vulkan/vulkan.h ]; then
+            echo "[ERROR] Expected bare runner without <vulkan/vulkan.h>, but Vulkan header exists!" >&2
+            exit 1
+          fi
+          if printf '#include <vulkan/vulkan.h>\n' | g++-13 -x c++ -E - >/dev/null 2>&1; then
+            echo "[ERROR] g++-13 resolved <vulkan/vulkan.h> on supposedly bare runner!" >&2
+            exit 1
+          fi
+          echo "[bare-headers] PASS: Verified <vulkan/vulkan.h> is absent."
+
+      - name: Download installed SDK headers artifact from linux-x86_64
+        uses: actions/download-artifact@v4
+        with:
+          name: reify-sdk-headers
+          path: ${{ runner.temp }}/sdk-headers/include
+
+      - name: Standalone syntax-only compile of EVERY installed .hpp (C++23) and .h (C23) under -Werror
+        run: |
+          set -euo pipefail
+          python3 - "${RUNNER_TEMP}/sdk-headers/include" "${REIFY_MIN_PUBLIC_HEADERS}" <<'PY'
+          import concurrent.futures
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          inc_root = Path(sys.argv[1]).resolve()
+          min_headers = int(sys.argv[2])
+          ae_root = inc_root / "ae"
+          if not ae_root.is_dir():
+              raise SystemExit(f"Missing {ae_root}")
+
+          hpp_files = sorted(ae_root.rglob("*.hpp"))
+          h_files = sorted(ae_root.rglob("*.h"))
+          all_headers = hpp_files + h_files
+
+          if len(all_headers) < min_headers:
+              raise SystemExit(f"Expected >= {min_headers} public headers, found {len(all_headers)}")
+
+          def check_header(hdr: Path):
+              if hdr.suffix == ".hpp":
+                  cmd = [
+                      "g++-13", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+                      "-fsyntax-only", "-x", "c++", f"-I{inc_root}", str(hdr),
+                  ]
+              else:
+                  cmd = [
+                      "gcc-13", "-std=c23", "-Wall", "-Wextra", "-Werror",
+                      "-fsyntax-only", "-x", "c", f"-I{inc_root}", str(hdr),
+                  ]
+              proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              return (hdr, proc.returncode, proc.stderr)
+
+          failures = []
+          with concurrent.futures.ThreadPoolExecutor() as pool:
+              for hdr, rc, err in pool.map(check_header, all_headers):
+                  if rc != 0:
+                      failures.append((hdr.relative_to(inc_root), rc, err))
+
+          print(f"[bare-headers] Compiled {len(all_headers)} standalone headers ({len(hpp_files)} .hpp C++23 + {len(h_files)} .h C23), failures={len(failures)}")
+          for rel, rc, err in failures:
+              print(f"  [FAIL] {rel} (rc={rc}):\n{err}", file=sys.stderr)
+          if failures:
+              raise SystemExit(1)
+          PY
+
+      - name: Modular SDK Isolation — build & install core-only SDK (empty HOME)
+        run: |
+          set -euo pipefail
+          SDK_PREFIX="${RUNNER_TEMP}/reify-core-sdk"
+          EMPTY_HOME="$(mktemp -d)"
+          HOME="${EMPTY_HOME}" cmake -S . -B build-core-sdk -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang-18 \
             -DCMAKE_CXX_COMPILER=clang++-18 \
@@ -458,22 +1146,24 @@ jobs:
             -DCMAKE_CXX_FLAGS="-Werror -ffp-contract=off -fno-fast-math" \
             -DAE_ENABLED_MODULES="core" \
             -DAE_BUILD_TESTS=OFF
-          cmake --build build-core-sdk --parallel "$(nproc)"
-          cmake --install build-core-sdk --prefix "${SDK_PREFIX}"
+          HOME="${EMPTY_HOME}" cmake --build build-core-sdk --parallel "$(nproc)"
+          HOME="${EMPTY_HOME}" cmake --install build-core-sdk --prefix "${SDK_PREFIX}"
 
-          # Verify zero host-path leaks inside installed SDK CMake & metadata files
-          if grep -rnF -e "$HOME" -e "${{ runner.temp }}" -e "$GITHUB_WORKSPACE" "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
-            echo "[ERROR] Installed SDK contains non-relocatable host paths!" >&2
+          if grep -rnF -e "$HOME" -e "${EMPTY_HOME}" -e "$RUNNER_TEMP" -e "$GITHUB_WORKSPACE" \
+              "${SDK_PREFIX}/lib/cmake" "${SDK_PREFIX}/REIFY_SDK_VERSION.json"; then
+            echo "[ERROR] Installed core-only SDK contains non-relocatable host paths!" >&2
             exit 1
           fi
 
-      - name: Compile standalone pure-C23 & C++23 `find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS core)` consumers in empty HOME
+      - name: Compile, link & run external C23 and C++23 Reify::core consumers (zero -lae_sim leak)
         run: |
-          SDK_PREFIX="${{ runner.temp }}/reify-core-sdk"
+          set -euo pipefail
+          SDK_PREFIX="${RUNNER_TEMP}/reify-core-sdk"
           EMPTY_HOME="$(mktemp -d)"
           WORK="$(mktemp -d)"
+          trap 'rm -rf "${EMPTY_HOME}" "${WORK}"' EXIT
 
-          # 1. Pure C23 consumer (must succeed with zero C++ compiler and zero Vulkan/PNG/OpenSSL/SDL3/Jolt probes)
+          # 1. Pure C23 consumer (zero C++ compiler, zero external probes, zero -lae_sim)
           mkdir -p "${WORK}/c_consumer"
           cat > "${WORK}/c_consumer/CMakeLists.txt" <<'EOF'
           cmake_minimum_required(VERSION 3.24)
@@ -503,11 +1193,15 @@ jobs:
             echo "[ERROR] core-only find_package(Reify) probed unrelated external packages!" >&2
             exit 1
           fi
+          if grep -E "(-lae_sim|libae_sim\.a)" "${WORK}/c_build/build.ninja"; then
+            echo "[ERROR] C23 core-only consumer leaked ae_sim link dependency!" >&2
+            exit 1
+          fi
 
           HOME="${EMPTY_HOME}" cmake --build "${WORK}/c_build"
           "${WORK}/c_build/c23_probe"
 
-          # 2. Minimal C++23 consumer exercising det_math & xxh3_64 from Reify::core
+          # 2. Pure C++23 consumer exercising det_math & xxh3_64 from Reify::core
           mkdir -p "${WORK}/cpp_consumer"
           cat > "${WORK}/cpp_consumer/CMakeLists.txt" <<'EOF'
           cmake_minimum_required(VERSION 3.24)
@@ -538,5 +1232,165 @@ jobs:
           HOME="${EMPTY_HOME}" cmake -S "${WORK}/cpp_consumer" -B "${WORK}/cpp_build" -G Ninja \
             -DCMAKE_CXX_COMPILER=clang++-18 \
             -DCMAKE_PREFIX_PATH="${SDK_PREFIX}"
+          if grep -E "(-lae_sim|libae_sim\.a)" "${WORK}/cpp_build/build.ninja"; then
+            echo "[ERROR] C++23 core-only consumer leaked ae_sim link dependency!" >&2
+            exit 1
+          fi
           HOME="${EMPTY_HOME}" cmake --build "${WORK}/cpp_build"
           "${WORK}/cpp_build/cpp23_probe"
+
+  gate-merge:
+    name: gate/merge
+    runs-on: ubuntu-24.04
+    if: always()
+    needs:
+      - lint
+      - linux-x86_64
+      - asan-ubsan
+      - macos-arm64
+      - bare-headers-and-modular-sdk
+    timeout-minutes: 10
+    steps:
+      - name: Strict upstream whitelist check (rejects failure, cancelled, skipped, abandoned)
+        env:
+          R_LINT: ${{ needs.lint.result }}
+          R_LINUX: ${{ needs.linux-x86_64.result }}
+          R_ASAN: ${{ needs.asan-ubsan.result }}
+          R_MACOS: ${{ needs.macos-arm64.result }}
+          R_BARE: ${{ needs.bare-headers-and-modular-sdk.result }}
+        run: |
+          set -euo pipefail
+          FAILED=0
+          for pair in \
+            "lint:${R_LINT}" \
+            "linux-x86_64:${R_LINUX}" \
+            "asan-ubsan:${R_ASAN}" \
+            "macos-arm64:${R_MACOS}" \
+            "bare-headers-and-modular-sdk:${R_BARE}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "upstream job ${job}: ${res}"
+            if [ "${res}" != "success" ]; then
+              echo "::error::Upstream job '${job}' did not succeed (result=${res}); gate/merge rejects all non-success states including skipped and abandoned"
+              FAILED=1
+            fi
+          done
+          exit "${FAILED}"
+
+      - name: Download Linux GCC 13 hashes artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: reify-linux-x86_64-hashes
+          path: artifacts/linux-x86_64
+
+      - name: Download Linux Clang 18 hashes artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: reify-clang18-asan-hashes
+          path: artifacts/clang18
+
+      - name: Download macOS ARM64 hashes artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: reify-macos-arm64-hashes
+          path: artifacts/macos-arm64
+
+      - name: Verify 3-Way Zone-A 0-bit parity, Zone-B 600-tick physics parity & test count floors
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          gcc = json.loads(Path("artifacts/linux-x86_64/x86_64_gcc13_manifest.json").read_text(encoding="utf-8"))
+          clang = json.loads(Path("artifacts/clang18/x86_64_clang18_manifest.json").read_text(encoding="utf-8"))
+          arm64 = json.loads(Path("artifacts/macos-arm64/arm64_appleclang_manifest.json").read_text(encoding="utf-8"))
+
+          # 1. 3-Way Native Zone-A 0-Bit Parity (GCC 13 == Clang 18 == ARM64 across all 8 fields)
+          zone_a_keys = (
+              "abi_v3_layout_hash",
+              "scene_abi_layout_hash",
+              "det_math_2048_xxh3",
+              "replay_final_state_hash",
+              "state_chain_sha256",
+              "command_results_sha256",
+              "audio_events_sha256",
+              "reference_pcm_sha256",
+          )
+          mismatches = []
+          for k in zone_a_keys:
+              vg, vc, va = gcc.get(k), clang.get(k), arm64.get(k)
+              if not vg or vg != vc or vg != va:
+                  mismatches.append((k, vg, vc, va))
+
+          if mismatches:
+              print("[gate/merge FAIL] 3-Way Zone-A 0-bit parity broken:", file=sys.stderr)
+              for k, vg, vc, va in mismatches:
+                  print(f"  - {k}:\n      GCC13  : {vg}\n      Clang18: {vc}\n      ARM64  : {va}", file=sys.stderr)
+              sys.exit(1)
+          print(f"[gate/merge PASS] 3-Way Zone-A 0-bit parity VERIFIED ({len(zone_a_keys)}/8 digests: GCC13 == Clang18 == ARM64)")
+
+          # 2. Extended Cross-ISA Digest Parity (GCC 13 x86_64 == AppleClang ARM64)
+          ext_keys = (
+              "audio_10min_pcm_sha256",
+              "geo_op_sha256",
+              "acoustics_48khz_pcm_sha256",
+              "vfx_60tick_sha256",
+          )
+          ext_mismatches = []
+          for k in ext_keys:
+              if gcc.get(k) != arm64.get(k) or not gcc.get(k):
+                  ext_mismatches.append((k, gcc.get(k), arm64.get(k)))
+          if ext_mismatches:
+              print("[gate/merge FAIL] Extended Cross-ISA digest parity broken:", file=sys.stderr)
+              for k, vg, va in ext_mismatches:
+                  print(f"  - {k}: GCC13={vg} vs ARM64={va}", file=sys.stderr)
+              sys.exit(1)
+          print("[gate/merge PASS] Extended Cross-ISA parity VERIFIED (audio_10min, geo_op, acoustics, vfx)")
+
+          # 3. Zone-B 600-Tick Cross-ISA Physics Parity (4 streams x 600 ticks, Linux x86_64 == macOS ARM64)
+          p_linux = json.loads(Path("artifacts/linux-x86_64/physics_parity.json").read_text(encoding="utf-8"))
+          p_macos = json.loads(Path("artifacts/macos-arm64/physics_parity.json").read_text(encoding="utf-8"))
+          for label, pdoc in (("linux-x86_64", p_linux), ("macos-arm64", p_macos)):
+              if not pdoc.get("same_isa_determinism_ok") or pdoc.get("ticks") != 600:
+                  raise SystemExit(f"[gate/merge FAIL] {label} physics same-ISA determinism failed: {pdoc}")
+              for sec in ("arena_100b", "stress_1000b_100a"):
+                  if not pdoc[sec].get("1t_4t_8t_match") or not pdoc[sec].get("rollback_300_to_600_match"):
+                      raise SystemExit(f"[gate/merge FAIL] {label} {sec} MT/rollback determinism failed")
+
+          for tsv_name, stream_a, stream_b in (
+              ("arena_100b_600t.tsv", "arena_100b_phys", "arena_100b_query"),
+              ("stress_1000b_100a_600t.tsv", "stress_1000b_jolt", "stress_100a_recast"),
+          ):
+              l_lines = [
+                  ln.strip()
+                  for ln in Path("artifacts/linux-x86_64/physics_ticks", tsv_name).read_text(encoding="utf-8").splitlines()
+                  if ln.strip() and not ln.startswith("#")
+              ]
+              m_lines = [
+                  ln.strip()
+                  for ln in Path("artifacts/macos-arm64/physics_ticks", tsv_name).read_text(encoding="utf-8").splitlines()
+                  if ln.strip() and not ln.startswith("#")
+              ]
+              if len(l_lines) != 600 or len(m_lines) != 600:
+                  raise SystemExit(f"[gate/merge FAIL] {tsv_name} expected 600 ticks each, got linux={len(l_lines)} macos={len(m_lines)}")
+              for idx, (ll, ml) in enumerate(zip(l_lines, m_lines)):
+                  if ll != ml:
+                      raise SystemExit(
+                          f"[gate/merge FAIL] Zone-B 600-tick divergence in {tsv_name} ({stream_a}/{stream_b}) at tick index {idx}:\n"
+                          f"  linux-x86_64: {ll}\n  macos-arm64 : {ml}"
+                      )
+          print("[gate/merge PASS] Zone-B 600-Tick Cross-ISA Physics Parity VERIFIED (4/4 streams, 600/600 ticks 0-bit identical)")
+
+          # 4. Test Count Floor & Zero-Skip Enforcement
+          for path_str in (
+              "artifacts/linux-x86_64/test_summary.json",
+              "artifacts/clang18/test_summary.json",
+              "artifacts/macos-arm64/test_summary.json",
+          ):
+              ts = json.loads(Path(path_str).read_text(encoding="utf-8"))
+              if ts["executed"] < ts["floor"] or ts["failed"] != 0 or ts["skipped"] != 0:
+                  raise SystemExit(f"[gate/merge FAIL] Test count / skip violation: {ts}")
+              print(f"[gate/merge PASS] Test floor verified: {ts['job']} executed={ts['executed']} (>= {ts['floor']}), failed=0, skipped=0")
+          PY
