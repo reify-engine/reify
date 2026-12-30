@@ -27,10 +27,15 @@ inline constexpr core::u16 kNumLayers         = 5;
 }
 } // namespace ObjectLayers
 
+inline constexpr core::u32 kLayerBHandleFlag = 0x80000000u;
+
 struct BodyHandle {
     core::u32 index      = 0xFFFFFFFFu;
     core::u32 generation = 0u;
     [[nodiscard]] constexpr bool valid() const noexcept { return index != 0xFFFFFFFFu; }
+    [[nodiscard]] constexpr bool is_visual_layer_b() const noexcept {
+        return valid() && ((index & kLayerBHandleFlag) != 0u);
+    }
 };
 AE_ASSERT_DETERMINISTIC_POD(BodyHandle);
 static_assert(sizeof(BodyHandle) == 8, "BodyHandle must have zero implicit padding");
@@ -307,9 +312,11 @@ public:
     [[nodiscard]] core::u64 bound_navmesh_hash() const noexcept;
 
     // Schema v4 unified Layer A snapshot (includes Layer A Jolt bodies, deterministic Jolt BodyID allocator state,
-    // CharacterVirtual + desired_vel, optional dtCrowd NavWorld, navmesh_hash_64 binding, and creation descriptors).
-    // Layer B visual-only bodies are excluded from Layer A snapshots; topology rebuilds reconstruct the exact
-    // Layer A snapshot topology atomically (clearing any non-snapshotted Layer B bodies) and optimize broad phase.
+    // CharacterVirtual + desired_vel, optional dtCrowd NavWorld, navmesh_hash_64 binding, creation descriptors,
+    // mutable per-body metadata, and canonical active Layer A contact pairs).
+    // Layer B visual-only bodies live in an isolated domain (handle flag kLayerBHandleFlag) and never perturb
+    // Layer A handles, capacity, BodyIDs, snapshots, or hashes; topology rebuilds reconstruct the exact Layer A
+    // snapshot topology atomically (clearing any non-snapshotted Layer B bodies) and optimize broad phase.
     // When allow_topology_rebuild == false, topology diffs are rejected atomically with 0-bit mutation.
     [[nodiscard]] bool save_snapshot(PhysicsSnapshot& out, const NavWorld* nav = nullptr) const noexcept;
     [[nodiscard]] bool restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav = nullptr,
