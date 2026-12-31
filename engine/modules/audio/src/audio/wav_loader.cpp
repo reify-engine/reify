@@ -3,11 +3,13 @@
 
 #include "ae/audio/wav_loader.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <utility>
 
 namespace ae::audio {
 
@@ -17,11 +19,51 @@ inline constexpr double kPiD     = 3.141592653589793238462643383279502884;
 inline constexpr double kTwoPiD  = 6.283185307179586476925286766559005768;
 inline constexpr double kHalfPiD = 1.570796326794896619231321691639751442;
 
-inline constexpr int64_t  kQ30Scale            = 1LL << 30;
-inline constexpr uint32_t kMaxExactPhases      = 640u;
-inline constexpr uint32_t kInterpPhaseCount    = 256u;
-inline constexpr uint32_t kBasePolyphaseTaps   = 32u;
-inline constexpr uint32_t kMaxPolyphaseTaps    = 128u;
+inline constexpr int64_t  kQ30Scale             = 1LL << 30;
+inline constexpr int64_t  kInvSqrt2Q30          = 759250125LL; // round(2^30 / sqrt(2))
+inline constexpr uint32_t kSupportedSpeakerMask = 0x0003FFFFu; // 18 standard WAVE_FORMAT_EXTENSIBLE speaker positions
+inline constexpr uint32_t kMaxExactPhases       = 640u;
+inline constexpr uint32_t kInterpPhaseCount     = 256u;
+inline constexpr uint32_t kBasePolyphaseTaps    = 32u;
+inline constexpr uint32_t kMaxPolyphaseTaps     = 128u;
+
+[[nodiscard]] inline uint32_t defaultChannelMask(uint16_t channels) noexcept {
+    switch (channels) {
+        case 1u: return 0x0004u; // FC
+        case 2u: return 0x0003u; // FL | FR
+        case 3u: return 0x0007u; // FL | FR | FC
+        case 4u: return 0x0033u; // FL | FR | BL | BR (Quad)
+        case 5u: return 0x0037u; // FL | FR | FC | BL | BR (5.0)
+        case 6u: return 0x003Fu; // FL | FR | FC | LFE | BL | BR (5.1)
+        case 7u: return 0x013Fu; // FL | FR | FC | LFE | BL | BR | BC (6.1)
+        case 8u: return 0x063Fu; // FL | FR | FC | LFE | BL | BR | SL | SR (7.1)
+        default: return 0u;
+    }
+}
+
+inline void speakerBitStereoGainsQ30(uint32_t bitIndex, int64_t& outL, int64_t& outR) noexcept {
+    switch (bitIndex) {
+        case 0u:  outL = kQ30Scale;    outR = 0;            break; // FL
+        case 1u:  outL = 0;            outR = kQ30Scale;    break; // FR
+        case 2u:  outL = kInvSqrt2Q30; outR = kInvSqrt2Q30; break; // FC
+        case 3u:  outL = 0;            outR = 0;            break; // LFE (excluded per ITU-R BS.775)
+        case 4u:  outL = kInvSqrt2Q30; outR = 0;            break; // BL
+        case 5u:  outL = 0;            outR = kInvSqrt2Q30; break; // BR
+        case 6u:  outL = kInvSqrt2Q30; outR = 0;            break; // FLC
+        case 7u:  outL = 0;            outR = kInvSqrt2Q30; break; // FRC
+        case 8u:  outL = kInvSqrt2Q30; outR = kInvSqrt2Q30; break; // BC
+        case 9u:  outL = kInvSqrt2Q30; outR = 0;            break; // SL
+        case 10u: outL = 0;            outR = kInvSqrt2Q30; break; // SR
+        case 11u: outL = kInvSqrt2Q30; outR = kInvSqrt2Q30; break; // TC
+        case 12u: outL = kInvSqrt2Q30; outR = 0;            break; // TFL
+        case 13u: outL = kInvSqrt2Q30; outR = kInvSqrt2Q30; break; // TFC
+        case 14u: outL = 0;            outR = kInvSqrt2Q30; break; // TFR
+        case 15u: outL = kInvSqrt2Q30; outR = 0;            break; // TBL
+        case 16u: outL = kInvSqrt2Q30; outR = kInvSqrt2Q30; break; // TBC
+        case 17u: outL = 0;            outR = kInvSqrt2Q30; break; // TBR
+        default:  outL = 0;            outR = 0;            break;
+    }
+}
 
 [[nodiscard]] inline bool isFiniteF32Bits(float x) noexcept {
     const uint32_t u = std::bit_cast<uint32_t>(x);
@@ -91,7 +133,7 @@ inline void detSinCosF64(double x, double& outSin, double& outCos) noexcept {
 [[nodiscard]] inline int32_t f32ToQ31Clamped(float v) noexcept {
     if (v >= 1.0f) return 2147483647;
     if (v <= -1.0f) return -2147483647 - 1;
-    const double scaled = static_cast<double>(v) * 2147483647.0;
+    const double scaled = static_cast<double>(v) * 2147483648.0;
     const int64_t q = (scaled >= 0.0) ? static_cast<int64_t>(scaled + 0.5)
                                       : static_cast<int64_t>(scaled - 0.5);
     return saturateI64ToQ31(q);
@@ -185,6 +227,9 @@ WavError decodeWav(std::span<const uint8_t> bytes,
         return err;
     };
 
+    if (bytes.size() > opts.maxFileBytes) {
+        return fail(WavError::WavUnsupportedFormat, "WAV input exceeds maxFileBytes limit");
+    }
     if (bytes.size() < 12u) {
         return fail(WavError::WavTruncated, "RIFF header shorter than 12 bytes");
     }
@@ -215,12 +260,14 @@ WavError decodeWav(std::span<const uint8_t> bytes,
 
     bool     hasFmt      = false;
     bool     hasData     = false;
+    bool     hasExtMask  = false;
     uint16_t fmtTag      = 0u;
     uint16_t channels    = 0u;
     uint32_t sampleRate  = 0u;
     uint32_t byteRate    = 0u;
     uint16_t blockAlign  = 0u;
     uint16_t bits        = 0u;
+    uint32_t extChMask   = 0u;
     size_t   dataOffset  = 0u;
     size_t   dataSize    = 0u;
 
@@ -259,10 +306,15 @@ WavError decodeWav(std::span<const uint8_t> bytes,
                 if (cbSize < 22u) {
                     return fail(WavError::WavMalformedHeader, "WAVE_FORMAT_EXTENSIBLE cbSize < 22");
                 }
+                if (18ULL + static_cast<uint64_t>(cbSize) > static_cast<uint64_t>(chunkSize)) {
+                    return fail(WavError::WavTruncated, "WAVE_FORMAT_EXTENSIBLE cbSize exceeds 'fmt ' chunk size");
+                }
                 const uint16_t validBits = readU16Le(f + 18u);
                 if (validBits > bits) {
                     return fail(WavError::WavMalformedHeader, "WAVE_FORMAT_EXTENSIBLE validBitsPerSample > bitsPerSample");
                 }
+                extChMask  = readU32Le(f + 20u);
+                hasExtMask = true;
                 const uint8_t* subGuid = f + 24u;
                 if (std::memcmp(subGuid, kGuidPcm, 16u) == 0) {
                     fmtTag = 1u;
@@ -286,14 +338,9 @@ WavError decodeWav(std::span<const uint8_t> bytes,
         const uint64_t pad     = static_cast<uint64_t>(chunkSize) & 1ULL;
         const uint64_t advance = 8ULL + static_cast<uint64_t>(chunkSize) + pad;
         if (advance > static_cast<uint64_t>(riffEnd - pos)) {
-            if (payloadPos + static_cast<size_t>(chunkSize) == riffEnd) {
-                pos = riffEnd;
-            } else {
-                return fail(WavError::WavTruncated, "RIFF odd-byte chunk pad overflows container bounds");
-            }
-        } else {
-            pos += static_cast<size_t>(advance);
+            return fail(WavError::WavTruncated, "RIFF odd-byte chunk pad overflows container bounds");
         }
+        pos += static_cast<size_t>(advance);
     }
 
     if (!hasFmt) {
@@ -307,6 +354,14 @@ WavError decodeWav(std::span<const uint8_t> bytes,
     }
     if (channels > kMaxWavChannels) {
         return fail(WavError::WavUnsupportedFormat, "channel count exceeds maximum supported (8)");
+    }
+    if (hasExtMask && extChMask != 0u) {
+        if ((extChMask & ~kSupportedSpeakerMask) != 0u) {
+            return fail(WavError::WavUnsupportedFormat, "unsupported WAVE_FORMAT_EXTENSIBLE dwChannelMask speaker bits");
+        }
+        if (static_cast<uint32_t>(std::popcount(extChMask)) != static_cast<uint32_t>(channels)) {
+            return fail(WavError::WavMalformedHeader, "WAVE_FORMAT_EXTENSIBLE dwChannelMask bit count mismatches channel count");
+        }
     }
     if (sampleRate == 0u) {
         return fail(WavError::WavMalformedHeader, "sample rate is 0");
@@ -358,6 +413,7 @@ WavError decodeWav(std::span<const uint8_t> bytes,
     out.bitsPerSample = bits;
     out.sampleRate    = sampleRate;
     out.formatTag     = fmtTag;
+    out.channelMask   = (hasExtMask && extChMask != 0u) ? extChMask : defaultChannelMask(channels);
     out.frameCount    = static_cast<uint32_t>(frameCount64);
     out.pcmQ31.resize(sampleCount);
 
@@ -463,6 +519,51 @@ PolyphaseResampler48k::PolyphaseResampler48k(uint32_t inputSampleRate) {
     (void)init(inputSampleRate);
 }
 
+PolyphaseResampler48k::PolyphaseResampler48k(PolyphaseResampler48k&& other) noexcept
+    : valid_(other.valid_),
+      passthrough_(other.passthrough_),
+      interpolated_(other.interpolated_),
+      inputRate_(other.inputRate_),
+      numL_(other.numL_),
+      denM_(other.denM_),
+      taps_(other.taps_),
+      phases_(other.phases_),
+      coeffs_(std::move(other.coeffs_)) {
+    other.valid_        = false;
+    other.passthrough_  = false;
+    other.interpolated_ = false;
+    other.inputRate_    = 0u;
+    other.numL_         = 0u;
+    other.denM_         = 0u;
+    other.taps_         = 0u;
+    other.phases_       = 0u;
+    other.coeffs_.clear();
+}
+
+PolyphaseResampler48k& PolyphaseResampler48k::operator=(PolyphaseResampler48k&& other) noexcept {
+    if (this == &other) return *this;
+    valid_        = other.valid_;
+    passthrough_  = other.passthrough_;
+    interpolated_ = other.interpolated_;
+    inputRate_    = other.inputRate_;
+    numL_         = other.numL_;
+    denM_         = other.denM_;
+    taps_         = other.taps_;
+    phases_       = other.phases_;
+    coeffs_       = std::move(other.coeffs_);
+
+    other.valid_        = false;
+    other.passthrough_  = false;
+    other.interpolated_ = false;
+    other.inputRate_    = 0u;
+    other.numL_         = 0u;
+    other.denM_         = 0u;
+    other.taps_         = 0u;
+    other.phases_       = 0u;
+    other.coeffs_.clear();
+    return *this;
+}
+
 bool PolyphaseResampler48k::init(uint32_t inputSampleRate) {
     valid_        = false;
     passthrough_  = false;
@@ -526,18 +627,31 @@ size_t PolyphaseResampler48k::resampleQ31(const int32_t* inPcmQ31,
                                           size_t inFrames,
                                           uint16_t channels,
                                           std::vector<int32_t>& outPcmQ31) const {
-    outPcmQ31.clear();
-    if (!valid_ || !inPcmQ31 || inFrames == 0u || channels == 0u || channels > kMaxWavChannels) {
+    if (!valid() || !inPcmQ31 || inFrames == 0u || channels == 0u || channels > kMaxWavChannels ||
+        inFrames > static_cast<size_t>(kDefaultMaxWavFrames) ||
+        inFrames > (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / static_cast<size_t>(channels)) {
+        outPcmQ31.clear();
         return 0u;
     }
 
-    if (passthrough_) {
-        if (inFrames > static_cast<size_t>(kDefaultMaxWavFrames) ||
-            inFrames > (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / static_cast<size_t>(channels)) {
-            return 0u;
+    const size_t inSamples = inFrames * static_cast<size_t>(channels);
+    std::vector<int32_t> aliasedInput;
+    if (outPcmQ31.data() != nullptr && outPcmQ31.capacity() > 0u) {
+        const auto inBegin  = reinterpret_cast<std::uintptr_t>(inPcmQ31);
+        const auto inEnd    = inBegin + inSamples * sizeof(int32_t);
+        const auto outBegin = reinterpret_cast<std::uintptr_t>(outPcmQ31.data());
+        const auto outEnd   = outBegin + outPcmQ31.capacity() * sizeof(int32_t);
+        const bool wraps    = (inEnd < inBegin) || (outEnd < outBegin);
+        if (wraps || (inBegin < outEnd && outBegin < inEnd)) {
+            aliasedInput.assign(inPcmQ31, inPcmQ31 + inSamples);
+            inPcmQ31 = aliasedInput.data();
         }
-        const size_t totalSamples = inFrames * static_cast<size_t>(channels);
-        outPcmQ31.assign(inPcmQ31, inPcmQ31 + totalSamples);
+    }
+
+    outPcmQ31.clear();
+
+    if (passthrough_) {
+        outPcmQ31.assign(inPcmQ31, inPcmQ31 + inSamples);
         return inFrames;
     }
 
@@ -649,8 +763,8 @@ uint64_t PolyphaseResampler48k::tableHash64() const noexcept {
 WavError resampleTo48kQ31(const DecodedWav& in,
                           DecodedWav& out,
                           std::string* outDiag) {
-    out = DecodedWav{};
     auto fail = [&](WavError err, const std::string& diag) -> WavError {
+        out = DecodedWav{};
         if (outDiag) *outDiag = std::string(wavErrorCode(err)) + ": " + diag;
         return err;
     };
@@ -672,12 +786,15 @@ WavError resampleTo48kQ31(const DecodedWav& in,
         return fail(WavError::WavEmptyData, "resampler produced 0 or out-of-range output frames");
     }
 
-    out.channels      = in.channels;
-    out.bitsPerSample = 32u;
-    out.sampleRate    = kCanonicalSampleRateHz;
-    out.formatTag     = 1u;
-    out.frameCount    = static_cast<uint32_t>(outFrames);
-    out.pcmQ31        = std::move(resampled);
+    DecodedWav res{};
+    res.channels      = in.channels;
+    res.bitsPerSample = 32u;
+    res.sampleRate    = kCanonicalSampleRateHz;
+    res.formatTag     = 1u;
+    res.channelMask   = in.channelMask != 0u ? in.channelMask : defaultChannelMask(in.channels);
+    res.frameCount    = static_cast<uint32_t>(outFrames);
+    res.pcmQ31        = std::move(resampled);
+    out = std::move(res);
     if (outDiag) outDiag->clear();
     return WavError::Ok;
 }
@@ -717,74 +834,108 @@ WavError loadWavFile48k(std::string_view filePath,
 }
 
 void downmixToStereoQ31(const DecodedWav& in, DecodedWav& out) {
-    out = DecodedWav{};
-    if (in.channels == 0u || in.frameCount == 0u ||
+    if (in.channels == 0u || in.channels > kMaxWavChannels || in.frameCount == 0u ||
         in.pcmQ31.size() < static_cast<size_t>(in.frameCount) * static_cast<size_t>(in.channels)) {
+        out = DecodedWav{};
         return;
     }
-    out.channels      = 2u;
-    out.bitsPerSample = in.bitsPerSample;
-    out.sampleRate    = in.sampleRate;
-    out.formatTag     = in.formatTag;
-    out.frameCount    = in.frameCount;
-    out.pcmQ31.resize(static_cast<size_t>(in.frameCount) * 2u);
+
+    DecodedWav res{};
+    res.channels      = 2u;
+    res.bitsPerSample = in.bitsPerSample;
+    res.sampleRate    = in.sampleRate;
+    res.formatTag     = in.formatTag;
+    res.channelMask   = 0x0003u; // FL | FR
+    res.frameCount    = in.frameCount;
+    res.pcmQ31.resize(static_cast<size_t>(in.frameCount) * 2u);
 
     if (in.channels == 1u) {
         for (size_t i = 0u; i < in.frameCount; ++i) {
             const int32_t s = in.pcmQ31[i];
-            out.pcmQ31[2u * i + 0u] = s;
-            out.pcmQ31[2u * i + 1u] = s;
+            res.pcmQ31[2u * i + 0u] = s;
+            res.pcmQ31[2u * i + 1u] = s;
         }
-        return;
-    }
-    if (in.channels == 2u) {
-        out.pcmQ31 = in.pcmQ31;
+        out = std::move(res);
         return;
     }
 
-    // Deterministic energy-safe multichannel folddown (even channels -> L, odd channels -> R, center -> both).
-    // Fixed Q1.30 0.70710678 constant = 759250125 (1/sqrt(2) * 2^30) for standard 5.1/7.1 center folding.
-    constexpr int64_t kInvSqrt2Q30 = 759250125LL;
+    uint32_t effMask = in.channelMask;
+    if (effMask == 0u || (effMask & ~kSupportedSpeakerMask) != 0u ||
+        static_cast<uint32_t>(std::popcount(effMask)) != static_cast<uint32_t>(in.channels)) {
+        effMask = defaultChannelMask(in.channels);
+    }
+
+    if (in.channels == 2u && effMask == 0x0003u) {
+        res.pcmQ31.assign(in.pcmQ31.begin(),
+                          in.pcmQ31.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(in.frameCount) * 2u));
+        out = std::move(res);
+        return;
+    }
+
+    // Speaker-mask-aware deterministic stereo folddown in pure Q1.30 integer math (zero libm).
+    // Gains are normalized by max(1.0, sumLeftGain, sumRightGain) using floor division so
+    // sum(normL) <= 2^30 and sum(normR) <= 2^30, guaranteeing correlated full-scale sources never clip.
+    int64_t gainL[kMaxWavChannels]{};
+    int64_t gainR[kMaxWavChannels]{};
+    int64_t sumGainL = 0;
+    int64_t sumGainR = 0;
+
+    uint16_t chIdx = 0u;
+    for (uint32_t bit = 0u; bit < 18u && chIdx < in.channels; ++bit) {
+        if ((effMask & (1u << bit)) == 0u) continue;
+        speakerBitStereoGainsQ30(bit, gainL[chIdx], gainR[chIdx]);
+        sumGainL += gainL[chIdx];
+        sumGainR += gainR[chIdx];
+        ++chIdx;
+    }
+
+    const int64_t maxGain = std::max<int64_t>(kQ30Scale, std::max(sumGainL, sumGainR));
+    int64_t normL[kMaxWavChannels]{};
+    int64_t normR[kMaxWavChannels]{};
+    for (uint16_t ch = 0u; ch < in.channels; ++ch) {
+        normL[ch] = static_cast<int64_t>(
+            (static_cast<unsigned __int128>(gainL[ch]) * static_cast<unsigned __int128>(kQ30Scale)) /
+            static_cast<unsigned __int128>(maxGain));
+        normR[ch] = static_cast<int64_t>(
+            (static_cast<unsigned __int128>(gainR[ch]) * static_cast<unsigned __int128>(kQ30Scale)) /
+            static_cast<unsigned __int128>(maxGain));
+    }
+
     for (size_t i = 0u; i < in.frameCount; ++i) {
         const int32_t* f = in.pcmQ31.data() + i * static_cast<size_t>(in.channels);
         int64_t accL = 0;
         int64_t accR = 0;
-        if (in.channels >= 3u) {
-            // Standard WAV channel order: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
-            accL += static_cast<int64_t>(f[0]);
-            accR += static_cast<int64_t>(f[1]);
-            const int64_t center = (static_cast<int64_t>(f[2]) * kInvSqrt2Q30) >> 30;
-            accL += center;
-            accR += center;
-            for (uint16_t ch = 4u; ch < in.channels; ++ch) {
-                const int64_t s = (static_cast<int64_t>(f[ch]) * kInvSqrt2Q30) >> 30;
-                if ((ch & 1u) == 0u) accL += s;
-                else                 accR += s;
-            }
-            // Scale by 1 / 2 to prevent clipping on full-scale correlated multichannel sources.
-            accL >>= 1;
-            accR >>= 1;
+        for (uint16_t ch = 0u; ch < in.channels; ++ch) {
+            const int64_t s = static_cast<int64_t>(f[ch]);
+            accL += s * normL[ch];
+            accR += s * normR[ch];
         }
-        out.pcmQ31[2u * i + 0u] = saturateI64ToQ31(accL);
-        out.pcmQ31[2u * i + 1u] = saturateI64ToQ31(accR);
+        const int64_t qL = (accL >= 0) ? ((accL + (1LL << 29)) >> 30) : -((-accL + (1LL << 29)) >> 30);
+        const int64_t qR = (accR >= 0) ? ((accR + (1LL << 29)) >> 30) : -((-accR + (1LL << 29)) >> 30);
+        res.pcmQ31[2u * i + 0u] = saturateI64ToQ31(qL);
+        res.pcmQ31[2u * i + 1u] = saturateI64ToQ31(qR);
     }
+    out = std::move(res);
 }
 
 bool extractChannelQ31(const DecodedWav& in, uint16_t channelIndex, DecodedWav& out) {
-    out = DecodedWav{};
     if (in.channels == 0u || channelIndex >= in.channels || in.frameCount == 0u ||
         in.pcmQ31.size() < static_cast<size_t>(in.frameCount) * static_cast<size_t>(in.channels)) {
+        out = DecodedWav{};
         return false;
     }
-    out.channels      = 1u;
-    out.bitsPerSample = in.bitsPerSample;
-    out.sampleRate    = in.sampleRate;
-    out.formatTag     = in.formatTag;
-    out.frameCount    = in.frameCount;
-    out.pcmQ31.resize(in.frameCount);
+    DecodedWav res{};
+    res.channels      = 1u;
+    res.bitsPerSample = in.bitsPerSample;
+    res.sampleRate    = in.sampleRate;
+    res.formatTag     = in.formatTag;
+    res.channelMask   = 0x0004u; // FC
+    res.frameCount    = in.frameCount;
+    res.pcmQ31.resize(in.frameCount);
     for (size_t i = 0u; i < in.frameCount; ++i) {
-        out.pcmQ31[i] = in.pcmQ31[i * static_cast<size_t>(in.channels) + channelIndex];
+        res.pcmQ31[i] = in.pcmQ31[i * static_cast<size_t>(in.channels) + channelIndex];
     }
+    out = std::move(res);
     return true;
 }
 

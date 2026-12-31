@@ -41,6 +41,7 @@ struct DecodedWav {
     uint16_t             bitsPerSample = 0u;
     uint32_t             sampleRate    = 0u;
     uint16_t             formatTag     = 0u; // 1 = PCM, 3 = IEEE float (resolved from 0xFFFE when extensible)
+    uint32_t             channelMask   = 0u; // Speaker mask from WAVE_FORMAT_EXTENSIBLE or canonical layout default
     uint32_t             frameCount    = 0u;
     std::vector<int32_t> pcmQ31;             // Interleaved canonical deterministic Q1.31 signed PCM
 };
@@ -53,17 +54,23 @@ class PolyphaseResampler48k {
 public:
     PolyphaseResampler48k() = default;
     explicit PolyphaseResampler48k(uint32_t inputSampleRate);
+    PolyphaseResampler48k(const PolyphaseResampler48k&) = default;
+    PolyphaseResampler48k& operator=(const PolyphaseResampler48k&) = default;
+    PolyphaseResampler48k(PolyphaseResampler48k&& other) noexcept;
+    PolyphaseResampler48k& operator=(PolyphaseResampler48k&& other) noexcept;
 
     bool init(uint32_t inputSampleRate);
 
     // Resamples interleaved Q1.31 PCM from inputSampleRate() to 48,000 Hz using pure int64_t MAC.
-    // Returns output frame count (0 on invalid input).
+    // Safe when inPcmQ31 aliases outPcmQ31. Returns output frame count (0 on invalid input).
     size_t resampleQ31(const int32_t* inPcmQ31,
                        size_t inFrames,
                        uint16_t channels,
                        std::vector<int32_t>& outPcmQ31) const;
 
-    [[nodiscard]] bool     valid() const noexcept { return valid_; }
+    [[nodiscard]] bool valid() const noexcept {
+        return valid_ && numL_ > 0u && denM_ > 0u && taps_ > 0u && (passthrough_ || !coeffs_.empty());
+    }
     [[nodiscard]] uint32_t inputSampleRate() const noexcept { return inputRate_; }
     [[nodiscard]] uint32_t outputSampleRate() const noexcept { return kCanonicalSampleRateHz; }
     [[nodiscard]] uint32_t numeratorL() const noexcept { return numL_; }

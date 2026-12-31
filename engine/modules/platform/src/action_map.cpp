@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstdio>
+#include <charconv>
 #include <cstring>
 #include <limits>
 #include <locale>
@@ -187,34 +187,22 @@ namespace {
     return c;
 }
 
-// Two modifier requirements conflict on the same key if they have the same specificity
-// and can both be satisfied simultaneously (e.g. exact duplicate, or Shift vs LShift).
+[[nodiscard]] bool hasRedundantModifiers(uint16_t mask) noexcept {
+    if ((mask & kActionModAnyShift) != 0u &&
+        (mask & (kActionModLShift | kActionModRShift)) != 0u) return true;
+    if ((mask & kActionModAnyCtrl) != 0u &&
+        (mask & (kActionModLCtrl | kActionModRCtrl)) != 0u) return true;
+    if ((mask & kActionModAnyAlt) != 0u &&
+        (mask & (kActionModLAlt | kActionModRAlt)) != 0u) return true;
+    return false;
+}
+
+// Two modifier requirements conflict on the same button whenever they have the same specificity
+// (since all modifier bits are positive requirements and can always be satisfied simultaneously,
+// e.g. Shift+K and Ctrl+K tie when Shift+Ctrl+K is pressed).
 [[nodiscard]] bool modifiersConflict(uint16_t a, uint16_t b) noexcept {
     if (a == b) return true;
-    if (modifierSpecificity(a) != modifierSpecificity(b)) return false;
-    auto groupKind = [](uint16_t m, uint16_t lBit, uint16_t rBit, uint16_t anyBit) noexcept -> uint8_t {
-        if ((m & anyBit) != 0u) return 3u;
-        const bool l = (m & lBit) != 0u;
-        const bool r = (m & rBit) != 0u;
-        if (l && r) return 4u;
-        if (l) return 1u;
-        if (r) return 2u;
-        return 0u;
-    };
-    auto grpOverlap = [](uint8_t ga, uint8_t gb) noexcept -> bool {
-        if (ga == 0u && gb == 0u) return true;
-        if (ga == 0u || gb == 0u) return false;
-        if (ga == gb) return true;
-        if (ga == 3u && (gb == 1u || gb == 2u)) return true;
-        if (gb == 3u && (ga == 1u || ga == 2u)) return true;
-        return false;
-    };
-    return grpOverlap(groupKind(a, kActionModLShift, kActionModRShift, kActionModAnyShift),
-                      groupKind(b, kActionModLShift, kActionModRShift, kActionModAnyShift)) &&
-           grpOverlap(groupKind(a, kActionModLCtrl, kActionModRCtrl, kActionModAnyCtrl),
-                      groupKind(b, kActionModLCtrl, kActionModRCtrl, kActionModAnyCtrl)) &&
-           grpOverlap(groupKind(a, kActionModLAlt, kActionModRAlt, kActionModAnyAlt),
-                      groupKind(b, kActionModLAlt, kActionModRAlt, kActionModAnyAlt));
+    return modifierSpecificity(a) == modifierSpecificity(b);
 }
 
 // Zero-libm scaled-radial deadzone using ae::core::det_sqrt.
@@ -230,18 +218,28 @@ void applyScaledRadialDeadzone(float x, float y,
     }
     const float r2 = x * x + y * y;
     const float r  = ae::core::det_sqrt(r2);
-    if (!isFiniteF32(r) || r <= dIn || r <= 1e-12f) {
+    if (!isFiniteF32(r) || r <= dIn || r <= 0.0f) {
         outX = 0.0f;
         outY = 0.0f;
         return;
     }
     const float span = dOut - dIn;
-    float s = (span > 1e-6f) ? ((r - dIn) / span) : 1.0f;
+    float s = (r - dIn) / span;
+    if (!isFiniteF32(s)) s = 1.0f;
     if (s < 0.0f) s = 0.0f;
     if (s > 1.0f) s = 1.0f;
     const float invR = 1.0f / r;
+    if (!isFiniteF32(invR)) {
+        outX = 0.0f;
+        outY = 0.0f;
+        return;
+    }
     outX = (x * invR) * s;
     outY = (y * invR) * s;
+    if (!isFiniteF32(outX) || !isFiniteF32(outY)) {
+        outX = 0.0f;
+        outY = 0.0f;
+    }
 }
 
 void applyAxialDeadzone(float v, float dIn, float dOut, float& outV) noexcept {
@@ -256,7 +254,8 @@ void applyAxialDeadzone(float v, float dIn, float dOut, float& outV) noexcept {
         return;
     }
     const float span = dOut - dIn;
-    float s = (span > 1e-6f) ? ((av - dIn) / span) : 1.0f;
+    float s = (av - dIn) / span;
+    if (!isFiniteF32(s)) s = 1.0f;
     if (s < 0.0f) s = 0.0f;
     if (s > 1.0f) s = 1.0f;
     outV = (v < 0.0f) ? -s : s;
@@ -265,23 +264,30 @@ void applyAxialDeadzone(float v, float dIn, float dOut, float& outV) noexcept {
 // =============================================================================
 // Strict Zero-Dependency RFC-8259 JSON Parser
 // =============================================================================
+struct JsonNumber {
+    double  value    = 0.0;
+    bool    hasInt64 = false;
+    int64_t intVal   = 0;
+};
+
 struct JsonValue {
     using Object = std::vector<std::pair<std::string, JsonValue>>;
     using Array  = std::vector<JsonValue>;
-    std::variant<std::nullptr_t, bool, double, std::string, Array, Object> data{nullptr};
+    std::variant<std::nullptr_t, bool, JsonNumber, std::string, Array, Object> data{nullptr};
 
     [[nodiscard]] bool isNull()   const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
     [[nodiscard]] bool isBool()   const noexcept { return std::holds_alternative<bool>(data); }
-    [[nodiscard]] bool isNumber() const noexcept { return std::holds_alternative<double>(data); }
+    [[nodiscard]] bool isNumber() const noexcept { return std::holds_alternative<JsonNumber>(data); }
     [[nodiscard]] bool isString() const noexcept { return std::holds_alternative<std::string>(data); }
     [[nodiscard]] bool isArray()  const noexcept { return std::holds_alternative<Array>(data); }
     [[nodiscard]] bool isObject() const noexcept { return std::holds_alternative<Object>(data); }
 
-    [[nodiscard]] bool               asBool()   const { return std::get<bool>(data); }
-    [[nodiscard]] double             asNumber() const { return std::get<double>(data); }
-    [[nodiscard]] const std::string& asString() const { return std::get<std::string>(data); }
-    [[nodiscard]] const Array&       asArray()  const { return std::get<Array>(data); }
-    [[nodiscard]] const Object&      asObject() const { return std::get<Object>(data); }
+    [[nodiscard]] bool               asBool()         const { return std::get<bool>(data); }
+    [[nodiscard]] double             asNumber()       const { return std::get<JsonNumber>(data).value; }
+    [[nodiscard]] const JsonNumber&  asNumberStruct() const { return std::get<JsonNumber>(data); }
+    [[nodiscard]] const std::string& asString()       const { return std::get<std::string>(data); }
+    [[nodiscard]] const Array&       asArray()        const { return std::get<Array>(data); }
+    [[nodiscard]] const Object&      asObject()       const { return std::get<Object>(data); }
 
     [[nodiscard]] const JsonValue* find(std::string_view key) const noexcept {
         if (!isObject()) return nullptr;
@@ -403,29 +409,58 @@ private:
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4u > src_.size()) {
-                            err = "JSON syntax error: truncated \\u escape";
-                            return false;
-                        }
-                        uint32_t cp = 0u;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = src_[pos_++];
-                            cp <<= 4u;
-                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
-                            else {
-                                err = "JSON syntax error: invalid hex digit in \\u escape";
+                        auto parseHex4 = [&](uint32_t& outCp) -> bool {
+                            if (pos_ + 4u > src_.size()) {
+                                err = "JSON syntax error: truncated \\u escape";
                                 return false;
                             }
+                            uint32_t v = 0u;
+                            for (int i = 0; i < 4; ++i) {
+                                const char h = src_[pos_++];
+                                v <<= 4u;
+                                if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                                else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(h - 'A' + 10);
+                                else {
+                                    err = "JSON syntax error: invalid hex digit in \\u escape";
+                                    return false;
+                                }
+                            }
+                            outCp = v;
+                            return true;
+                        };
+                        uint32_t cp = 0u;
+                        if (!parseHex4(cp)) return false;
+                        if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            err = "JSON syntax error: unpaired low UTF-16 surrogate";
+                            return false;
+                        }
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 2u > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1u] != 'u') {
+                                err = "JSON syntax error: unpaired high UTF-16 surrogate";
+                                return false;
+                            }
+                            pos_ += 2u;
+                            uint32_t lo = 0u;
+                            if (!parseHex4(lo)) return false;
+                            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                                err = "JSON syntax error: invalid low UTF-16 surrogate in surrogate pair";
+                                return false;
+                            }
+                            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
                         }
                         if (cp < 0x80u) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800u) {
                             out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
                             out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        } else {
+                        } else if (cp < 0x10000u) {
                             out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
                             out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
                             out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                         }
@@ -462,7 +497,9 @@ private:
             err = "JSON syntax error: invalid number at offset " + std::to_string(start);
             return false;
         }
+        bool isIntegerToken = true;
         if (pos_ < src_.size() && src_[pos_] == '.') {
+            isIntegerToken = false;
             ++pos_;
             if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
                 err = "JSON syntax error: expected digit after decimal point";
@@ -471,6 +508,7 @@ private:
             while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
         }
         if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            isIntegerToken = false;
             ++pos_;
             if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
             if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9') {
@@ -488,7 +526,17 @@ private:
             err = "JSON syntax error: non-finite or out-of-range number '" + tok + "'";
             return false;
         }
-        out.data = val;
+        JsonNumber num{};
+        num.value = val;
+        if (isIntegerToken) {
+            int64_t iVal = 0;
+            const auto fc = std::from_chars(tok.data(), tok.data() + tok.size(), iVal);
+            if (fc.ec == std::errc{} && fc.ptr == tok.data() + tok.size()) {
+                num.hasInt64 = true;
+                num.intVal   = iVal;
+            }
+        }
+        out.data = num;
         return true;
     }
 
@@ -571,12 +619,9 @@ private:
 
 [[nodiscard]] bool readExactInt64(const JsonValue& v, int64_t& out) noexcept {
     if (!v.isNumber()) return false;
-    const double d = v.asNumber();
-    if (!isFiniteF64(d)) return false;
-    if (d < -9007199254740991.0 || d > 9007199254740991.0) return false;
-    const int64_t i = static_cast<int64_t>(d);
-    if (static_cast<double>(i) != d) return false;
-    out = i;
+    const JsonNumber& n = v.asNumberStruct();
+    if (!n.hasInt64) return false;
+    out = n.intVal;
     return true;
 }
 
@@ -589,18 +634,42 @@ private:
     return true;
 }
 
+[[nodiscard]] bool readFiniteFloat(const JsonValue& v, float& out) noexcept {
+    if (!v.isNumber()) return false;
+    const double d = v.asNumber();
+    if (!isFiniteF64(d)) return false;
+    constexpr double kMaxF32 = static_cast<double>(std::numeric_limits<float>::max());
+    if (d < -kMaxF32 || d > kMaxF32) return false;
+    const float f = static_cast<float>(d);
+    if (!isFiniteF32(f)) return false;
+    out = f;
+    return true;
+}
+
 [[nodiscard]] std::string escapeJsonString(std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 2u);
     out.push_back('"');
     for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
-            default:   out.push_back(c); break;
+            default:
+                if (uc < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(kHex[(uc >> 4u) & 0x0Fu]);
+                    out.push_back(kHex[uc & 0x0Fu]);
+                } else {
+                    out.push_back(c);
+                }
+                break;
         }
     }
     out.push_back('"');
@@ -611,9 +680,9 @@ private:
     if (!isFiniteF32(v)) return "0";
     if (v == 0.0f) return "0";
     char buf[64]{};
-    const int n = std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(v));
-    if (n <= 0) return "0";
-    return std::string(buf, static_cast<size_t>(n));
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    if (res.ec != std::errc{}) return "0";
+    return std::string(buf, static_cast<size_t>(res.ptr - buf));
 }
 
 [[nodiscard]] std::vector<std::string> modifierMaskToTokens(uint16_t mask) {
@@ -648,7 +717,9 @@ void AeActionMap::clear() {
     defaults_ = AeActionMapDefaults{};
     actionMeta_.clear();
     heldButtons_.clear();
+    chordConsumedButtons_.clear();
     activeActions_.clear();
+    activeSticks_.clear();
     hasTextCommit_ = false;
     textCommitAction_ = 0u;
     textCommitSource_ = 0u;
@@ -710,6 +781,8 @@ uint32_t AeActionMap::releaseHeldActions(uint64_t tick,
                                          std::vector<AeInputEventV3>& outEvents) const {
     if (activeActions_.empty()) {
         heldButtons_.clear();
+        chordConsumedButtons_.clear();
+        activeSticks_.clear();
         return 0u;
     }
 
@@ -717,14 +790,20 @@ uint32_t AeActionMap::releaseHeldActions(uint64_t tick,
     std::sort(pending.begin(), pending.end(), [](const HeldActionState& a, const HeldActionState& b) {
         if (a.sourceId != b.sourceId) return a.sourceId < b.sourceId;
         if (a.actionId != b.actionId) return a.actionId < b.actionId;
-        if (a.axisGroupId != b.axisGroupId) return a.axisGroupId < b.axisGroupId;
+        if (a.declarativeAxis != b.declarativeAxis) return a.declarativeAxis < b.declarativeAxis;
+        if (a.keyCodeTag != b.keyCodeTag) return a.keyCodeTag < b.keyCodeTag;
+        if (a.isStick != b.isStick) return a.isStick < b.isStick;
         return a.bindingIndex < b.bindingIndex;
     });
 
     uint32_t emitted = 0u;
-    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> emittedKeys;
+    std::set<std::tuple<uint32_t, uint32_t, uint8_t, int64_t>> emittedKeys;
     for (const auto& act : pending) {
-        const auto key = std::make_tuple(act.sourceId, act.actionId, act.axisGroupId);
+        const auto key = std::make_tuple(
+            act.sourceId,
+            act.actionId,
+            static_cast<uint8_t>(act.declarativeAxis ? 1u : 0u),
+            act.declarativeAxis ? int64_t{0} : act.keyCodeTag);
         if (!emittedKeys.insert(key).second) continue;
 
         AeInputEventV3 ev{};
@@ -744,7 +823,9 @@ uint32_t AeActionMap::releaseHeldActions(uint64_t tick,
     }
 
     activeActions_.clear();
+    activeSticks_.clear();
     heldButtons_.clear();
+    chordConsumedButtons_.clear();
     return emitted;
 }
 
@@ -795,42 +876,43 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
             return fail("ACTION_MAP_SCHEMA_ERROR: 'defaults' must be an object");
         }
         if (const JsonValue* v = defVal->find("gamepad_radial_deadzone")) {
-            if (!v->isNumber()) return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_radial_deadzone must be numeric");
-            const double dz = v->asNumber();
-            if (!isFiniteF64(dz) || dz < 0.0 || dz >= 1.0) {
-                return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_radial_deadzone must be in [0.0, 1.0)");
+            float dz = 0.0f;
+            if (!readFiniteFloat(*v, dz) || dz < 0.0f || dz >= 1.0f) {
+                return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_radial_deadzone must be a finite float in [0.0, 1.0)");
             }
-            candDefaults.gamepadRadialDeadzone = static_cast<float>(dz);
+            candDefaults.gamepadRadialDeadzone = dz;
         }
         if (const JsonValue* v = defVal->find("gamepad_outer_threshold")) {
-            if (!v->isNumber()) return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_outer_threshold must be numeric");
-            const double outer = v->asNumber();
-            if (!isFiniteF64(outer) || outer <= 0.0 || outer > 1.0) {
-                return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_outer_threshold must be in (0.0, 1.0]");
+            float outer = 0.0f;
+            if (!readFiniteFloat(*v, outer) || outer <= 0.0f || outer > 1.0f) {
+                return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_outer_threshold must be a finite float in (0.0, 1.0]");
             }
-            candDefaults.gamepadOuterThreshold = static_cast<float>(outer);
+            candDefaults.gamepadOuterThreshold = outer;
         }
         if (candDefaults.gamepadRadialDeadzone >= candDefaults.gamepadOuterThreshold) {
             return fail("ACTION_MAP_INVALID_DEADZONE: gamepad_radial_deadzone must be < gamepad_outer_threshold");
         }
         if (const JsonValue* v = defVal->find("mouse_sensitivity_rad_per_px")) {
-            if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_rad_per_px must be a finite number");
+            float sens = 0.0f;
+            if (!readFiniteFloat(*v, sens)) {
+                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_rad_per_px must be a finite float");
             }
-            candDefaults.mouseSensitivityX = static_cast<float>(v->asNumber());
-            candDefaults.mouseSensitivityY = static_cast<float>(v->asNumber());
+            candDefaults.mouseSensitivityX = sens;
+            candDefaults.mouseSensitivityY = sens;
         }
         if (const JsonValue* v = defVal->find("mouse_sensitivity_x")) {
-            if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_x must be a finite number");
+            float sens = 0.0f;
+            if (!readFiniteFloat(*v, sens)) {
+                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_x must be a finite float");
             }
-            candDefaults.mouseSensitivityX = static_cast<float>(v->asNumber());
+            candDefaults.mouseSensitivityX = sens;
         }
         if (const JsonValue* v = defVal->find("mouse_sensitivity_y")) {
-            if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_y must be a finite number");
+            float sens = 0.0f;
+            if (!readFiniteFloat(*v, sens)) {
+                return fail("ACTION_MAP_SCHEMA_ERROR: mouse_sensitivity_y must be a finite float");
             }
-            candDefaults.mouseSensitivityY = static_cast<float>(v->asNumber());
+            candDefaults.mouseSensitivityY = sens;
         }
         if (const JsonValue* v = defVal->find("mouse_invert_y")) {
             if (!v->isBool()) return fail("ACTION_MAP_SCHEMA_ERROR: mouse_invert_y must be boolean");
@@ -903,6 +985,105 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
             }
             outMask |= bit;
         }
+        if (hasRedundantModifiers(outMask)) {
+            errOut = "ACTION_MAP_DUPLICATE_BINDING: redundant side-specific and generic modifier in chord";
+            return false;
+        }
+        return true;
+    };
+
+    auto parseOptionalInt4 = [&](const JsonValue& obj, const char* field, int64_t (&dst)[4], std::string& errOut) -> bool {
+        const JsonValue* arrVal = obj.find(field);
+        if (!arrVal) return true;
+        if (!arrVal->isArray() || arrVal->asArray().size() > 4u) {
+            errOut = std::string("ACTION_MAP_SCHEMA_ERROR: ") + field + " must be an array of at most 4 integers";
+            return false;
+        }
+        for (size_t i = 0u; i < 4u; ++i) dst[i] = 0;
+        for (size_t i = 0u; i < arrVal->asArray().size(); ++i) {
+            if (!readExactInt64(arrVal->asArray()[i], dst[i])) {
+                errOut = std::string("ACTION_MAP_SCHEMA_ERROR: ") + field + " entry must be an integer";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto parseButtonBindingOverrides = [&](const JsonValue& bObj,
+                                           const std::string& actKind,
+                                           AeActionBinding& b,
+                                           std::string& errOut) -> bool {
+        if (const JsonValue* sVal = bObj.find("source_id")) {
+            if (!readExactUint32(*sVal, b.sourceId)) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding has invalid 'source_id'";
+                return false;
+            }
+        }
+        if (const JsonValue* agVal = bObj.find("axis_group_id")) {
+            if (!readExactUint32(*agVal, b.axisGroupId)) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding has invalid 'axis_group_id'";
+                return false;
+            }
+            if (b.axisGroupId >= nextAxisGroupId) {
+                nextAxisGroupId = b.axisGroupId + 1u;
+            }
+        }
+        if (b.axisGroupId == 0u) {
+            if (actKind != "digital" && actKind != "digital_edge") {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: button binding requires digital/digital_edge action";
+                return false;
+            }
+        } else {
+            if (actKind != "axis2d" && actKind != "digital" && actKind != "digital_edge") {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: axis_group_id button binding requires axis2d/digital action";
+                return false;
+            }
+        }
+        if (const JsonValue* asVal = bObj.find("axis_scale")) {
+            int64_t sc64 = 0;
+            if (!readExactInt64(*asVal, sc64) || sc64 <= 0 ||
+                sc64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding has invalid positive 'axis_scale'";
+                return false;
+            }
+            b.axisScale = static_cast<int32_t>(sc64);
+        }
+        if (const JsonValue* ndVal = bObj.find("normalize_diag")) {
+            if (!ndVal->isBool()) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding normalize_diag must be boolean";
+                return false;
+            }
+            b.normalizeDiag = ndVal->asBool();
+        }
+        if (const JsonValue* ktVal = bObj.find("key_code_tag")) {
+            if (!readExactInt64(*ktVal, b.keyCodeTag)) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding key_code_tag must be an integer";
+                return false;
+            }
+        }
+        if (const JsonValue* erVal = bObj.find("emit_on_release")) {
+            if (!erVal->isBool()) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding emit_on_release must be boolean";
+                return false;
+            }
+            b.emitOnRelease = erVal->asBool();
+        }
+        if (const JsonValue* imeVal = bObj.find("allow_during_ime")) {
+            if (!imeVal->isBool()) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding allow_during_ime must be boolean";
+                return false;
+            }
+            b.allowDuringIme = imeVal->asBool();
+        }
+        if (const JsonValue* smVal = bObj.find("suppress_mouse_pos")) {
+            if (!smVal->isBool()) {
+                errOut = "ACTION_MAP_SCHEMA_ERROR: binding suppress_mouse_pos must be boolean";
+                return false;
+            }
+            b.suppressMousePos = smVal->asBool();
+        }
+        if (!parseOptionalInt4(bObj, "press_values", b.pressValues, errOut)) return false;
+        if (!parseOptionalInt4(bObj, "release_values", b.releaseValues, errOut)) return false;
         return true;
     };
 
@@ -1029,9 +1210,6 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
             const std::string& dev = devVal->asString();
 
             if (dev == "keyboard" || dev == "keyboard_key" || dev == "keyboard_chord") {
-                if (kind != "digital" && kind != "digital_edge") {
-                    return fail("ACTION_MAP_SCHEMA_ERROR: keyboard key binding requires digital/digital_edge action");
-                }
                 const JsonValue* keyVal = bObj.find("key");
                 if (!keyVal || !keyVal->isString()) {
                     return fail("ACTION_MAP_SCHEMA_ERROR: keyboard binding missing string 'key'");
@@ -1046,8 +1224,6 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 if (dev == "keyboard_chord" && modMask == kActionModNone) {
                     return fail("ACTION_MAP_SCHEMA_ERROR: keyboard_chord binding must specify non-empty 'modifiers'");
                 }
-                std::string conflictErr;
-                if (!claimButtonChord(canonKey, modMask, conflictErr)) return fail(conflictErr);
 
                 AeActionBinding b{};
                 b.buttonName        = canonKey;
@@ -1062,11 +1238,31 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 b.axisGroupId       = 0u;
                 b.keyCodeTag        = 0;
                 b.requiredModifiers = modMask;
+                b.axisScale         = (kind == "axis2d") ? scale : 1;
                 b.suppressMousePos  = true;
+                std::string ovErr;
+                if (!parseButtonBindingOverrides(bObj, kind, b, ovErr)) return fail(ovErr);
+                std::string conflictErr;
+                if (!claimButtonChord(canonKey, modMask, conflictErr)) return fail(conflictErr);
                 candButtons.push_back(std::move(b));
             } else if (dev == "keyboard_dpad") {
                 if (kind != "axis2d") {
                     return fail("ACTION_MAP_SCHEMA_ERROR: keyboard_dpad binding requires 'axis2d' action kind");
+                }
+                uint32_t dpadSourceId = sourceId;
+                if (const JsonValue* sVal = bObj.find("source_id")) {
+                    if (!readExactUint32(*sVal, dpadSourceId)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: keyboard_dpad has invalid 'source_id'");
+                    }
+                }
+                int32_t dpadScale = scale;
+                if (const JsonValue* scVal = bObj.find("scale")) {
+                    int64_t sc64 = 0;
+                    if (!readExactInt64(*scVal, sc64) || sc64 <= 0 ||
+                        sc64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: keyboard_dpad has invalid positive 'scale'");
+                    }
+                    dpadScale = static_cast<int32_t>(sc64);
                 }
                 const char* dirKeys[4] = {"up", "down", "left", "right"};
                 const int64_t dirVec[4][2] = {{0, 1}, {0, -1}, {-1, 0}, {1, 0}};
@@ -1093,7 +1289,7 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                     AeActionBinding b{};
                     b.buttonName        = canonKey;
                     b.actionId          = actionId;
-                    b.sourceId          = sourceId;
+                    b.sourceId          = dpadSourceId;
                     b.pressValues[0]    = dirVec[d][0];
                     b.pressValues[1]    = dirVec[d][1];
                     b.pressValues[2]    = 0;
@@ -1107,15 +1303,12 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                     b.axisGroupId       = groupId;
                     b.keyCodeTag        = 0;
                     b.requiredModifiers = kActionModNone;
-                    b.axisScale         = scale;
+                    b.axisScale         = dpadScale;
                     b.normalizeDiag     = normalizeDiag;
                     b.suppressMousePos  = true;
                     candButtons.push_back(std::move(b));
                 }
             } else if (dev == "mouse_button") {
-                if (kind != "digital" && kind != "digital_edge") {
-                    return fail("ACTION_MAP_SCHEMA_ERROR: mouse_button binding requires digital/digital_edge action");
-                }
                 const JsonValue* btnVal = bObj.find("button");
                 if (!btnVal || !btnVal->isString()) {
                     return fail("ACTION_MAP_SCHEMA_ERROR: mouse_button binding missing string 'button'");
@@ -1127,8 +1320,6 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 uint16_t modMask = kActionModNone;
                 std::string modErr;
                 if (!parseModifiers(bObj, modMask, modErr)) return fail(modErr);
-                std::string conflictErr;
-                if (!claimButtonChord(canonBtn, modMask, conflictErr)) return fail(conflictErr);
 
                 AeActionBinding b{};
                 b.buttonName        = canonBtn;
@@ -1143,7 +1334,12 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 b.axisGroupId       = 0u;
                 b.keyCodeTag        = 0;
                 b.requiredModifiers = modMask;
+                b.axisScale         = (kind == "axis2d") ? scale : 1;
                 b.suppressMousePos  = true;
+                std::string ovErr;
+                if (!parseButtonBindingOverrides(bObj, kind, b, ovErr)) return fail(ovErr);
+                std::string conflictErr;
+                if (!claimButtonChord(canonBtn, modMask, conflictErr)) return fail(conflictErr);
                 candButtons.push_back(std::move(b));
             } else if (dev == "mouse_relative") {
                 if (kind != "delta2d" && kind != "relative_look") {
@@ -1159,6 +1355,20 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 rb.enableX      = true;
                 rb.enableY      = true;
                 rb.requireLocked = true;
+
+                if (const JsonValue* sVal = bObj.find("source_id")) {
+                    if (!readExactUint32(*sVal, rb.sourceId)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: mouse_relative has invalid 'source_id'");
+                    }
+                }
+                if (const JsonValue* scVal = bObj.find("scale")) {
+                    int64_t sc64 = 0;
+                    if (!readExactInt64(*scVal, sc64) || sc64 <= 0 ||
+                        sc64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: mouse_relative has invalid positive 'scale'");
+                    }
+                    rb.scale = static_cast<int32_t>(sc64);
+                }
 
                 if (const JsonValue* axesField = bObj.find("axes")) {
                     if (!axesField->isArray() || axesField->asArray().empty()) {
@@ -1194,26 +1404,22 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 if (rb.enableY) claimedMouseDy = true;
 
                 if (const JsonValue* v = bObj.find("sensitivity_x")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_x must be finite");
+                    if (!readFiniteFloat(*v, rb.sensitivityX)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_x must be a finite float");
                     }
-                    rb.sensitivityX = static_cast<float>(v->asNumber());
                 } else if (const JsonValue* v2 = bObj.find("scale_x")) {
-                    if (!v2->isNumber() || !isFiniteF64(v2->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: scale_x must be finite");
+                    if (!readFiniteFloat(*v2, rb.sensitivityX)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: scale_x must be a finite float");
                     }
-                    rb.sensitivityX = static_cast<float>(v2->asNumber());
                 }
                 if (const JsonValue* v = bObj.find("sensitivity_y")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_y must be finite");
+                    if (!readFiniteFloat(*v, rb.sensitivityY)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_y must be a finite float");
                     }
-                    rb.sensitivityY = static_cast<float>(v->asNumber());
                 } else if (const JsonValue* v2 = bObj.find("scale_y")) {
-                    if (!v2->isNumber() || !isFiniteF64(v2->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: scale_y must be finite");
+                    if (!readFiniteFloat(*v2, rb.sensitivityY)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: scale_y must be a finite float");
                     }
-                    rb.sensitivityY = static_cast<float>(v2->asNumber());
                 }
                 if (const JsonValue* v = bObj.find("invert_y")) {
                     if (!v->isBool()) return fail("ACTION_MAP_SCHEMA_ERROR: invert_y must be boolean");
@@ -1224,16 +1430,12 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                     rb.requireLocked = v->asBool();
                 }
                 if (const JsonValue* v = bObj.find("clamp_abs")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber()) || v->asNumber() < 0.0) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: clamp_abs must be a non-negative finite number");
+                    if (!readFiniteFloat(*v, rb.clampAbs) || rb.clampAbs < 0.0f) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: clamp_abs must be a non-negative finite float");
                     }
-                    rb.clampAbs = static_cast<float>(v->asNumber());
                 }
                 candRelMouse.push_back(rb);
             } else if (dev == "gamepad_button") {
-                if (kind != "digital" && kind != "digital_edge") {
-                    return fail("ACTION_MAP_SCHEMA_ERROR: gamepad_button binding requires digital/digital_edge action");
-                }
                 const JsonValue* btnVal = bObj.find("button");
                 if (!btnVal || !btnVal->isString()) {
                     return fail("ACTION_MAP_SCHEMA_ERROR: gamepad_button binding missing string 'button'");
@@ -1242,8 +1444,9 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 if (!resolveGamepadButtonToken(btnVal->asString(), canonBtn)) {
                     return fail("ACTION_MAP_UNKNOWN_TOKEN: unknown gamepad button '" + btnVal->asString() + "'");
                 }
-                std::string conflictErr;
-                if (!claimButtonChord(canonBtn, kActionModNone, conflictErr)) return fail(conflictErr);
+                uint16_t modMask = kActionModNone;
+                std::string modErr;
+                if (!parseModifiers(bObj, modMask, modErr)) return fail(modErr);
 
                 AeActionBinding b{};
                 b.buttonName        = canonBtn;
@@ -1257,8 +1460,13 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 b.allowDuringIme    = allowDuringIme;
                 b.axisGroupId       = 0u;
                 b.keyCodeTag        = 0;
-                b.requiredModifiers = kActionModNone;
+                b.requiredModifiers = modMask;
+                b.axisScale         = (kind == "axis2d") ? scale : 1;
                 b.suppressMousePos  = true;
+                std::string ovErr;
+                if (!parseButtonBindingOverrides(bObj, kind, b, ovErr)) return fail(ovErr);
+                std::string conflictErr;
+                if (!claimButtonChord(canonBtn, modMask, conflictErr)) return fail(conflictErr);
                 candButtons.push_back(std::move(b));
             } else if (dev == "gamepad_stick") {
                 if (kind != "axis2d" && kind != "delta2d" && kind != "relative_look") {
@@ -1277,36 +1485,37 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                     return fail("ACTION_MAP_DUPLICATE_BINDING: conflicting duplicate gamepad stick '" + canonStick + "'");
                 }
 
+                uint32_t stickSourceId = sourceId;
+                if (const JsonValue* sVal = bObj.find("source_id")) {
+                    if (!readExactUint32(*sVal, stickSourceId)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: gamepad_stick has invalid 'source_id'");
+                    }
+                }
+                int32_t stickScale = scale;
+                if (const JsonValue* scVal = bObj.find("scale")) {
+                    int64_t sc64 = 0;
+                    if (!readExactInt64(*scVal, sc64) || sc64 <= 0 ||
+                        sc64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: gamepad_stick has invalid positive 'scale'");
+                    }
+                    stickScale = static_cast<int32_t>(sc64);
+                }
+
                 float dIn  = candDefaults.gamepadRadialDeadzone;
                 float dOut = candDefaults.gamepadOuterThreshold;
                 if (const JsonValue* v = bObj.find("deadzone_inner")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_inner must be numeric");
+                    if (!readFiniteFloat(*v, dIn) || dIn < 0.0f || dIn >= 1.0f) {
+                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_inner must be a finite float in [0.0, 1.0)");
                     }
-                    const double d = v->asNumber();
-                    if (d < 0.0 || d >= 1.0) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_inner must be in [0.0, 1.0)");
-                    }
-                    dIn = static_cast<float>(d);
                 } else if (const JsonValue* v2 = bObj.find("deadzone")) {
-                    if (!v2->isNumber() || !isFiniteF64(v2->asNumber())) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone must be numeric");
+                    if (!readFiniteFloat(*v2, dIn) || dIn < 0.0f || dIn >= 1.0f) {
+                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone must be a finite float in [0.0, 1.0)");
                     }
-                    const double d = v2->asNumber();
-                    if (d < 0.0 || d >= 1.0) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone must be in [0.0, 1.0)");
-                    }
-                    dIn = static_cast<float>(d);
                 }
                 if (const JsonValue* v = bObj.find("deadzone_outer")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_outer must be numeric");
+                    if (!readFiniteFloat(*v, dOut) || dOut <= 0.0f || dOut > 1.0f) {
+                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_outer must be a finite float in (0.0, 1.0]");
                     }
-                    const double d = v->asNumber();
-                    if (d <= 0.0 || d > 1.0) {
-                        return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_outer must be in (0.0, 1.0]");
-                    }
-                    dOut = static_cast<float>(d);
                 }
                 if (dIn >= dOut) {
                     return fail("ACTION_MAP_INVALID_DEADZONE: deadzone_inner must be strictly less than deadzone_outer");
@@ -1325,35 +1534,39 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
                 float sx = 1.0f;
                 float sy = 1.0f;
                 if (const JsonValue* v = bObj.find("rate_per_tick")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: rate_per_tick must be finite");
+                    if (!readFiniteFloat(*v, sx)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: rate_per_tick must be a finite float");
                     }
-                    sx = static_cast<float>(v->asNumber());
-                    sy = static_cast<float>(v->asNumber());
+                    sy = sx;
                 }
                 if (const JsonValue* v = bObj.find("sensitivity_x")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_x must be finite");
+                    if (!readFiniteFloat(*v, sx)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_x must be a finite float");
                     }
-                    sx = static_cast<float>(v->asNumber());
                 }
                 if (const JsonValue* v = bObj.find("sensitivity_y")) {
-                    if (!v->isNumber() || !isFiniteF64(v->asNumber())) {
-                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_y must be finite");
+                    if (!readFiniteFloat(*v, sy)) {
+                        return fail("ACTION_MAP_SCHEMA_ERROR: sensitivity_y must be a finite float");
                     }
-                    sy = static_cast<float>(v->asNumber());
+                }
+
+                bool invertY = (!isTrigger && kind == "axis2d");
+                if (const JsonValue* v = bObj.find("invert_y")) {
+                    if (!v->isBool()) return fail("ACTION_MAP_SCHEMA_ERROR: gamepad_stick invert_y must be boolean");
+                    invertY = v->asBool();
                 }
 
                 AeAxisBinding ax{};
                 ax.stickName      = canonStick;
                 ax.actionId       = actionId;
-                ax.sourceId       = sourceId;
-                ax.scale          = scale;
+                ax.sourceId       = stickSourceId;
+                ax.scale          = stickScale;
                 ax.deadzoneInner  = dIn;
                 ax.deadzoneOuter  = dOut;
                 ax.sensitivityX   = sx;
                 ax.sensitivityY   = sy;
                 ax.radialDeadzone = radial;
+                ax.invertY        = invertY;
                 candAxes.push_back(std::move(ax));
             } else {
                 return fail("ACTION_MAP_UNKNOWN_TOKEN: unknown binding device '" + dev + "'");
@@ -1366,7 +1579,9 @@ bool AeActionMap::loadFromJson(std::string_view jsonText,
         (void)releaseHeldActions(releaseTick, *ioNextCommandId, *outReleaseEvents);
     } else {
         activeActions_.clear();
+        activeSticks_.clear();
         heldButtons_.clear();
+        chordConsumedButtons_.clear();
     }
 
     buttons_       = std::move(candButtons);
@@ -1408,22 +1623,24 @@ bool AeActionMap::rebindButton(uint32_t actionId,
     if ((newModifiers & static_cast<uint16_t>(~kValidModMask)) != 0u) {
         return fail("ACTION_MAP_UNKNOWN_TOKEN: invalid modifier bitmask in rebindButton");
     }
+    if (hasRedundantModifiers(newModifiers)) {
+        return fail("ACTION_MAP_DUPLICATE_BINDING: redundant modifier bitmask in rebindButton");
+    }
 
-    size_t matchedIdx = buttons_.size();
+    std::vector<size_t> matchedIndices;
     for (size_t i = 0u; i < buttons_.size(); ++i) {
         if (buttons_[i].actionId == actionId && buttons_[i].axisGroupId == 0u) {
-            matchedIdx = i;
-            break;
+            matchedIndices.push_back(i);
         }
     }
-    if (matchedIdx == buttons_.size()) {
+    if (matchedIndices.empty()) {
         return fail("ACTION_MAP_UNKNOWN_ACTION: no digital button binding found for action_id " +
                     std::to_string(actionId));
     }
 
-    // Check for duplicate conflicting bindings against other actions.
+    // Check for duplicate conflicting bindings ONLY against other actions (never self-conflict).
     for (size_t i = 0u; i < buttons_.size(); ++i) {
-        if (i == matchedIdx) continue;
+        if (buttons_[i].actionId == actionId && buttons_[i].axisGroupId == 0u) continue;
         if (buttons_[i].buttonName == canonNew &&
             modifiersConflict(buttons_[i].requiredModifiers, newModifiers)) {
             return fail("ACTION_MAP_DUPLICATE_BINDING: '" + canonNew +
@@ -1435,14 +1652,19 @@ bool AeActionMap::rebindButton(uint32_t actionId,
     // Automatically synthesize deterministic releases for all currently held actions so nothing sticks.
     (void)releaseHeldActions(tick, ioNextCommandId, outReleaseEvents);
 
-    buttons_[matchedIdx].buttonName        = std::move(canonNew);
-    buttons_[matchedIdx].requiredModifiers = newModifiers;
+    const size_t keepIdx = matchedIndices.front();
+    buttons_[keepIdx].buttonName        = std::move(canonNew);
+    buttons_[keepIdx].requiredModifiers = newModifiers;
+    for (size_t k = matchedIndices.size(); k > 1u; --k) {
+        buttons_.erase(buttons_.begin() + static_cast<std::ptrdiff_t>(matchedIndices[k - 1u]));
+    }
     if (outError) outError->clear();
     return true;
 }
 
 std::string AeActionMap::toJson() const {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << "{\n";
     oss << "  \"schema\": \"ae.action_map.v1\",\n";
     oss << "  \"defaults\": {\n";
@@ -1455,47 +1677,65 @@ std::string AeActionMap::toJson() const {
     oss << "  },\n";
     oss << "  \"actions\": [\n";
 
-    // Build effective ordered action list (use actionMeta_ when populated, else synthesize from raw bindings).
+    // Build complete ordered action list: start from actionMeta_ and ALWAYS append synthesized
+    // metadata for any bindings added directly via bindButton/bindAxis/bindRelativeMouse.
     std::vector<ActionMeta> metas = actionMeta_;
-    if (metas.empty()) {
-        std::set<uint32_t> seen;
-        for (const auto& b : buttons_) {
-            if (!seen.insert(b.actionId).second) continue;
-            ActionMeta m{};
-            m.name           = "action_" + std::to_string(b.actionId);
-            m.kind           = (b.axisGroupId != 0u) ? "axis2d" : (b.emitOnRelease ? "digital" : "digital_edge");
-            m.actionId       = b.actionId;
-            m.sourceId       = b.sourceId;
-            m.scale          = (b.axisGroupId != 0u) ? std::max<int32_t>(1, b.axisScale) : 1000;
-            m.allowDuringIme = b.allowDuringIme;
-            m.emitOnRelease  = b.emitOnRelease;
+    std::set<uint32_t> seenIds;
+    std::set<std::string> usedNames;
+    for (const auto& m : metas) {
+        seenIds.insert(m.actionId);
+        usedNames.insert(m.name);
+    }
+    auto makeUniqueActionName = [&](uint32_t actionId) -> std::string {
+        std::string base = "action_" + std::to_string(actionId);
+        if (usedNames.insert(base).second) return base;
+        for (uint32_t suffix = 1u; ; ++suffix) {
+            std::string cand = base + "_" + std::to_string(suffix);
+            if (usedNames.insert(cand).second) return cand;
+        }
+    };
+    for (const auto& b : buttons_) {
+        if (!seenIds.insert(b.actionId).second) continue;
+        ActionMeta m{};
+        m.name           = makeUniqueActionName(b.actionId);
+        m.kind           = (b.axisGroupId != 0u) ? "axis2d" : (b.emitOnRelease ? "digital" : "digital_edge");
+        m.actionId       = b.actionId;
+        m.sourceId       = b.sourceId;
+        m.scale          = (b.axisGroupId != 0u) ? std::max<int32_t>(1, b.axisScale) : 1000;
+        m.allowDuringIme = b.allowDuringIme;
+        m.emitOnRelease  = b.emitOnRelease;
+        if (b.axisGroupId == 0u) {
             for (int i = 0; i < 4; ++i) {
                 m.pressValues[i]   = b.pressValues[i];
                 m.releaseValues[i] = b.releaseValues[i];
             }
-            metas.push_back(std::move(m));
         }
-        for (const auto& a : axes_) {
-            if (!seen.insert(a.actionId).second) continue;
-            ActionMeta m{};
-            m.name     = "action_" + std::to_string(a.actionId);
-            m.kind     = "axis2d";
-            m.actionId = a.actionId;
-            m.sourceId = a.sourceId;
-            m.scale    = a.scale;
-            metas.push_back(std::move(m));
-        }
-        for (const auto& r : relativeMouse_) {
-            if (!seen.insert(r.actionId).second) continue;
-            ActionMeta m{};
-            m.name     = "action_" + std::to_string(r.actionId);
-            m.kind     = "delta2d";
-            m.actionId = r.actionId;
-            m.sourceId = r.sourceId;
-            m.scale    = r.scale;
-            metas.push_back(std::move(m));
-        }
+        metas.push_back(std::move(m));
     }
+    for (const auto& a : axes_) {
+        if (!seenIds.insert(a.actionId).second) continue;
+        ActionMeta m{};
+        m.name     = makeUniqueActionName(a.actionId);
+        m.kind     = "axis2d";
+        m.actionId = a.actionId;
+        m.sourceId = a.sourceId;
+        m.scale    = std::max<int32_t>(1, a.scale);
+        metas.push_back(std::move(m));
+    }
+    for (const auto& r : relativeMouse_) {
+        if (!seenIds.insert(r.actionId).second) continue;
+        ActionMeta m{};
+        m.name     = makeUniqueActionName(r.actionId);
+        m.kind     = "delta2d";
+        m.actionId = r.actionId;
+        m.sourceId = r.sourceId;
+        m.scale    = std::max<int32_t>(1, r.scale);
+        metas.push_back(std::move(m));
+    }
+
+    auto sameInt4 = [](const int64_t (&a)[4], const int64_t (&b)[4]) noexcept -> bool {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+    };
 
     for (size_t mi = 0u; mi < metas.size(); ++mi) {
         const auto& m = metas[mi];
@@ -1519,32 +1759,54 @@ std::string AeActionMap::toJson() const {
 
         std::vector<std::string> bStrings;
 
-        // Collect keyboard_dpad groups belonging to this action
-        std::set<uint32_t> emittedGroups;
+        // Collect complete 4-way keyboard_dpad groups belonging to this action; serialize partial/tagged
+        // axis-group bindings individually so toJson() is always lossless and reloadable.
+        std::set<uint32_t> collapsedDpadGroups;
         for (const auto& b : buttons_) {
             if (b.actionId != m.actionId) continue;
-            if (b.axisGroupId != 0u) {
-                if (!emittedGroups.insert(b.axisGroupId).second) continue;
+            if (b.axisGroupId != 0u && collapsedDpadGroups.count(b.axisGroupId) != 0u) {
+                continue;
+            }
+            if (b.axisGroupId != 0u && m.kind == "axis2d") {
                 std::string kUp, kDown, kLeft, kRight;
-                bool normDiag = b.normalizeDiag;
+                size_t groupCount = 0u;
+                bool canCollapse = true;
                 for (const auto& o : buttons_) {
                     if (o.actionId != m.actionId || o.axisGroupId != b.axisGroupId) continue;
-                    if (o.pressValues[1] > 0)      kUp    = o.buttonName;
-                    else if (o.pressValues[1] < 0) kDown  = o.buttonName;
-                    else if (o.pressValues[0] < 0) kLeft  = o.buttonName;
-                    else if (o.pressValues[0] > 0) kRight = o.buttonName;
+                    ++groupCount;
+                    if (o.keyCodeTag != 0 || o.requiredModifiers != 0u || !o.emitOnRelease ||
+                        !o.suppressMousePos || o.sourceId != b.sourceId || o.axisScale != b.axisScale ||
+                        o.normalizeDiag != b.normalizeDiag || o.allowDuringIme != m.allowDuringIme ||
+                        isMouseButtonCanon(o.buttonName) || isGamepadButtonCanon(o.buttonName)) {
+                        canCollapse = false;
+                        break;
+                    }
+                    if (o.pressValues[0] == 0 && o.pressValues[1] == 1 && o.pressValues[2] == 0 && o.pressValues[3] == 0) kUp = o.buttonName;
+                    else if (o.pressValues[0] == 0 && o.pressValues[1] == -1 && o.pressValues[2] == 0 && o.pressValues[3] == 0) kDown = o.buttonName;
+                    else if (o.pressValues[0] == -1 && o.pressValues[1] == 0 && o.pressValues[2] == 0 && o.pressValues[3] == 0) kLeft = o.buttonName;
+                    else if (o.pressValues[0] == 1 && o.pressValues[1] == 0 && o.pressValues[2] == 0 && o.pressValues[3] == 0) kRight = o.buttonName;
+                    else { canCollapse = false; break; }
                 }
-                std::ostringstream bs;
-                bs << "        { \"device\": \"keyboard_dpad\", \"up\": " << escapeJsonString(kUp)
-                   << ", \"down\": " << escapeJsonString(kDown)
-                   << ", \"left\": " << escapeJsonString(kLeft)
-                   << ", \"right\": " << escapeJsonString(kRight)
-                   << ", \"normalize_diag\": " << (normDiag ? "true" : "false") << " }";
-                bStrings.push_back(bs.str());
-                continue;
+                if (canCollapse && groupCount == 4u &&
+                    !kUp.empty() && !kDown.empty() && !kLeft.empty() && !kRight.empty()) {
+                    collapsedDpadGroups.insert(b.axisGroupId);
+                    std::ostringstream bs;
+                    bs.imbue(std::locale::classic());
+                    bs << "        { \"device\": \"keyboard_dpad\", \"up\": " << escapeJsonString(kUp)
+                       << ", \"down\": " << escapeJsonString(kDown)
+                       << ", \"left\": " << escapeJsonString(kLeft)
+                       << ", \"right\": " << escapeJsonString(kRight)
+                       << ", \"normalize_diag\": " << (b.normalizeDiag ? "true" : "false");
+                    if (b.sourceId != m.sourceId) bs << ", \"source_id\": " << b.sourceId;
+                    if (b.axisScale != m.scale)   bs << ", \"scale\": " << b.axisScale;
+                    bs << " }";
+                    bStrings.push_back(bs.str());
+                    continue;
+                }
             }
 
             std::ostringstream bs;
+            bs.imbue(std::locale::classic());
             if (isMouseButtonCanon(b.buttonName)) {
                 bs << "        { \"device\": \"mouse_button\", \"button\": " << escapeJsonString(b.buttonName);
             } else if (isGamepadButtonCanon(b.buttonName)) {
@@ -1562,6 +1824,36 @@ std::string AeActionMap::toJson() const {
                 }
                 bs << "]";
             }
+            if (b.sourceId != m.sourceId) {
+                bs << ", \"source_id\": " << b.sourceId;
+            }
+            if (b.axisGroupId != 0u) {
+                bs << ", \"axis_group_id\": " << b.axisGroupId
+                   << ", \"axis_scale\": " << std::max<int32_t>(1, b.axisScale)
+                   << ", \"normalize_diag\": " << (b.normalizeDiag ? "true" : "false");
+            }
+            if (b.keyCodeTag != 0) {
+                bs << ", \"key_code_tag\": " << b.keyCodeTag;
+            }
+            if (b.axisGroupId != 0u || !sameInt4(b.pressValues, m.pressValues)) {
+                bs << ", \"press_values\": ["
+                   << b.pressValues[0] << ", " << b.pressValues[1] << ", "
+                   << b.pressValues[2] << ", " << b.pressValues[3] << "]";
+            }
+            if (!sameInt4(b.releaseValues, m.releaseValues)) {
+                bs << ", \"release_values\": ["
+                   << b.releaseValues[0] << ", " << b.releaseValues[1] << ", "
+                   << b.releaseValues[2] << ", " << b.releaseValues[3] << "]";
+            }
+            if (b.emitOnRelease != m.emitOnRelease) {
+                bs << ", \"emit_on_release\": " << (b.emitOnRelease ? "true" : "false");
+            }
+            if (b.allowDuringIme != m.allowDuringIme) {
+                bs << ", \"allow_during_ime\": " << (b.allowDuringIme ? "true" : "false");
+            }
+            if (!b.suppressMousePos) {
+                bs << ", \"suppress_mouse_pos\": false";
+            }
             bs << " }";
             bStrings.push_back(bs.str());
         }
@@ -1569,18 +1861,24 @@ std::string AeActionMap::toJson() const {
         for (const auto& a : axes_) {
             if (a.actionId != m.actionId) continue;
             std::ostringstream bs;
+            bs.imbue(std::locale::classic());
             bs << "        { \"device\": \"gamepad_stick\", \"stick\": " << escapeJsonString(a.stickName)
                << ", \"deadzone_mode\": \"" << (a.radialDeadzone ? "scaled_radial" : "axial") << "\""
                << ", \"deadzone_inner\": " << formatFloatJson(a.deadzoneInner)
                << ", \"deadzone_outer\": " << formatFloatJson(a.deadzoneOuter)
                << ", \"sensitivity_x\": " << formatFloatJson(a.sensitivityX)
-               << ", \"sensitivity_y\": " << formatFloatJson(a.sensitivityY) << " }";
+               << ", \"sensitivity_y\": " << formatFloatJson(a.sensitivityY)
+               << ", \"invert_y\": " << (a.invertY ? "true" : "false");
+            if (a.sourceId != m.sourceId) bs << ", \"source_id\": " << a.sourceId;
+            if (a.scale != m.scale)       bs << ", \"scale\": " << a.scale;
+            bs << " }";
             bStrings.push_back(bs.str());
         }
 
         for (const auto& r : relativeMouse_) {
             if (r.actionId != m.actionId) continue;
             std::ostringstream bs;
+            bs.imbue(std::locale::classic());
             bs << "        { \"device\": \"mouse_relative\", \"axes\": [";
             bool firstAxis = true;
             if (r.enableX) { bs << "\"mouse_dx\""; firstAxis = false; }
@@ -1589,7 +1887,10 @@ std::string AeActionMap::toJson() const {
                << ", \"sensitivity_x\": " << formatFloatJson(r.sensitivityX)
                << ", \"sensitivity_y\": " << formatFloatJson(r.sensitivityY)
                << ", \"invert_y\": " << (r.invertY ? "true" : "false")
-               << ", \"clamp_abs\": " << formatFloatJson(r.clampAbs) << " }";
+               << ", \"clamp_abs\": " << formatFloatJson(r.clampAbs);
+            if (r.sourceId != m.sourceId) bs << ", \"source_id\": " << r.sourceId;
+            if (r.scale != m.scale)       bs << ", \"scale\": " << r.scale;
+            bs << " }";
             bStrings.push_back(bs.str());
         }
 
@@ -1629,9 +1930,78 @@ uint32_t AeActionMap::translate(const Happen& h,
 
     if (h.kind == Happen::Blur) {
         heldButtons_.clear();
+        chordConsumedButtons_.clear();
+        activeActions_.clear();
+        activeSticks_.clear();
         finishReport(ActionTranslateDisposition::IgnoredEventKind, 0u, 0u, false);
         return 0u;
     }
+
+    auto isChordConsumed = [&](const std::string& btn) -> bool {
+        return std::any_of(chordConsumedButtons_.begin(), chordConsumedButtons_.end(),
+                           [&](const ChordConsumedKey& ck) { return ck.buttonName == btn; });
+    };
+
+    auto isButtonHeldForAxis = [&](const std::string& btn) -> bool {
+        if (isChordConsumed(btn)) return false;
+        return std::find(heldButtons_.begin(), heldButtons_.end(), btn) != heldButtons_.end();
+    };
+
+    auto computeDeclarativeAxis2d = [&](uint32_t sourceId, uint32_t actionId,
+                                        int32_t scale, bool normalizeDiag,
+                                        int64_t& outVx, int64_t& outVy) {
+        int64_t sumX = 0;
+        int64_t sumY = 0;
+        for (const auto& other : buttons_) {
+            if (other.axisGroupId == 0u || !other.suppressMousePos) continue;
+            if (other.sourceId != sourceId || other.actionId != actionId) continue;
+            if (isButtonHeldForAxis(other.buttonName)) {
+                sumX += other.pressValues[0];
+                sumY += other.pressValues[1];
+            }
+        }
+        const int64_t cx = std::clamp<int64_t>(sumX, -1, 1);
+        const int64_t cy = std::clamp<int64_t>(sumY, -1, 1);
+        int64_t dpadVx = 0;
+        int64_t dpadVy = 0;
+        if (cx != 0 || cy != 0) {
+            if (scale == 1 && !normalizeDiag) {
+                dpadVx = cx;
+                dpadVy = cy;
+            } else {
+                float fx = static_cast<float>(cx);
+                float fy = static_cast<float>(cy);
+                if (normalizeDiag && cx != 0 && cy != 0) {
+                    const float invDiag = 1.0f / ae::core::det_sqrt(2.0f);
+                    fx *= invDiag;
+                    fy *= invDiag;
+                }
+                dpadVx = detRoundScaled(fx, scale);
+                dpadVy = detRoundScaled(fy, scale);
+            }
+        }
+
+        int64_t stickVx = 0;
+        int64_t stickVy = 0;
+        for (const auto& st : activeSticks_) {
+            if (st.sourceId == sourceId && st.actionId == actionId) {
+                stickVx += st.vx;
+                stickVy += st.vy;
+            }
+        }
+
+        if (dpadVx == 0 && dpadVy == 0) {
+            outVx = stickVx;
+            outVy = stickVy;
+        } else if (stickVx == 0 && stickVy == 0) {
+            outVx = dpadVx;
+            outVy = dpadVy;
+        } else {
+            const int64_t lim = static_cast<int64_t>(std::max<int32_t>(1, scale));
+            outVx = std::clamp<int64_t>(dpadVx + stickVx, -lim, lim);
+            outVy = std::clamp<int64_t>(dpadVy + stickVy, -lim, lim);
+        }
+    };
 
     const bool isInputKind = (h.kind == Happen::Button || h.kind == Happen::Stick ||
                               h.kind == Happen::Point || h.kind == Happen::Wheel ||
@@ -1683,6 +2053,12 @@ uint32_t AeActionMap::translate(const Happen& h,
         };
 
         if (h.down) {
+            // Clear any stale chord-consumption marker for this physical key on a fresh press.
+            chordConsumedButtons_.erase(
+                std::remove_if(chordConsumedButtons_.begin(), chordConsumedButtons_.end(),
+                               [&](const ChordConsumedKey& ck) { return ck.buttonName == canonName; }),
+                chordConsumedButtons_.end());
+
             // Find highest matching chord specificity for canonName.
             uint32_t bestSpec = 0u;
             bool anyMatched   = false;
@@ -1699,6 +2075,7 @@ uint32_t AeActionMap::translate(const Happen& h,
             }
 
             if (anyMatched) {
+                bool recordedChordConsume = false;
                 for (size_t idx = 0u; idx < buttons_.size(); ++idx) {
                     const auto& b = buttons_[idx];
                     if (b.buttonName != canonName) continue;
@@ -1706,6 +2083,12 @@ uint32_t AeActionMap::translate(const Happen& h,
                         continue;
                     }
                     if (modifierSpecificity(b.requiredModifiers) != bestSpec) continue;
+
+                    if (bestSpec > 0u && !recordedChordConsume) {
+                        chordConsumedButtons_.push_back(
+                            ChordConsumedKey{canonName, b.actionId, b.allowDuringIme, b.emitOnRelease});
+                        recordedChordConsume = true;
+                    }
 
                     // IME collision guard: block game shortcut presses while IME text input is active.
                     if (h.imeActive && !b.allowDuringIme) {
@@ -1728,31 +2111,35 @@ uint32_t AeActionMap::translate(const Happen& h,
                     for (int i = 0; i < 4; ++i) ev.v[i] = b.pressValues[i];
 
                     if (b.axisGroupId != 0u) {
-                        int64_t sumX = 0;
-                        int64_t sumY = 0;
-                        for (const auto& other : buttons_) {
-                            if (other.axisGroupId != b.axisGroupId) continue;
-                            if (std::find(heldButtons_.begin(), heldButtons_.end(), other.buttonName) !=
-                                heldButtons_.end()) {
-                                sumX += other.pressValues[0];
-                                sumY += other.pressValues[1];
-                            }
-                        }
-                        const int64_t cx = std::clamp<int64_t>(sumX, -1, 1);
-                        const int64_t cy = std::clamp<int64_t>(sumY, -1, 1);
-                        if (b.axisScale == 1 && !b.normalizeDiag) {
-                            ev.v[0] = cx;
-                            ev.v[1] = cy;
+                        if (isDeclarativeAxis) {
+                            computeDeclarativeAxis2d(b.sourceId, b.actionId, b.axisScale, b.normalizeDiag,
+                                                     ev.v[0], ev.v[1]);
                         } else {
-                            float fx = static_cast<float>(cx);
-                            float fy = static_cast<float>(cy);
-                            if (b.normalizeDiag && cx != 0 && cy != 0) {
-                                const float invDiag = 1.0f / ae::core::det_sqrt(2.0f);
-                                fx *= invDiag;
-                                fy *= invDiag;
+                            int64_t sumX = 0;
+                            int64_t sumY = 0;
+                            for (const auto& other : buttons_) {
+                                if (other.axisGroupId != b.axisGroupId) continue;
+                                if (isButtonHeldForAxis(other.buttonName)) {
+                                    sumX += other.pressValues[0];
+                                    sumY += other.pressValues[1];
+                                }
                             }
-                            ev.v[0] = detRoundScaled(fx, b.axisScale);
-                            ev.v[1] = detRoundScaled(fy, b.axisScale);
+                            const int64_t cx = std::clamp<int64_t>(sumX, -1, 1);
+                            const int64_t cy = std::clamp<int64_t>(sumY, -1, 1);
+                            if (b.axisScale == 1 && !b.normalizeDiag) {
+                                ev.v[0] = cx;
+                                ev.v[1] = cy;
+                            } else {
+                                float fx = static_cast<float>(cx);
+                                float fy = static_cast<float>(cy);
+                                if (b.normalizeDiag && cx != 0 && cy != 0) {
+                                    const float invDiag = 1.0f / ae::core::det_sqrt(2.0f);
+                                    fx *= invDiag;
+                                    fy *= invDiag;
+                                }
+                                ev.v[0] = detRoundScaled(fx, b.axisScale);
+                                ev.v[1] = detRoundScaled(fy, b.axisScale);
+                            }
                         }
                     }
 
@@ -1770,14 +2157,12 @@ uint32_t AeActionMap::translate(const Happen& h,
                     outEvents.push_back(ev);
                     recordEmittedMeta(b, ev.command_id);
 
-                    // Track held action for automatic release synthesis on rebind / resume / chord release.
+                    // Track EVERY held button binding individually by bindingIndex so distinct actions
+                    // sharing an axisGroupId (or multiple bindings for one action) never collide.
                     if (b.emitOnRelease || b.axisGroupId != 0u) {
                         auto it = std::find_if(activeActions_.begin(), activeActions_.end(),
                                                [&](const HeldActionState& st) {
-                                                   if (b.axisGroupId != 0u) {
-                                                       return st.isAxisGroup && st.axisGroupId == b.axisGroupId;
-                                                   }
-                                                   return !st.isAxisGroup && st.bindingIndex == idx;
+                                                   return !st.isStick && st.bindingIndex == idx;
                                                });
                         if (it == activeActions_.end()) {
                             HeldActionState st{};
@@ -1788,6 +2173,7 @@ uint32_t AeActionMap::translate(const Happen& h,
                             st.keyCodeTag      = b.keyCodeTag;
                             st.isAxisGroup     = (b.axisGroupId != 0u);
                             st.declarativeAxis = isDeclarativeAxis;
+                            st.isStick         = false;
                             st.bindingIndex    = idx;
                             activeActions_.push_back(st);
                         }
@@ -1796,10 +2182,23 @@ uint32_t AeActionMap::translate(const Happen& h,
             }
         } else {
             // Release path:
+            // Check & clear whether this physical key's press was consumed by a higher-specificity chord.
+            bool wasChordConsumed = false;
+            ChordConsumedKey consumedInfo{};
+            for (auto it = chordConsumedButtons_.begin(); it != chordConsumedButtons_.end(); ) {
+                if (it->buttonName == canonName) {
+                    wasChordConsumed = true;
+                    consumedInfo     = *it;
+                    it = chordConsumedButtons_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
             // 1. Release any active chord whose main key was released OR whose required modifier was released.
             std::vector<size_t> releasedChordIndices;
             for (auto it = activeActions_.begin(); it != activeActions_.end(); ) {
-                if (!it->isAxisGroup && it->bindingIndex < buttons_.size()) {
+                if (!it->isStick && !it->isAxisGroup && it->bindingIndex < buttons_.size()) {
                     const auto& b = buttons_[it->bindingIndex];
                     if (b.requiredModifiers != 0u &&
                         (b.buttonName == canonName || !modifiersSatisfied(b.requiredModifiers, modsAfter))) {
@@ -1821,6 +2220,24 @@ uint32_t AeActionMap::translate(const Happen& h,
                     }
                     continue;
                 }
+                if (b.suppressMousePos && b.keyCodeTag == 0) {
+                    const bool otherBindingStillHeld = std::any_of(
+                        activeActions_.begin(), activeActions_.end(),
+                        [&](const HeldActionState& st) {
+                            return !st.isStick && st.axisGroupId == 0u &&
+                                   st.sourceId == b.sourceId && st.actionId == b.actionId &&
+                                   st.keyCodeTag == 0;
+                        });
+                    if (otherBindingStillHeld) {
+                        filteredRelease = true;
+                        if (!hasRejected) {
+                            hasRejected      = true;
+                            rejectedAction   = b.actionId;
+                            rejectedAllowIme = b.allowDuringIme;
+                        }
+                        continue;
+                    }
+                }
                 AeInputEventV3 ev{};
                 ev.tick       = tick;
                 ev.source     = b.sourceId;
@@ -1836,51 +2253,30 @@ uint32_t AeActionMap::translate(const Happen& h,
                 outEvents.push_back(ev);
                 recordEmittedMeta(b, ev.command_id);
             }
+            if (wasChordConsumed && !consumedInfo.emitOnRelease) {
+                filteredRelease = true;
+                if (!hasRejected) {
+                    hasRejected      = true;
+                    rejectedAction   = consumedInfo.actionId;
+                    rejectedAllowIme = consumedInfo.allowDuringIme;
+                }
+            }
 
             // 2. Release regular (non-chord) bindings matching canonName.
             for (size_t idx = 0u; idx < buttons_.size(); ++idx) {
                 const auto& b = buttons_[idx];
                 if (b.buttonName != canonName) continue;
                 if (b.requiredModifiers != 0u) continue; // Handled by active chord release above
+                if (wasChordConsumed) continue;          // Press was won by a chord; never leak non-chord release
 
-                // Update activeActions_
-                bool wasActive = false;
-                if (b.axisGroupId != 0u) {
-                    auto prevCount = activeActions_.size();
-                    bool anyStillHeld = false;
-                    for (const auto& other : buttons_) {
-                        if (other.axisGroupId != b.axisGroupId) continue;
-                        if (std::find(heldButtons_.begin(), heldButtons_.end(), other.buttonName) !=
-                            heldButtons_.end()) {
-                            anyStillHeld = true;
-                            break;
-                        }
-                    }
-                    if (!anyStillHeld) {
-                        activeActions_.erase(
-                            std::remove_if(activeActions_.begin(), activeActions_.end(),
-                                           [&](const HeldActionState& st) {
-                                               return st.isAxisGroup && st.axisGroupId == b.axisGroupId;
-                                           }),
-                            activeActions_.end());
-                    }
-                    wasActive = anyStillHeld || (activeActions_.size() != prevCount);
-                } else {
-                    auto prevCount = activeActions_.size();
-                    activeActions_.erase(
-                        std::remove_if(activeActions_.begin(), activeActions_.end(),
-                                       [&](const HeldActionState& st) {
-                                           return !st.isAxisGroup && st.bindingIndex == idx;
-                                       }),
-                        activeActions_.end());
-                    wasActive = (activeActions_.size() != prevCount);
-                }
-
-                // For declarative digital bindings, do not emit ghost releases if the key press was
-                // consumed by a higher-specificity modifier chord (so this binding was never active).
-                if (b.suppressMousePos && b.axisGroupId == 0u && !wasActive) {
-                    continue;
-                }
+                const size_t prevCount = activeActions_.size();
+                activeActions_.erase(
+                    std::remove_if(activeActions_.begin(), activeActions_.end(),
+                                   [&](const HeldActionState& st) {
+                                       return !st.isStick && st.bindingIndex == idx;
+                                   }),
+                    activeActions_.end());
+                const bool wasActive = (activeActions_.size() != prevCount);
 
                 if (!b.emitOnRelease) {
                     filteredRelease = true;
@@ -1890,6 +2286,32 @@ uint32_t AeActionMap::translate(const Happen& h,
                         rejectedAllowIme = b.allowDuringIme;
                     }
                     continue;
+                }
+
+                // For declarative bindings, suppress ghost releases if the press was blocked/blurred/rebound.
+                if (b.suppressMousePos && !wasActive) {
+                    continue;
+                }
+
+                // For multi-binding digital actions (e.g. Space + PadSouth on the same (sourceId, actionId)),
+                // emit logical release only when the LAST held binding for that action releases.
+                if (b.suppressMousePos && b.axisGroupId == 0u && b.keyCodeTag == 0) {
+                    const bool otherBindingStillHeld = std::any_of(
+                        activeActions_.begin(), activeActions_.end(),
+                        [&](const HeldActionState& st) {
+                            return !st.isStick && st.axisGroupId == 0u &&
+                                   st.sourceId == b.sourceId && st.actionId == b.actionId &&
+                                   st.keyCodeTag == 0;
+                        });
+                    if (otherBindingStillHeld) {
+                        filteredRelease = true;
+                        if (!hasRejected) {
+                            hasRejected      = true;
+                            rejectedAction   = b.actionId;
+                            rejectedAllowIme = b.allowDuringIme;
+                        }
+                        continue;
+                    }
                 }
 
                 AeInputEventV3 ev{};
@@ -1902,31 +2324,35 @@ uint32_t AeActionMap::translate(const Happen& h,
                 for (int i = 0; i < 4; ++i) ev.v[i] = b.releaseValues[i];
 
                 if (b.axisGroupId != 0u) {
-                    int64_t sumX = 0;
-                    int64_t sumY = 0;
-                    for (const auto& other : buttons_) {
-                        if (other.axisGroupId != b.axisGroupId) continue;
-                        if (std::find(heldButtons_.begin(), heldButtons_.end(), other.buttonName) !=
-                            heldButtons_.end()) {
-                            sumX += other.pressValues[0];
-                            sumY += other.pressValues[1];
-                        }
-                    }
-                    const int64_t cx = std::clamp<int64_t>(sumX, -1, 1);
-                    const int64_t cy = std::clamp<int64_t>(sumY, -1, 1);
-                    if (b.axisScale == 1 && !b.normalizeDiag) {
-                        ev.v[0] = cx;
-                        ev.v[1] = cy;
+                    if (isDeclarativeAxis) {
+                        computeDeclarativeAxis2d(b.sourceId, b.actionId, b.axisScale, b.normalizeDiag,
+                                                 ev.v[0], ev.v[1]);
                     } else {
-                        float fx = static_cast<float>(cx);
-                        float fy = static_cast<float>(cy);
-                        if (b.normalizeDiag && cx != 0 && cy != 0) {
-                            const float invDiag = 1.0f / ae::core::det_sqrt(2.0f);
-                            fx *= invDiag;
-                            fy *= invDiag;
+                        int64_t sumX = 0;
+                        int64_t sumY = 0;
+                        for (const auto& other : buttons_) {
+                            if (other.axisGroupId != b.axisGroupId) continue;
+                            if (isButtonHeldForAxis(other.buttonName)) {
+                                sumX += other.pressValues[0];
+                                sumY += other.pressValues[1];
+                            }
                         }
-                        ev.v[0] = detRoundScaled(fx, b.axisScale);
-                        ev.v[1] = detRoundScaled(fy, b.axisScale);
+                        const int64_t cx = std::clamp<int64_t>(sumX, -1, 1);
+                        const int64_t cy = std::clamp<int64_t>(sumY, -1, 1);
+                        if (b.axisScale == 1 && !b.normalizeDiag) {
+                            ev.v[0] = cx;
+                            ev.v[1] = cy;
+                        } else {
+                            float fx = static_cast<float>(cx);
+                            float fy = static_cast<float>(cy);
+                            if (b.normalizeDiag && cx != 0 && cy != 0) {
+                                const float invDiag = 1.0f / ae::core::det_sqrt(2.0f);
+                                fx *= invDiag;
+                                fy *= invDiag;
+                            }
+                            ev.v[0] = detRoundScaled(fx, b.axisScale);
+                            ev.v[1] = detRoundScaled(fy, b.axisScale);
+                        }
                     }
                 }
 
@@ -1961,10 +2387,12 @@ uint32_t AeActionMap::translate(const Happen& h,
     if (h.kind == Happen::Stick) {
         uint32_t matchedAct = 0u;
         uint32_t firstCmd   = 0u;
-        for (const auto& a : axes_) {
+        for (size_t ai = 0u; ai < axes_.size(); ++ai) {
+            const auto& a = axes_[ai];
             if (a.stickName != h.name) continue;
             float ax = h.x;
-            float ay = h.y;
+            float ay = a.invertY ? -h.y : h.y;
+            if (ay == 0.0f) ay = 0.0f;
             if (a.radialDeadzone) {
                 applyScaledRadialDeadzone(ax, ay, a.deadzoneInner, a.deadzoneOuter, ax, ay);
             } else if (a.deadzoneInner > 0.0f || a.deadzoneOuter < 1.0f) {
@@ -1973,6 +2401,65 @@ uint32_t AeActionMap::translate(const Happen& h,
             }
             ax *= a.sensitivityX;
             ay *= a.sensitivityY;
+
+            const int64_t stickVx = detRoundScaled(ax, a.scale);
+            const int64_t stickVy = detRoundScaled(ay, a.scale);
+
+            // Track live non-zero stick state so rebind/releaseHeldActions emits a neutral (0,0) event
+            // and resting stick jitter inside deadzone never cancels a held d-pad binding.
+            if (stickVx != 0 || stickVy != 0) {
+                auto sit = std::find_if(activeSticks_.begin(), activeSticks_.end(),
+                                        [&](const ActiveStickState& s) { return s.axisIndex == ai; });
+                if (sit == activeSticks_.end()) {
+                    activeSticks_.push_back(ActiveStickState{ai, a.actionId, a.sourceId, a.scale, stickVx, stickVy});
+                } else {
+                    sit->vx = stickVx;
+                    sit->vy = stickVy;
+                }
+                auto ait = std::find_if(activeActions_.begin(), activeActions_.end(),
+                                        [&](const HeldActionState& st) {
+                                            return st.isStick && st.bindingIndex == ai;
+                                        });
+                if (ait == activeActions_.end()) {
+                    HeldActionState st{};
+                    st.actionId        = a.actionId;
+                    st.sourceId        = a.sourceId;
+                    st.axisGroupId     = 0u;
+                    st.keyCodeTag      = 0;
+                    st.isAxisGroup     = false;
+                    st.declarativeAxis = true;
+                    st.isStick         = true;
+                    st.bindingIndex    = ai;
+                    activeActions_.push_back(st);
+                }
+            } else {
+                activeSticks_.erase(
+                    std::remove_if(activeSticks_.begin(), activeSticks_.end(),
+                                   [&](const ActiveStickState& s) { return s.axisIndex == ai; }),
+                    activeSticks_.end());
+                activeActions_.erase(
+                    std::remove_if(activeActions_.begin(), activeActions_.end(),
+                                   [&](const HeldActionState& st) {
+                                       return st.isStick && st.bindingIndex == ai;
+                                   }),
+                    activeActions_.end());
+            }
+
+            int64_t outVx = stickVx;
+            int64_t outVy = stickVy;
+            bool hasDeclarativeDpad = false;
+            bool dpadNormDiag       = true;
+            for (const auto& b : buttons_) {
+                if (b.axisGroupId != 0u && b.suppressMousePos &&
+                    b.sourceId == a.sourceId && b.actionId == a.actionId) {
+                    hasDeclarativeDpad = true;
+                    dpadNormDiag       = b.normalizeDiag;
+                    break;
+                }
+            }
+            if (hasDeclarativeDpad) {
+                computeDeclarativeAxis2d(a.sourceId, a.actionId, a.scale, dpadNormDiag, outVx, outVy);
+            }
 
             AeInputEventV3 ev{};
             ev.tick       = tick;
@@ -1984,8 +2471,8 @@ uint32_t AeActionMap::translate(const Happen& h,
             }
             ev.action     = a.actionId;
             ev.flags      = 2u; // Analog axis update
-            ev.v[0]       = detRoundScaled(ax, a.scale);
-            ev.v[1]       = detRoundScaled(ay, a.scale);
+            ev.v[0]       = outVx;
+            ev.v[1]       = outVy;
             ev.v[2]       = 0;
             ev.v[3]       = 0;
             outEvents.push_back(ev);

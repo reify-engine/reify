@@ -16,6 +16,7 @@
 #include "ae/ui/frame_bridge.hpp"
 
 #include <chrono>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1094,6 +1095,408 @@ int main(int argc, char** argv) {
             EXPECT(win.setRelativeMouseRequested(false));
             EXPECT(win.relativeMouseState() == RelativeMouseState::Unlocked);
             EXPECT(!win.relativeMouseMode() && !win.relativeMouseRequested());
+
+            // Regression: repeated setRelativeMouseRequested(true, true) while already Locked must NOT drop motion
+            EXPECT(win.setRelativeMouseRequested(true, true));
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 123.0f, -45.0f)); // initial warp flushed
+            while (win.next(h)) {}
+            EXPECT(win.setRelativeMouseRequested(true, true)); // idempotent when already Locked
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 15.0f, -7.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(drained.size() == 1u && drained[0].relX == 15.0f && drained[0].relY == -7.0f);
+
+            // Regression: click re-lock honors stored flushWarpSpikeOnLock=false option
+            EXPECT(win.setRelativeMouseRequested(false));
+            EXPECT(win.setRelativeMouseRequested(true, /*flushWarpSpikeOnLock=*/false));
+            EXPECT(win.injectKey("Escape", true));
+            EXPECT(win.injectKey("Escape", false));
+            while (win.next(h)) {}
+            EXPECT(win.relativeMouseState() == RelativeMouseState::PausedByEscape);
+            EXPECT(win.injectMouseButton("MouseLeft", true, 400.0f, 300.0f));
+            EXPECT(win.injectMouseButton("MouseLeft", false, 400.0f, 300.0f));
+            EXPECT(win.injectMouseMotion(400.0f, 300.0f, 12.0f, -8.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Locked);
+            EXPECT(drained.size() == 1u && drained[0].kind == Happen::Point &&
+                   drained[0].relX == 12.0f && drained[0].relY == -8.0f);
+
+            // Regression: setRelativeMouseRequested(false) while re-lock click is held must still swallow mouse-up
+            EXPECT(win.injectKey("Escape", true));
+            EXPECT(win.injectKey("Escape", false));
+            while (win.next(h)) {}
+            EXPECT(win.relativeMouseState() == RelativeMouseState::PausedByEscape);
+            EXPECT(win.injectMouseButton("MouseLeft", true, 400.0f, 300.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(drained.empty() && win.relativeMouseState() == RelativeMouseState::Locked);
+            EXPECT(win.setRelativeMouseRequested(false));
+            EXPECT(win.relativeMouseState() == RelativeMouseState::Unlocked);
+            EXPECT(win.injectMouseButton("MouseLeft", false, 400.0f, 300.0f));
+            drained.clear();
+            while (win.next(h)) drained.push_back(h);
+            EXPECT(drained.empty()); // orphan mouse-up swallowed cleanly!
+        }
+
+        // 6E. ActionMap edge-case regressions (Y-sign, rebind all bindings, multi-binding digital/axis2d,
+        //     shared axis group, chord-consumed dpad, blur stale chord, overlapping chord ties, digital_edge,
+        //     UTF-16 surrogate pairs, control escaping, float range/precision, fractional IDs, lossless toJson,
+        //     and short deadzone span)
+        {
+            auto sendBtn = [](AeActionMap& m, const char* name, bool down, uint64_t tick,
+                              uint32_t& cmd, std::vector<AeInputEventV3>& evs, std::vector<uint8_t>& pl,
+                              ActionTranslateReport* rep = nullptr) -> uint32_t {
+                Happen h{};
+                h.kind = Happen::Button;
+                h.name = name;
+                h.down = down;
+                return m.translate(h, tick, cmd, evs, pl, rep);
+            };
+
+            // (1) Gamepad stick Y-sign aligned with keyboard_dpad (SDL3 up = -1.0f -> +1000 matching W)
+            {
+                AeActionMap m;
+                EXPECT(m.loadFromJson(kMapJsonA, &err));
+                std::vector<AeInputEventV3> evK, evS;
+                std::vector<uint8_t> pl;
+                uint32_t c1 = 1u, c2 = 1u;
+                sendBtn(m, "W", true, 1u, c1, evK, pl);
+                sendBtn(m, "W", false, 2u, c1, evK, pl);
+
+                Happen stUp{};
+                stUp.kind = Happen::Stick; stUp.name = "PadLeft"; stUp.x = 0.0f; stUp.y = -1.0f;
+                EXPECT(m.translate(stUp, 1u, c2, evS, pl) == 1u);
+                EXPECT(evS[0].v[0] == 0 && evS[0].v[1] == 1000);
+                EXPECT(std::memcmp(&evK[0], &evS[0], sizeof(AeInputEventV3)) == 0);
+
+                // Stick held -> rebindFromJson synthesizes neutral (0, 0) release event
+                EXPECT(m.heldActionIds().size() == 1u && m.heldActionIds()[0] == 1u);
+                std::vector<AeInputEventV3> stickRel;
+                EXPECT(m.rebindFromJson(kMapJsonB, 2u, c2, stickRel, &err));
+                EXPECT(stickRel.size() == 1u && stickRel[0].action == 1u &&
+                       stickRel[0].flags == 2u && stickRel[0].v[0] == 0 && stickRel[0].v[1] == 0);
+                EXPECT(m.heldActionIds().empty());
+            }
+
+            // (2) rebindButton replaces ALL digital bindings for actionId and never self-conflicts
+            {
+                AeActionMap m;
+                EXPECT(m.loadFromJson(kMapJsonA, &err)); // action 7 bound to Space + PadSouth
+                std::vector<AeInputEventV3> rel, evs;
+                std::vector<uint8_t> pl;
+                uint32_t cmd = 1u;
+                EXPECT(m.rebindButton(7u, "PadSouth", 1u, cmd, rel, &err)); // no self-conflict!
+                EXPECT(sendBtn(m, "Space", true, 2u, cmd, evs, pl) == 0u);
+                EXPECT(sendBtn(m, "PadSouth", true, 3u, cmd, evs, pl) == 1u && evs.back().action == 7u);
+
+                EXPECT(m.loadFromJson(kMapJsonA, &err));
+                EXPECT(m.rebindButton(7u, "K", 4u, cmd, rel, &err));
+                EXPECT(sendBtn(m, "Space", true, 5u, cmd, evs, pl) == 0u);
+                EXPECT(sendBtn(m, "PadSouth", true, 6u, cmd, evs, pl) == 0u);
+                EXPECT(sendBtn(m, "K", true, 7u, cmd, evs, pl) == 1u && evs.back().action == 7u);
+            }
+
+            // (3) Shared axisGroupId with distinct actions & multi-binding digital early-release guard
+            {
+                AeActionMap legacy;
+                legacy.bindButton({"A", 1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 1u, 'A'});
+                legacy.bindButton({"D", 2u, 0u, {1, 0, 0, 0},  {0, 0, 0, 0}, true, false, 1u, 'D'});
+                std::vector<AeInputEventV3> evs, rel;
+                std::vector<uint8_t> pl;
+                uint32_t cmd = 1u;
+                sendBtn(legacy, "A", true, 1u, cmd, evs, pl);
+                sendBtn(legacy, "D", true, 2u, cmd, evs, pl);
+                auto heldBoth = legacy.heldActionIds();
+                EXPECT(heldBoth.size() == 2u && heldBoth[0] == 1u && heldBoth[1] == 2u);
+                sendBtn(legacy, "A", false, 3u, cmd, evs, pl);
+                auto heldAfterA = legacy.heldActionIds();
+                EXPECT(heldAfterA.size() == 1u && heldAfterA[0] == 2u);
+                EXPECT(legacy.releaseHeldActions(4u, cmd, rel) == 1u);
+                EXPECT(rel[0].action == 2u && rel[0].v[2] == 'D');
+
+                // Multi-binding digital action 7 (Space + PadSouth): release only on LAST binding up
+                AeActionMap m;
+                EXPECT(m.loadFromJson(kMapJsonA, &err));
+                evs.clear();
+                ActionTranslateReport rep{};
+                EXPECT(sendBtn(m, "Space", true, 1u, cmd, evs, pl) == 1u);
+                EXPECT(sendBtn(m, "PadSouth", true, 2u, cmd, evs, pl) == 1u);
+                EXPECT(sendBtn(m, "Space", false, 3u, cmd, evs, pl, &rep) == 0u);
+                EXPECT(rep.disposition == ActionTranslateDisposition::ReleaseFiltered);
+                EXPECT(m.heldActionIds().size() == 1u && m.heldActionIds()[0] == 7u);
+                EXPECT(sendBtn(m, "PadSouth", false, 4u, cmd, evs, pl, &rep) == 1u);
+                EXPECT(evs.back().action == 7u && evs.back().flags == 0u);
+                EXPECT(m.heldActionIds().empty());
+            }
+
+            // (4) Multi-binding axis2d (WASD + Arrows + PadLeft) never cancels held bindings
+            {
+                const std::string kMultiAxis = R"JSON({
+                    "schema": "ae.action_map.v1",
+                    "actions": [
+                        {
+                            "name": "move",
+                            "action_id": 1,
+                            "kind": "axis2d",
+                            "scale": 1000,
+                            "bindings": [
+                                { "device": "keyboard_dpad", "up": "W", "down": "S", "left": "A", "right": "D", "normalize_diag": true },
+                                { "device": "keyboard_dpad", "up": "Up", "down": "Down", "left": "Left", "right": "Right", "normalize_diag": true },
+                                { "device": "gamepad_stick", "stick": "left", "deadzone_inner": 0.2, "deadzone_outer": 0.9 }
+                            ]
+                        }
+                    ]
+                })JSON";
+                AeActionMap m;
+                EXPECT(m.loadFromJson(kMultiAxis, &err));
+                std::vector<AeInputEventV3> evs;
+                std::vector<uint8_t> pl;
+                uint32_t cmd = 1u;
+                sendBtn(m, "W", true, 1u, cmd, evs, pl);
+                EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 1000);
+                sendBtn(m, "Up", true, 2u, cmd, evs, pl);
+                EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 1000);
+                sendBtn(m, "W", false, 3u, cmd, evs, pl);
+                EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 1000); // Up still held!
+                Happen jitter{};
+                jitter.kind = Happen::Stick; jitter.name = "PadLeft"; jitter.x = 0.05f; jitter.y = 0.05f;
+                EXPECT(m.translate(jitter, 4u, cmd, evs, pl) == 1u);
+                EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 1000); // resting stick does not cancel Up!
+                sendBtn(m, "Up", false, 5u, cmd, evs, pl);
+                EXPECT(evs.back().v[0] == 0 && evs.back().v[1] == 0);
+            }
+
+            // (5) Chord-consumed d-pad key never leaks into diagonal or axis release + Blur clears stale chords
+            {
+                const std::string kChordDpad = R"JSON({
+                    "schema": "ae.action_map.v1",
+                    "actions": [
+                        {
+                            "name": "move",
+                            "action_id": 1,
+                            "kind": "axis2d",
+                            "scale": 1000,
+                            "bindings": [
+                                { "device": "keyboard_dpad", "up": "W", "down": "S", "left": "A", "right": "D", "normalize_diag": true }
+                            ]
+                        },
+                        {
+                            "name": "dash_up",
+                            "action_id": 10,
+                            "kind": "digital",
+                            "bindings": [
+                                { "device": "keyboard_chord", "modifiers": ["Shift"], "key": "W" }
+                            ]
+                        },
+                        {
+                            "name": "edge_act",
+                            "action_id": 20,
+                            "kind": "digital_edge",
+                            "bindings": [
+                                { "device": "keyboard", "key": "K" }
+                            ]
+                        },
+                        {
+                            "name": "edge_chord",
+                            "action_id": 21,
+                            "kind": "digital_edge",
+                            "bindings": [
+                                { "device": "keyboard_chord", "modifiers": ["Shift"], "key": "K" }
+                            ]
+                        }
+                    ]
+                })JSON";
+                AeActionMap m;
+                EXPECT(m.loadFromJson(kChordDpad, &err));
+                std::vector<AeInputEventV3> evs;
+                std::vector<uint8_t> pl;
+                uint32_t cmd = 1u;
+
+                sendBtn(m, "Shift", true, 1u, cmd, evs, pl);
+                sendBtn(m, "W", true, 1u, cmd, evs, pl); // fires action 10, consumes W
+                EXPECT(evs.size() == 1u && evs.back().action == 10u);
+                sendBtn(m, "D", true, 2u, cmd, evs, pl); // pure right (1000, 0), NOT diagonal (707, 707)!
+                EXPECT(evs.size() == 2u && evs.back().action == 1u && evs.back().v[0] == 1000 && evs.back().v[1] == 0);
+                sendBtn(m, "W", false, 3u, cmd, evs, pl); // releases ONLY action 10, zero ghost axis release!
+                EXPECT(evs.size() == 3u && evs.back().action == 10u && evs.back().flags == 0u);
+                sendBtn(m, "D", false, 4u, cmd, evs, pl); // releases action 1 to (0, 0)
+                EXPECT(evs.size() == 4u && evs.back().action == 1u && evs.back().v[0] == 0 && evs.back().v[1] == 0);
+                sendBtn(m, "Shift", false, 5u, cmd, evs, pl);
+
+                // Blur clears stale active chords so refocus + unrelated key never fires delayed release
+                evs.clear();
+                sendBtn(m, "Shift", true, 6u, cmd, evs, pl);
+                sendBtn(m, "W", true, 6u, cmd, evs, pl);
+                EXPECT(m.heldActionIds().size() == 1u && m.heldActionIds()[0] == 10u);
+                Happen blur{}; blur.kind = Happen::Blur;
+                EXPECT(m.translate(blur, 7u, cmd, evs, pl) == 0u);
+                EXPECT(m.heldActionIds().empty());
+                const size_t afterBlur = evs.size();
+                sendBtn(m, "Q", true, 8u, cmd, evs, pl);
+                sendBtn(m, "Q", false, 9u, cmd, evs, pl);
+                EXPECT(evs.size() == afterBlur);
+
+                // digital_edge disposition reports ReleaseFiltered (not UnboundInput) for both plain & chord
+                ActionTranslateReport rep{};
+                EXPECT(sendBtn(m, "K", true, 10u, cmd, evs, pl, &rep) == 1u &&
+                       rep.disposition == ActionTranslateDisposition::Emitted);
+                EXPECT(sendBtn(m, "K", false, 11u, cmd, evs, pl, &rep) == 0u &&
+                       rep.disposition == ActionTranslateDisposition::ReleaseFiltered &&
+                       rep.matchedActionId == 20u);
+                sendBtn(m, "Shift", true, 12u, cmd, evs, pl);
+                EXPECT(sendBtn(m, "K", true, 12u, cmd, evs, pl, &rep) == 1u &&
+                       rep.matchedActionId == 21u);
+                EXPECT(sendBtn(m, "K", false, 13u, cmd, evs, pl, &rep) == 0u &&
+                       rep.disposition == ActionTranslateDisposition::ReleaseFiltered &&
+                       rep.matchedActionId == 21u);
+                sendBtn(m, "Shift", false, 14u, cmd, evs, pl);
+            }
+
+            // (6) Overlapping chord tie, surrogate pairs, control chars, float range/precision, fractional IDs
+            {
+                AeActionMap m;
+                // Overlapping same-specificity chords Shift+K vs Ctrl+K rejected
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"a","action_id":1,"kind":"digital","bindings":[{"device":"keyboard_chord","modifiers":["Shift"],"key":"K"}]},{"name":"b","action_id":2,"kind":"digital","bindings":[{"device":"keyboard_chord","modifiers":["Ctrl"],"key":"K"}]}]})",
+                    &err));
+                // Redundant Shift + LShift rejected
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"a","action_id":1,"kind":"digital","bindings":[{"device":"keyboard_chord","modifiers":["Shift","LShift"],"key":"K"}]}]})",
+                    &err));
+                // Surrogate pair decoded to valid 4-byte UTF-8; lone surrogates rejected
+                EXPECT(m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"rocket_\uD83D\uDE80_ctrl\u0001\b\f\u001f","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                const std::string rt = m.toJson();
+                EXPECT(rt.find("\xF0\x9F\x9A\x80") != std::string::npos);
+                EXPECT(rt.find("\\u0001") != std::string::npos && rt.find("\\u001f") != std::string::npos);
+                AeActionMap mRt;
+                EXPECT(mRt.loadFromJson(rt, &err));
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"bad_\uD83D","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"bad_\uDE80","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                // Float range overflow (1e300 narrows to +inf) and float-narrowing deadzone (0.999999999 -> 1.0f)
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","defaults":{"mouse_sensitivity_x":1e300},"actions":[{"name":"a","action_id":1,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"l","action_id":1,"kind":"delta2d","bindings":[{"device":"mouse_relative","sensitivity_x":1e300}]}]})",
+                    &err));
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"m","action_id":1,"kind":"axis2d","bindings":[{"device":"gamepad_stick","stick":"left","deadzone_inner":0.999999999}]}]})",
+                    &err));
+                // Fractional IDs rejected without double rounding
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"a","action_id":7.00000000000000001,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                EXPECT(!m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","actions":[{"name":"a","action_id":7,"source_id":1.0,"kind":"digital","bindings":[{"device":"keyboard","key":"K"}]}]})",
+                    &err));
+                // Exact float precision & LC_NUMERIC locale-independence round-trip via std::to_chars
+                const float preciseSens = 0.12345679f;
+                EXPECT(m.loadFromJson(
+                    R"({"schema":"ae.action_map.v1","defaults":{"mouse_sensitivity_x":0.12345679},"actions":[{"name":"l","action_id":1,"kind":"delta2d","bindings":[{"device":"mouse_relative","sensitivity_x":0.12345679}]}]})",
+                    &err));
+                const char* prevLocale = std::setlocale(LC_NUMERIC, nullptr);
+                const std::string savedLocale = prevLocale ? prevLocale : "C";
+                (void)(std::setlocale(LC_NUMERIC, "de_DE.UTF-8") ||
+                       std::setlocale(LC_NUMERIC, "fr_FR.UTF-8"));
+                const std::string jPrecise = m.toJson();
+                (void)std::setlocale(LC_NUMERIC, savedLocale.c_str());
+                AeActionMap mPrecise;
+                EXPECT(mPrecise.loadFromJson(jPrecise, &err));
+                EXPECT(mPrecise.defaults().mouseSensitivityX == preciseSens &&
+                       mPrecise.relativeMouseBindings()[0].sensitivityX == preciseSens);
+            }
+
+            // (7) Lossless reloadable toJson(): gamepad_button modifiers, mixed programmatic+JSON bindings,
+            //     distinct sourceIds on same actionId, and partial legacy d-pad groups
+            {
+                AeActionMap mixed;
+                EXPECT(mixed.loadFromJson(kMapJsonA, &err));
+                // Add programmatic bindings after loadFromJson: new action 50 (source 3) & extra source 2 on action 7
+                mixed.bindButton({"F1", 50u, 3u, {1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 0u, 0, kActionModNone, 1, false, true});
+                mixed.bindButton({"PadWest", 7u, 2u, {1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 0u, 0, kActionModAnyShift, 1, false, true});
+
+                const std::string mixedJson = mixed.toJson();
+                AeActionMap mixedRt;
+                EXPECT(mixedRt.loadFromJson(mixedJson, &err));
+
+                std::vector<AeInputEventV3> eOrig, eRt;
+                std::vector<uint8_t> pl;
+                uint32_t cO = 1u, cR = 1u;
+                sendBtn(mixed,   "F1",      true,  1u, cO, eOrig, pl);
+                sendBtn(mixedRt, "F1",      true,  1u, cR, eRt,   pl);
+                sendBtn(mixed,   "PadWest", true,  2u, cO, eOrig, pl); // Shift not held -> 0 events
+                sendBtn(mixedRt, "PadWest", true,  2u, cR, eRt,   pl);
+                sendBtn(mixed,   "Shift",   true,  3u, cO, eOrig, pl);
+                sendBtn(mixedRt, "Shift",   true,  3u, cR, eRt,   pl);
+                sendBtn(mixed,   "PadWest", true,  3u, cO, eOrig, pl); // Shift+PadWest -> action 7, source 2!
+                sendBtn(mixedRt, "PadWest", true,  3u, cR, eRt,   pl);
+                EXPECT(eOrig.size() == 2u && eOrig.size() == eRt.size());
+                EXPECT(eOrig[0].action == 50u && eOrig[0].source == 3u);
+                EXPECT(eOrig[1].action == 7u  && eOrig[1].source == 2u);
+                EXPECT(std::memcmp(eOrig.data(), eRt.data(), eOrig.size() * sizeof(AeInputEventV3)) == 0);
+
+                // Partial d-pad legacy play map round-trips losslessly with zero empty keys
+                AeActionMap legacy;
+                legacy.bindButton({"A",        1u, 0u, {-1, 0, 0, 0}, {0, 0, 0, 0}, true, false, 1u, 'A'});
+                legacy.bindButton({"D",        2u, 0u, {1, 0, 0, 0},  {0, 0, 0, 0}, true, false, 1u, 'D'});
+                legacy.bindButton({"Space",    7u, 0u, {1, 0, 0, 0},  {0, 0, 0, 0}, true, false});
+                legacy.bindButton({"PadSouth", 7u, 2u, {1, 0, 0, 0},  {0, 0, 0, 0}, true, false});
+                const std::string legJson = legacy.toJson();
+                EXPECT(legJson.find("\"\"") == std::string::npos);
+                AeActionMap legRt;
+                EXPECT(legRt.loadFromJson(legJson, &err));
+                eOrig.clear(); eRt.clear(); cO = 1u; cR = 1u;
+                sendBtn(legacy, "A",        true,  1u, cO, eOrig, pl);
+                sendBtn(legRt,  "A",        true,  1u, cR, eRt,   pl);
+                sendBtn(legacy, "D",        true,  2u, cO, eOrig, pl);
+                sendBtn(legRt,  "D",        true,  2u, cR, eRt,   pl);
+                sendBtn(legacy, "Space",    true,  3u, cO, eOrig, pl);
+                sendBtn(legRt,  "Space",    true,  3u, cR, eRt,   pl);
+                sendBtn(legacy, "PadSouth", true,  4u, cO, eOrig, pl);
+                sendBtn(legRt,  "PadSouth", true,  4u, cR, eRt,   pl);
+                EXPECT(eOrig.size() == 4u && eOrig.size() == eRt.size());
+                EXPECT(eOrig[2].source == 0u && eOrig[3].source == 2u);
+                EXPECT(std::memcmp(eOrig.data(), eRt.data(), eOrig.size() * sizeof(AeInputEventV3)) == 0);
+            }
+
+            // (8) Short deadzone span (inner=0, outer=2^-20, r=2^-21 -> exact midpoint 500)
+            {
+                AeActionMap m;
+                AeAxisBinding ax{};
+                ax.stickName      = "PadLeft";
+                ax.actionId       = 1u;
+                ax.sourceId       = 0u;
+                ax.scale          = 1000;
+                ax.deadzoneInner  = 0.0f;
+                ax.deadzoneOuter  = 1.0f / 1048576.0f; // 2^-20 < 1e-6f
+                ax.radialDeadzone = true;
+                m.bindAxis(ax);
+
+                std::vector<AeInputEventV3> evs;
+                std::vector<uint8_t> pl;
+                uint32_t cmd = 1u;
+                Happen h{};
+                h.kind = Happen::Stick; h.name = "PadLeft";
+                h.x = 1.0f / 2097152.0f; // 2^-21 (exact midpoint)
+                h.y = 0.0f;
+                EXPECT(m.translate(h, 1u, cmd, evs, pl) == 1u);
+                EXPECT(evs.back().v[0] == 500 && evs.back().v[1] == 0);
+
+                // Also test axial deadzone short span
+                AeActionMap mAx;
+                ax.radialDeadzone = false;
+                mAx.bindAxis(ax);
+                evs.clear();
+                EXPECT(mAx.translate(h, 1u, cmd, evs, pl) == 1u);
+                EXPECT(evs.back().v[0] == 500 && evs.back().v[1] == 0);
+            }
         }
     }
 

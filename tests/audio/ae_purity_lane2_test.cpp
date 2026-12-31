@@ -1027,11 +1027,162 @@ void testWavLoaderAndResampler(ae::audio::Sha256& sha) {
         { auto b = refWav; b[34] = 13u; b[35] = 0u; check(decodeWav(b, sink) == WavError::WavUnsupportedFormat, "13-bit depth rejected"); }
         { auto b = refWav; b[32] = 0u; b[33] = 0u; check(decodeWav(b, sink) == WavError::WavMalformedHeader, "mismatched blockAlign rejected"); }
         {
+            // Valid even RIFF chunk size (no missing pad), but dataSize not a multiple of blockAlign (8)
             auto b = refWav;
-            b.pop_back();
-            b[4]  = static_cast<uint8_t>(b[4] - 1u);
-            b[40] = static_cast<uint8_t>(b[40] - 1u);
+            b.resize(b.size() - 2u);
+            const uint32_t newRiff = static_cast<uint32_t>(b.size() - 8u);
+            const uint32_t newData = static_cast<uint32_t>(b.size() - 44u);
+            b[4]  = static_cast<uint8_t>(newRiff & 0xFFu);
+            b[5]  = static_cast<uint8_t>((newRiff >> 8u) & 0xFFu);
+            b[6]  = static_cast<uint8_t>((newRiff >> 16u) & 0xFFu);
+            b[7]  = static_cast<uint8_t>((newRiff >> 24u) & 0xFFu);
+            b[40] = static_cast<uint8_t>(newData & 0xFFu);
+            b[41] = static_cast<uint8_t>((newData >> 8u) & 0xFFu);
+            b[42] = static_cast<uint8_t>((newData >> 16u) & 0xFFu);
+            b[43] = static_cast<uint8_t>((newData >> 24u) & 0xFFu);
             check(decodeWav(b, sink) == WavError::WavMalformedHeader, "misaligned data chunk rejected");
+        }
+        {
+            // Strict RIFF odd-byte pad: odd-sized final chunk missing trailing pad byte MUST fail as WAV_TRUNCATED
+            auto oddValid = buildTestWav(1u, 1u, 48000u, 8u, {0.0, 0.25, -0.25}, false, false);
+            check(decodeWav(oddValid, sink) == WavError::Ok && sink.frameCount == 3u,
+                  "odd-sized RIFF chunk with trailing pad byte decodes cleanly");
+            auto oddMissingPad = oddValid;
+            oddMissingPad.pop_back(); // strip trailing RIFF pad byte
+            const uint32_t truncRiff = static_cast<uint32_t>(oddMissingPad.size() - 8u);
+            oddMissingPad[4] = static_cast<uint8_t>(truncRiff & 0xFFu);
+            oddMissingPad[5] = static_cast<uint8_t>((truncRiff >> 8u) & 0xFFu);
+            oddMissingPad[6] = static_cast<uint8_t>((truncRiff >> 16u) & 0xFFu);
+            oddMissingPad[7] = static_cast<uint8_t>((truncRiff >> 24u) & 0xFFu);
+            check(decodeWav(oddMissingPad, sink) == WavError::WavTruncated,
+                  "odd-sized final RIFF chunk missing trailing pad byte rejected as WAV_TRUNCATED");
+        }
+        {
+            // WAVE_FORMAT_EXTENSIBLE cbSize overflow (e.g. cbSize=65535 in a 40-byte fmt chunk) MUST fail closed
+            auto b = buildTestWav(1u, 2u, 48000u, 16u, {0.1, -0.1, 0.2, -0.2}, true, false);
+            b[36] = 0xFFu; b[37] = 0xFFu; // cbSize = 65535 at payload offset 16 (file offset 20+16=36)
+            check(decodeWav(b, sink) == WavError::WavTruncated,
+                  "WAVE_FORMAT_EXTENSIBLE cbSize=65535 exceeding fmt chunk rejected as WAV_TRUNCATED");
+        }
+        {
+            // WAVE_FORMAT_EXTENSIBLE invalid dwChannelMask (popcount mismatch & unsupported bits)
+            auto bPop = buildTestWav(1u, 2u, 48000u, 16u, {0.1, -0.1}, true, false);
+            bPop[40] = 0x07u; bPop[41] = 0x00u; bPop[42] = 0x00u; bPop[43] = 0x00u; // 3 bits for 2 channels
+            check(decodeWav(bPop, sink) == WavError::WavMalformedHeader,
+                  "WAVE_FORMAT_EXTENSIBLE dwChannelMask popcount mismatch rejected");
+            auto bBit = buildTestWav(1u, 2u, 48000u, 16u, {0.1, -0.1}, true, false);
+            bBit[40] = 0x01u; bBit[41] = 0x00u; bBit[42] = 0x00u; bBit[43] = 0x80u; // unsupported bit 31
+            check(decodeWav(bBit, sink) == WavError::WavUnsupportedFormat,
+                  "WAVE_FORMAT_EXTENSIBLE unsupported speaker mask bit rejected");
+        }
+        {
+            // maxFileBytes enforced identically on span entry points decodeWav and loadWav48k
+            WavDecodeOptions limOpts{};
+            limOpts.maxFileBytes = refWav.size() - 1u;
+            check(decodeWav(refWav, sink, limOpts) == WavError::WavUnsupportedFormat,
+                  "decodeWav enforces opts.maxFileBytes on memory spans");
+            check(loadWav48k(refWav, sink, limOpts) == WavError::WavUnsupportedFormat,
+                  "loadWav48k enforces opts.maxFileBytes on memory spans");
+        }
+        {
+            // Exact Q1.31 float scaling: +0.75f == 0x60000000 (bit-identical to PCM16 0x6000)
+            const auto fWav = buildTestWav(3u, 1u, 48000u, 32u, {0.75, -0.75}, false, false);
+            const auto i16Wav = buildTestWav(1u, 1u, 48000u, 16u, {0.75 * 32768.0 / 32767.0, -0.75 * 32768.0 / 32767.0}, false, false);
+            DecodedWav df{}, di{};
+            check(decodeWav(fWav, df) == WavError::Ok && df.pcmQ31.size() == 2u, "decode +0.75f/-0.75f float WAV");
+            check(decodeWav(i16Wav, di) == WavError::Ok && di.pcmQ31.size() == 2u, "decode PCM16 0x6000 WAV");
+            check(df.pcmQ31[0] == 0x60000000 && df.pcmQ31[1] == -0x60000000 &&
+                  df.pcmQ31[0] == di.pcmQ31[0] && df.pcmQ31[1] == di.pcmQ31[1],
+                  "IEEE float +0.75f decodes to exact 0x60000000 matching PCM16 0x6000");
+        }
+        {
+            // Speaker-mask-aware non-clipping stereo downmix: Quad (4ch), 5.0 (5ch), 5.1 (6ch), 7.1 (8ch)
+            // Quad: FL(0), FR(1), BL(2), BR(3) -> BR alone must route purely to R (never dropped as LFE!)
+            const auto quadBr = buildTestWav(1u, 4u, 48000u, 16u, {0.0, 0.0, 0.0, 0.8}, false, false);
+            const auto quadBl = buildTestWav(1u, 4u, 48000u, 16u, {0.0, 0.0, 0.8, 0.0}, false, false);
+            WavDecodeOptions dmOpts{};
+            dmOpts.downmixToStereo = true;
+            DecodedWav dmBr{}, dmBl{};
+            check(decodeWav(quadBr, dmBr, dmOpts) == WavError::Ok && dmBr.pcmQ31.size() == 2u &&
+                  dmBr.pcmQ31[0] == 0 && dmBr.pcmQ31[1] > 500000000,
+                  "4ch quad BR channel routes purely to stereo Right without loss");
+            check(decodeWav(quadBl, dmBl, dmOpts) == WavError::Ok && dmBl.pcmQ31.size() == 2u &&
+                  dmBl.pcmQ31[0] > 500000000 && dmBl.pcmQ31[1] == 0,
+                  "4ch quad BL channel routes purely to stereo Left without loss");
+
+            // 5.0 (5ch): FL(0), FR(1), FC(2), BL(3), BR(4) -> BL (ch3) must NOT be dropped as LFE!
+            const auto five0Bl = buildTestWav(1u, 5u, 48000u, 16u, {0.0, 0.0, 0.0, 0.8, 0.0}, false, false);
+            DecodedWav dm50{};
+            check(decodeWav(five0Bl, dm50, dmOpts) == WavError::Ok && dm50.pcmQ31.size() == 2u &&
+                  dm50.pcmQ31[0] > 300000000 && dm50.pcmQ31[1] == 0,
+                  "5ch 5.0 BL channel (index 3) routes purely to stereo Left without loss");
+
+            // 7.1 (8ch): correlated full-scale +0.85 across all 8 channels must NEVER clip (< INT32_MAX)
+            const auto seven1All = buildTestWav(1u, 8u, 48000u, 16u, {0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85}, false, false);
+            const auto seven1Sl  = buildTestWav(1u, 8u, 48000u, 16u, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.0}, false, false);
+            const auto seven1Sr  = buildTestWav(1u, 8u, 48000u, 16u, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8}, false, false);
+            DecodedWav dm71All{}, dm71Sl{}, dm71Sr{};
+            check(decodeWav(seven1All, dm71All, dmOpts) == WavError::Ok && dm71All.pcmQ31.size() == 2u &&
+                  dm71All.pcmQ31[0] > 1500000000 && dm71All.pcmQ31[0] < 2147483647 &&
+                  dm71All.pcmQ31[1] > 1500000000 && dm71All.pcmQ31[1] < 2147483647,
+                  "8ch 7.1 correlated +0.85 downmix is energy-normalized without clipping");
+            check(decodeWav(seven1Sl, dm71Sl, dmOpts) == WavError::Ok &&
+                  dm71Sl.pcmQ31[0] > 200000000 && dm71Sl.pcmQ31[1] == 0,
+                  "8ch 7.1 SL channel routes purely to stereo Left");
+            check(decodeWav(seven1Sr, dm71Sr, dmOpts) == WavError::Ok &&
+                  dm71Sr.pcmQ31[0] == 0 && dm71Sr.pcmQ31[1] > 200000000,
+                  "8ch 7.1 SR channel routes purely to stereo Right");
+
+            // In-place aliasing on downmixToStereoQ31 & extractChannelQ31
+            DecodedWav inplaceWav{};
+            check(decodeWav(quadBr, inplaceWav) == WavError::Ok, "decode quad for in-place test");
+            downmixToStereoQ31(inplaceWav, inplaceWav);
+            check(inplaceWav.channels == 2u && inplaceWav.pcmQ31 == dmBr.pcmQ31,
+                  "downmixToStereoQ31 handles in-place (&in == &out) aliasing cleanly");
+            check(extractChannelQ31(inplaceWav, 1u, inplaceWav) && inplaceWav.channels == 1u &&
+                  inplaceWav.pcmQ31.size() == 1u && inplaceWav.pcmQ31[0] == dmBr.pcmQ31[1],
+                  "extractChannelQ31 handles in-place (&in == &out) aliasing cleanly");
+        }
+        {
+            // Aliased input/output buffer in PolyphaseResampler48k::resampleQ31 & moved-from safety
+            PolyphaseResampler48k rSrc(44100u);
+            check(rSrc.valid(), "source resampler valid before move");
+            std::vector<int32_t> inBuf(441u * 2u, 0);
+            for (size_t i = 0u; i < 441u; ++i) {
+                const double s = 0.7 * detSinD(kTwoPi * 1000.0 * static_cast<double>(i) / 44100.0);
+                inBuf[2u * i + 0u] = static_cast<int32_t>(s * 2147483000.0);
+                inBuf[2u * i + 1u] = -inBuf[2u * i + 0u];
+            }
+            std::vector<int32_t> expectedOut;
+            const size_t nExpected = rSrc.resampleQ31(inBuf.data(), 441u, 2u, expectedOut);
+            std::vector<int32_t> aliasedBuf = inBuf;
+            const size_t nAliased = rSrc.resampleQ31(aliasedBuf.data(), 441u, 2u, aliasedBuf);
+            check(nExpected == 480u && nAliased == nExpected && aliasedBuf == expectedOut,
+                  "PolyphaseResampler48k::resampleQ31 handles aliased inPcmQ31/outPcmQ31 bit-identically");
+
+            // Move-construct and move-assign invalidate moved-from instances
+            PolyphaseResampler48k rMoved(std::move(rSrc));
+            std::vector<int32_t> sinkVec;
+            check(!rSrc.valid() && rSrc.resampleQ31(inBuf.data(), 441u, 2u, sinkVec) == 0u,
+                  "moved-from PolyphaseResampler48k (move-ctor) is invalid and returns 0");
+            PolyphaseResampler48k rAssigned;
+            rAssigned = std::move(rMoved);
+            check(!rMoved.valid() && rMoved.resampleQ31(inBuf.data(), 441u, 2u, sinkVec) == 0u,
+                  "moved-from PolyphaseResampler48k (move-assign) is invalid and returns 0");
+            std::vector<int32_t> movedOut;
+            const size_t nMoved = rAssigned.resampleQ31(inBuf.data(), 441u, 2u, movedOut);
+            check(rAssigned.valid() && nMoved == nExpected && movedOut == expectedOut,
+                  "moved-to PolyphaseResampler48k produces bit-identical output");
+
+            // In-place resampleTo48kQ31(&in == &out)
+            DecodedWav inPlace441{};
+            check(decodeWav(buildTestWav(1u, 2u, 44100u, 24u, stereoShort, false, false), inPlace441) == WavError::Ok,
+                  "decode 44.1kHz WAV for in-place resample");
+            DecodedWav ref48{};
+            check(resampleTo48kQ31(inPlace441, ref48) == WavError::Ok, "out-of-place resampleTo48kQ31");
+            check(resampleTo48kQ31(inPlace441, inPlace441) == WavError::Ok &&
+                  inPlace441.pcmQ31 == ref48.pcmQ31,
+                  "resampleTo48kQ31 handles in-place (&in == &out) aliasing cleanly");
         }
         {
             auto b = refWav;

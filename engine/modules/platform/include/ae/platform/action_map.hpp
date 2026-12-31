@@ -52,6 +52,7 @@ struct AeAxisBinding {
     float       sensitivityX   = 1.0f;  // Optional X multiplier
     float       sensitivityY   = 1.0f;  // Optional Y multiplier
     bool        radialDeadzone = false; // True: apply zero-libm scaled-radial deadzone
+    bool        invertY        = false; // True: invert raw SDL Y axis so stick-up (+Y) matches keyboard_dpad up
 };
 
 struct AeRelativeMouseBinding {
@@ -180,7 +181,24 @@ private:
         int64_t  keyCodeTag       = 0;
         bool     isAxisGroup      = false;
         bool     declarativeAxis  = false;
+        bool     isStick          = false;
         size_t   bindingIndex     = 0u;
+    };
+
+    struct ChordConsumedKey {
+        std::string buttonName;
+        uint32_t    actionId       = 0u;
+        bool        allowDuringIme = false;
+        bool        emitOnRelease  = true;
+    };
+
+    struct ActiveStickState {
+        size_t   axisIndex = 0u;
+        uint32_t actionId  = 0u;
+        uint32_t sourceId  = 0u;
+        int32_t  scale     = 1000;
+        int64_t  vx        = 0;
+        int64_t  vy        = 0;
     };
 
     struct ActionMeta {
@@ -195,13 +213,15 @@ private:
         int64_t     releaseValues[4] = {0, 0, 0, 0};
     };
 
-    std::vector<AeActionBinding>        buttons_;
-    std::vector<AeAxisBinding>          axes_;
-    std::vector<AeRelativeMouseBinding> relativeMouse_;
-    AeActionMapDefaults                 defaults_{};
-    std::vector<ActionMeta>             actionMeta_;
-    mutable std::vector<std::string>    heldButtons_;
-    mutable std::vector<HeldActionState> activeActions_;
+    std::vector<AeActionBinding>          buttons_;
+    std::vector<AeAxisBinding>            axes_;
+    std::vector<AeRelativeMouseBinding>   relativeMouse_;
+    AeActionMapDefaults                   defaults_{};
+    std::vector<ActionMeta>               actionMeta_;
+    mutable std::vector<std::string>      heldButtons_;
+    mutable std::vector<ChordConsumedKey> chordConsumedButtons_;
+    mutable std::vector<HeldActionState>  activeActions_;
+    mutable std::vector<ActiveStickState> activeSticks_;
     bool     hasTextCommit_        = false;
     uint32_t textCommitAction_     = 0u;
     uint32_t textCommitSource_     = 0u;

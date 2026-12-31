@@ -197,6 +197,7 @@ struct Window::Impl {
     bool                         imeActive = false;
     bool                         relativeMouse = false;
     bool                         relativeMouseRequested = false;
+    bool                         flushWarpSpikeOnLock = true;
     RelativeMouseState           relState = RelativeMouseState::Unlocked;
     bool                         suppressNextRelMotion = false;
     bool                         consumeRelockMouseUp = false;
@@ -369,13 +370,15 @@ struct Window::Impl {
                         (relState == RelativeMouseState::PausedByEscape ||
                          relState == RelativeMouseState::SuspendedByFocusLoss) &&
                         isInsideClientRect(e.button.x, e.button.y)) {
-                        if (enterLocked(/*flushNextMotion=*/true)) {
+                        if (enterLocked(flushWarpSpikeOnLock)) {
                             consumeRelockMouseUp = true;
                             return false;
                         }
                     } else if (!e.button.down && consumeRelockMouseUp) {
                         consumeRelockMouseUp = false;
                         return false;
+                    } else if (e.button.down) {
+                        consumeRelockMouseUp = false;
                     }
                 }
                 h.kind          = Happen::Button;
@@ -827,13 +830,16 @@ bool Window::setRelativeMouseRequested(bool requested, bool flushWarpSpikeOnLock
     if (!m || !m->w) return false;
     if (!requested) {
         m->relativeMouseRequested = false;
-        m->consumeRelockMouseUp   = false;
         m->exitLockedTo(RelativeMouseState::Unlocked);
         return !m->relativeMouse;
     }
     m->relativeMouseRequested = true;
+    m->flushWarpSpikeOnLock   = flushWarpSpikeOnLock;
+    if (m->relState == RelativeMouseState::Locked && m->relativeMouse) {
+        return true;
+    }
     if (m->focused && !minimized()) {
-        return m->enterLocked(flushWarpSpikeOnLock);
+        return m->enterLocked(m->flushWarpSpikeOnLock);
     }
     m->exitLockedTo(RelativeMouseState::SuspendedByFocusLoss);
     return true;
