@@ -992,7 +992,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Scaffolder v0.3.0 header and honest bot_equals_replay verification label
+        // Scaffolder v0.3.2 header and honest bot_equals_replay verification label
         {
             const fs::path scafDir = tmpDir / "scaffold_check_game";
             const auto sc = runCmd({
@@ -1001,8 +1001,8 @@ int main(int argc, char** argv) {
             check(sc.rc == 0, "S4: reify new-game exits 0: " + sc.out);
             const std::string cmText = readTextFile(scafDir / "CMakeLists.txt");
             const std::string vfText = readTextFile(scafDir / "verify.py");
-            check(cmText.find("Reify v0.3.0 Game Project") != std::string::npos,
-                  "S4: scaffolded CMakeLists.txt emits Reify v0.3.0 Game Project");
+            check(cmText.find("Reify v0.3.2 Game Project") != std::string::npos,
+                  "S4: scaffolded CMakeLists.txt emits Reify v0.3.2 Game Project");
             check(vfText.find("bot_equals_replay") != std::string::npos,
                   "S4: scaffolded verify.py labels bot-vs-replay check as bot_equals_replay");
         }

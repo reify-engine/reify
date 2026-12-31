@@ -6,8 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Point -DCMAKE_PREFIX_PATH at your installed Reify 0.3.0 SDK prefix.
-find_package(Reify 0.3.0 CONFIG REQUIRED COMPONENTS core sim physics continuum)
+# Point -DCMAKE_PREFIX_PATH at your installed Reify 0.3.2 SDK prefix.
+find_package(Reify 0.3.2 CONFIG REQUIRED COMPONENTS core sim physics continuum)
 
 add_library(v3_playable_3d SHARED game.cpp)
 ae_apply_det_flags(v3_playable_3d)

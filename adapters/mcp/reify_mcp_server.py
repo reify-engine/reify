@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Optional external MCP (Model Context Protocol) stdio adapter for Reify v0.3.0.
+"""Optional external MCP (Model Context Protocol) stdio adapter for Reify v0.3.2.
 
 Zero external Python dependencies (Python 3.10+ stdlib only).
 Invokes the native `reify` CLI binary via subprocess (`shell=False`) and exposes
-all 29 Reify v0.3.0 CLI subcommands 1:1 as MCP tools, leaving the C++23 engine
+all 29 Reify v0.3.2 CLI subcommands 1:1 as MCP tools, leaving the C++23 engine
 core 100% AI-neutral.
 """
 
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "reify-mcp"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_TIMEOUT_SEC = 60.0
 MIN_TIMEOUT_SEC = 1.0
@@ -199,7 +199,7 @@ def _collect_gate_receipts(out_dir: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Declarative 1:1 specification of all 29 Reify v0.3.0 CLI subcommands
+# Declarative 1:1 specification of all 29 Reify v0.3.2 CLI subcommands
 # Option tuple format: (param_key, cli_flag, kind, schema_dict)
 #   kind in {"opt", "flag", "repeat", "csv", "semi"}
 # ---------------------------------------------------------------------------

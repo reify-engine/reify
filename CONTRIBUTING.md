@@ -144,7 +144,7 @@ AI agents contributing to Reify should follow the same disciplined workflow as h
 1. **Inspect before editing**: Read the exact CMake target, ABI header, and schema (`engine/modules/verify/schemas/`) before modifying code.
 2. **Preserve single-source dual binding**: Game plugin code using `AE_GAME_V3_EXPORT` (`ae/abi_v3_dispatch.hpp`) must compile identically for both `reify_game_plugin` (`.so`/`.dylib`) and `reify_game_monolithic` (`AE_LINK_MODE_MONOLITHIC=1`) with `0-bit` state parity.
 3. **Report empirical evidence only**: Cite exact `file:line` references, commands executed, hardware, sample counts (`n`), and raw SHA-256 / `xxh3_64` digests. Never extrapolate unmeasured platforms or fabricate visual/acoustic quality scores (`"visual_quality": "not_measured"`).
-4. **Update `docs/UNMEASURED_v0.3.0.md`**: Any newly added platform capability or unmeasured boundary must be documented honestly.
+4. **Update `docs/UNMEASURED_v0.3.2.md`**: Any newly added platform capability or unmeasured boundary must be documented honestly.
 
 ---
 

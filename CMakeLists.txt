@@ -2,7 +2,7 @@
 # Zero-bloat selective module factory (cmake/ae_factory.cmake) + single pinned third-party registry (cmake/ae_third_party.cmake).
 # Strict dependency rule (AGENTS.md): engine/ and root CMakeLists.txt NEVER hardcode or reverse-reference games/.
 cmake_minimum_required(VERSION 3.24)
-project(Reify VERSION 0.3.0 LANGUAGES C CXX)
+project(Reify VERSION 0.3.2 LANGUAGES C CXX)
 
 if(APPLE)
   enable_language(OBJCXX)
@@ -1360,7 +1360,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   )
 
   # Install authoritative AI-only SDK docs & unmeasured boundaries (0 host paths)
-  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.3.0.md)
+  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.3.2.md)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}")
       install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}"
         DESTINATION "docs"

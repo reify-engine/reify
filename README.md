@@ -35,13 +35,13 @@ Asking an AI coding agent to build a game through that furniture adds friction a
 
 ## The Concept — 208 Bytes on One Side, a Native Window on the Other
 
-That inversion is the whole premise of Reify **`v0.3.0`**. Every authoring window, gizmo, and inspector panel is removed (`0%` human GUI), and zero LLMs, prompt routers, or agent frameworks live inside the engine (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`ae/abi_v3.h`, layout hash `0x2aef63a7477ad85e`, plus optional zero-padding sidecars `ae/cut_desc_v1.h` and `ae/rig_pose_v1.h`) and a **`29`-command `reify` CLI** across **`18` selective-link CMake modules**; downstream, a human player opens a native OS window with `Vulkan` (Linux) or `Metal` (macOS Apple Silicon) rendering and `48 kHz` audio.
+That inversion is the whole premise of Reify **`v0.3.2`**. Every authoring window, gizmo, and inspector panel is removed (`0%` human GUI), and zero LLMs, prompt routers, or agent frameworks live inside the engine (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`ae/abi_v3.h`, layout hash `0x2aef63a7477ad85e`, plus optional zero-padding sidecars `ae/cut_desc_v1.h` and `ae/rig_pose_v1.h`) and a **`29`-command `reify` CLI** across **`18` selective-link CMake modules**; downstream, a human player opens a native OS window with `Vulkan` (Linux) or `Metal` (macOS Apple Silicon) rendering and `48 kHz` audio.
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
                                     ▼  208-byte C ABI v3 · 29 CLI Commands · JSON Schemas
   ┌─────────────────────────────────┴───────────────────────────────────────┐
-  │  Reify v0.3.0 C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit)  │
+  │  Reify v0.3.2 C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit)  │
   │  15 Core Modules + 3 Standalone/Experimental Modules · sandboxed `gate` │
   └─────────────────────────────────┬───────────────────────────────────────┘
                                     ▼  Vulkan 1.3/1.4 (Linux) · Metal (macOS) · 48 kHz Audio
@@ -79,14 +79,14 @@ Copy-on-write state arenas fork parallel timelines (`1.89 µs` branch switch and
 
 ### 4. Assets Optional & 100% SDK Universality (`0` Bundled Fonts)
 
-- **Bring your own assets or start from `0` bytes**: Load `GLB` characters (8-bone skinning, 64 morph targets, per-instance `ae/rig_pose_v1.h` poses), `KTX2`/`PNG` textures, and any UTF-8 `.ttf` font via `reify.scene_manifest/1` — or synthesize meshes (`ae::geo::op`), `256-byte` procedural PBR surfaces (`ae::surf`), clip-free locomotion (`ae::motion`, `ae::anim::kinematics`), standalone `48 kHz` deterministic modal/FDN room DSP (`ae::acoustics` — external WAV/OGG/MP3 file decoding is not bundled in `v0.3.0`), and `100,000`-particle deterministic VFX (`ae::vfx`) straight from C++ parameters.
+- **Bring your own assets or start from `0` bytes**: Load `GLB` characters (8-bone skinning, 64 morph targets, per-instance `ae/rig_pose_v1.h` poses), `KTX2`/`PNG` textures, and any UTF-8 `.ttf` font via `reify.scene_manifest/1` — or synthesize meshes (`ae::geo::op`), `256-byte` procedural PBR surfaces (`ae::surf`), clip-free locomotion (`ae::motion`, `ae::anim::kinematics`), standalone `48 kHz` deterministic modal/FDN room DSP (`ae::acoustics` — external WAV/OGG/MP3 file decoding is not bundled in `v0.3.2`), and `100,000`-particle deterministic VFX (`ae::vfx`) straight from C++ parameters.
 - **100% SDK Universality**: Prebuilt SDKs bundle **`0` regional `.ttf` fonts** (`NanumGothic.ttf` is strictly a repository test-only fixture and is excluded from distributed SDK installs). `ae::ui::FontAtlas` includes a built-in zero-file ASCII fallback, and games supply any UTF-8 `.ttf` font via `--font <path.ttf>`, `scene_manifest.json` (`font.path`), or `$REIFY_FONT_PATH`.
 
 ---
 
 ## Why Commercial Wrappers Are Gone — and Why Raw Code Isn't Enough
 
-**Asymmetric Difficulty — why commercial conveniences and store wizards are intentionally omitted.** Most of a `30 GB` traditional engine is cognitive prosthetics built for human hands and eyes: inspector docks, visual state graphs, `.meta` asset databases, and one-click store packaging wizards. Writing a thin packaging script, `CMakeLists.txt`, or JSON manifest is native text that coding agents generate effortlessly, whereas clicking through opaque GUI modals or untangling `.meta` caches slows them to a crawl. Reify drops those human-convenience layers forever so the core stays pure — while drawing an honest line between permanent omissions and low-level OS/graphics backends not yet built (such as native Windows `DX12` or mobile RHI), which are tracked transparently in [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) rather than excused away.
+**Asymmetric Difficulty — why commercial conveniences and store wizards are intentionally omitted.** Most of a `30 GB` traditional engine is cognitive prosthetics built for human hands and eyes: inspector docks, visual state graphs, `.meta` asset databases, and one-click store packaging wizards. Writing a thin packaging script, `CMakeLists.txt`, or JSON manifest is native text that coding agents generate effortlessly, whereas clicking through opaque GUI modals or untangling `.meta` caches slows them to a crawl. Reify drops those human-convenience layers forever so the core stays pure — while drawing an honest line between permanent omissions and low-level OS/graphics backends not yet built (such as native Windows `DX12` or mobile RHI), which are tracked transparently in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) rather than excused away.
 
 **The `SQLite` / `LLVM` Principle — why strong agents still want an engine over raw C++/SDL from scratch.** Capable coding models can certainly write a single-file prototype from scratch, just as a programmer *can* skip `SQLite` and roll raw file I/O. Raw game code starts breaking down during **multi-session iteration** across four irreducible physical boundaries:
 
@@ -113,7 +113,7 @@ Request only what you use (`find_package(Reify 0.3 CONFIG REQUIRED COMPONENTS co
 
 ## Try It in 30 Seconds
 
-Install the prebuilt CLI and relocatable SDK on macOS (Apple Silicon) or Linux (`x86_64`), or try the zero-install **`107 KB` C++23 `WASM32` deterministic multiverse** at **[reify-engine.dev/play/](https://reify-engine.dev/play/)**:
+Install the prebuilt CLI and relocatable SDK on macOS (Apple Silicon) or Linux (`x86_64`), or try the zero-install **`149 KB` (`47 KB` gzipped) C++23 `WASM32` deterministic multiverse** at **[reify-engine.dev/play/](https://reify-engine.dev/play/)**:
 
 ```sh
 # Homebrew (macOS Apple Silicon & Linux x86_64)
@@ -137,7 +137,7 @@ python3 ./my_game/verify.py
 <summary>Prefer building from source? (C++23, CMake 3.24+, Ninja)</summary>
 
 ```sh
-git clone --branch v0.3.0 https://github.com/reify-engine/reify.git && cd reify
+git clone --branch v0.3.2 https://github.com/reify-engine/reify.git && cd reify
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DAE_ENABLED_MODULES='core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus' \
   -DAE_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$HOME/.reify"
@@ -155,37 +155,37 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## Measured Evidence & Fit
 
-Reify is **`v0.3.0`** — every measured claim attaches hardware, workload, and sample count, and every unmeasured domain is explicitly disclosed in [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md):
+Reify is **`v0.3.2`** — every measured claim attaches hardware, workload, and sample count, and every unmeasured domain is explicitly disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md):
 
-### Agent Engineering Loop: Conventional vs. Reify `v0.3.0` (Measured)
+### Agent Engineering Loop: Conventional vs. Reify `v0.3.2` (Measured)
 
-| Stage | Conventional GUI / Raw Code Loop | Reify v0.3.0 Mechanical Loop (Measured) |
+| Stage | Conventional GUI / Raw Code Loop | Reify v0.3.2 Mechanical Loop (Measured) |
 |---|---|---|
 | **Scene & Bug Observation** | `2D` PNG screenshot guessing or ad-hoc `printf` recompiles | `reify inspect` & `why-invisible` real GPU `rgba8`/`depth`/`object_id`/`shadow` channels on Linux Vulkan & macOS Metal (`0 B / 0 ms` when off) |
 | **Multi-Session Regression Guard** | Prompt reminders or co-edited tests that drift silently | Isolated `ae_plugin_worker` sandbox + `reify gate` (`receipt.sha256`) + minimal counterexample shrinking (`rc=1` fail-closed) |
 | **State Branching & Replay** | `O(N)` serialization and `libm` float drift across CPUs | `1.89 µs` CoW timeline fork, `3.40M ticks/s` headless CPU (AMD EPYC 9B45, `32 MiB`), `4-way 0-bit` `Linux x86_64 Clang18/GCC13/ASan == Apple M4 Max ARM64`, `0` `libm` calls |
 | **Real-Time GPU Frame Clock** | Mixed offline/realtime claims without hardware bounds | Explicitly separated from sim clock: `1.271 ms` `1080p` offscreen Vulkan GPU `p50` (RTX PRO 6000); `600/600` live Metal `CAMetalLayer` frames on Apple M4 Max (`0` dropped, `0` NaN/Inf) |
-| **Footprint & Agent Onboarding** | `30+ GB` editor install and manual GUI project setup | Selective-link `core` (`0` external deps), `brew install`, `107 KB` WASM demo (`/play/`), `llms-full.txt`, and `29`-tool `MCP` stdio adapter |
+| **Footprint & Agent Onboarding** | `30+ GB` editor install and manual GUI project setup | Selective-link `core` (`0` external deps), `brew install`, `149 KB` (`47 KB` gzipped) WASM demo (`/play/`), `llms-full.txt`, and `29`-tool `MCP` stdio adapter |
 
 ### Honest Fit Matrix
 
-| Dimension | Strong Fit Today (v0.3.0) | Not the Right Tool (Yet) |
+| Dimension | Strong Fit Today (v0.3.2) | Not the Right Tool (Yet) |
 |---|---|---|
 | **Authoring Workflow** | Autonomous AI game construction, iteration, fuzzing & CI gating via `29`-command CLI / `MCP` | Human visual level, material, or timeline GUI editing (`0%` authoring GUI permanently by design) |
-| **Target Platforms** | macOS Apple Silicon (native `Metal` WSI + `ASIMD` JIT) & Linux `x86_64` (offscreen `Vulkan 1.3/1.4` + `AVX2` JIT) | Native Windows (`MSVC`/`DX12`), mobile (`iOS`/`Android`), consoles, Linux desktop X11/Wayland WSI ([`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)) |
+| **Target Platforms** | macOS Apple Silicon (native `Metal` WSI + `ASIMD` JIT) & Linux `x86_64` (offscreen `Vulkan 1.3/1.4` + `AVX2` JIT) | Native Windows (`MSVC`/`DX12`), mobile (`iOS`/`Android`), consoles, Linux desktop X11/Wayland WSI ([`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)) |
 | **Simulation & State** | Deterministic replay, `ae::consensus` in-memory rollback & `64-byte` session anchor, `explore` proofs, `208-byte` `C23/C++23/Rust/Zig` plugins | Turnkey OS network sockets, or zero-byte reversal for arbitrary lossy logic (`ae::sim::chrono` is strictly modular `Z / 2^64 Z`) |
 | **Assets & Audio** | Procedural synthesis (`ae::geo::op`, `ae::surf`, `ae::acoustics` `48 kHz` DSP) or `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` via `scene_manifest` | Bundled `WAV`/`OGG`/`MP3` file decoders, bundled regional fonts (`0` shipped), or art/fun scoring (`"visual_quality": "not_measured"`) |
 
 - **Verified Linux `x86_64` Matrix**: `GCP g4-standard-48` (AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, offscreen headless Vulkan 1.4, all 18 modules) — **`74/74` CTest PASS** across `Clang 18.1.3 Release` (`117.77 s`), `GCC 13.3.0 Release` (`118.42 s`), and `Clang 18.1.3 ASan+UBSan` (`282.71 s`, `0` engine leaks, `0` UB); `1080p` Vulkan `p50 1.271 ms` (`0.157 ms` CPU submit `p50`).
 - **Verified macOS `ARM64` Matrix**: Apple M4 Max (`16`-core `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, all 18 modules) — native Metal `play`, `inspect` (4 GPU channels), `why-invisible`, `vision-sheet`; `600/600` live `CAMetalLayer` WSI frames (`0` dropped, `0` NaN/Inf); `24/24` `ae_v03_playable_example_sdk_test` PASS; `19/19` 4-way 0-bit cross-ISA hash matches against Linux `x86_64`.
-- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`) and real-time GPU frame rendering (`1.271 ms` GPU `p50`) live on separate clocks; all unmeasured hardware, acoustics, and cross-model productivity domains are disclosed in [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md).
+- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`) and real-time GPU frame rendering (`1.271 ms` GPU `p50`) live on separate clocks; all unmeasured hardware, acoustics, and cross-model productivity domains are disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md).
 
 ---
 
 ## Links & License
 
 - **Website & Demos** — [reify-engine.dev](https://reify-engine.dev) · [Live Web Demo (`/play/`)](https://reify-engine.dev/play/) · [Docs & CLI Reference](https://reify-engine.dev/docs/) · [`llms.txt`](https://reify-engine.dev/llms.txt) · [`llms-full.txt`](https://reify-engine.dev/llms-full.txt)
-- **Specs & Agent Adapters** — [`adapters/mcp/reify_mcp_server.py`](adapters/mcp/reify_mcp_server.py) · [`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill) · [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md)
+- **Specs & Agent Adapters** — [`adapters/mcp/reify_mcp_server.py`](adapters/mcp/reify_mcp_server.py) · [`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill) · [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md)
 - **Community** — [GitHub Discussions](https://github.com/reify-engine/reify/discussions) · [Issues](https://github.com/reify-engine/reify/issues) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)
 
 Created by **[Moonsun Kim (@moonsunkim)](https://github.com/moonsunkim)** · **[X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)** — dual-licensed under **[Apache-2.0](LICENSE-APACHE)** or **[MIT](LICENSE-MIT)**.

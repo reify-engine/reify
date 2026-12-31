@@ -1,4 +1,4 @@
-// examples/v3_playable_3d/game.cpp — Reify v0.3.0 Pure SDK-Consumer Playable 3D Reference Game.
+// examples/v3_playable_3d/game.cpp — Reify v0.3.2 Pure SDK-Consumer Playable 3D Reference Game.
 // Exports: ae_game_v3_entry (ABI v3), ae_rig_pose_v1_entry (shared-mesh dual rigs),
 //          ae_cut_v1_entry (public/secret boundary), ae_dynamic_mesh_v1_entry (Dual-Contouring cleaved mesh).
 #include "ae/abi_v3.h"
@@ -362,7 +362,7 @@ void g_get_spec(AeGameSpecV3* out) {
     out->capability_flags = AE_CAP_BIT_3D_SCENE | AE_CAP_BIT_TEXT_UI | AE_CAP_BIT_AUDIO | AE_CAP_BIT_CUSTOM_INVARIANTS;
     out->coords = ae_coord_contract_default(); out->clock = ae_clock_init_60hz_48khz(0ULL);
     std::memcpy(out->game_id, "v3_playable_3d", 15u);
-    std::memcpy(out->version, "0.3.0", 6u);
+    std::memcpy(out->version, "0.3.2", 6u);
 }
 
 int g_create(uint64_t seed, const uint8_t* cfg, uint32_t cfg_len, const uint8_t* dp, uint32_t dp_len, void* buf) {

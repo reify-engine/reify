@@ -1,4 +1,4 @@
-# Reify v0.3.0 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
+# Reify v0.3.2 Official AI-Only Precompiled SDK & Engine Contract (ABI v3 Frozen)
 
 > **AI-Only Zero-Source-Edit Guarantee**: External AI agents and automation pipelines build, play, record, replay, diff, fuzz, inspect, and gate games strictly through the **relocatable precompiled SDK** (`<SDK_PREFIX>/include/`, `<SDK_PREFIX>/lib/`, Linux `<SDK_PREFIX>/share/reify/shaders/`, `<SDK_PREFIX>/bin/reify`), **frozen C23/C++23 zero-padding ABIs** (`ae/abi_v3.h`, `ae/scene/scene_abi.h`), **JSON Schemas** (`reify schema`), and **component-isolated selective CMake linking** (`find_package(Reify CONFIG REQUIRED COMPONENTS core sim ui audio)` — requesting only `core` or `core sim geo session` performs zero unrelated probes for Vulkan, Shaderc, PNG, OpenSSL, SDL3, or Jolt, and pure C23 projects can link `Reify::ae_core` / `Reify::core`). **You never need engine source files.**
 > **SDK Universality**: Installed SDKs do **not** bundle language-specific font files (`NanumGothic.ttf` is strictly a repository test-only fixture and is excluded from distributed SDK installs). Core UI keeps only its embedded zero-file ASCII fallback, while games supply any UTF-8 `.ttf` font via `scene_manifest.json` (`font.path`), `--font`, or `$REIFY_FONT_PATH`. Legacy/internal transition headers (`combat_feel.hpp`, `legacy_rules_abi.h`, `rules_v2_adapter.hpp`) are excluded from the public SDK install surface.
@@ -49,9 +49,9 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-r5-sdk-public`) 
 │       └── ae_factory.cmake  # `reify_game(...)`, `reify_game_plugin(...)`, `ae_apply_det_flags(...)`
 ├── docs/
 │   ├── REIFY_SDK.md          # Authoritative AI-only SDK reference
-│   ├── CHANGELOG.md          # Version release notes (`v0.3.0`)
+│   ├── CHANGELOG.md          # Version release notes (`v0.3.2`)
 │   ├── UNMEASURED.md         # Measured guarantees vs. unmeasured boundaries
-│   ├── UNMEASURED_v0.3.0.md  # Versioned snapshot identical to UNMEASURED.md
+│   ├── UNMEASURED_v0.3.2.md  # Versioned snapshot identical to UNMEASURED.md
 │   ├── SUPPORTED_MODULES.md  # Auto-generated platform module & external system dependency matrix
 │   ├── SUPPORTED_MODULES.json
 │   └── schemas/              # All Draft 2020-12 `.schema.json` files + `abi.layout.json`
@@ -102,7 +102,7 @@ External games link **only** the modules they declare (`-ffunction-sections -fda
 
 ### 2.1 Module Maturity & Scope Tiering
 
-To keep architectural boundaries transparent, Reify v0.3.0 explicitly separates **Core Production Modules** (hardened for full game loops and end-to-end verification) from **Standalone / Experimental Primitives** (scoped deterministic algorithms and offline/research tools):
+To keep architectural boundaries transparent, Reify v0.3.2 explicitly separates **Core Production Modules** (hardened for full game loops and end-to-end verification) from **Standalone / Experimental Primitives** (scoped deterministic algorithms and offline/research tools):
 
 | Tier | Modules / Subsystems | Scope & Operational Limits |
 |---|---|---|
@@ -173,7 +173,7 @@ Official binary: `<SDK_PREFIX>/bin/reify`. Every subcommand emits machine-readab
 
 | Command | Key Flags | Purpose & Output |
 |---|---|---|
-| `reify --version` | *(none)* | Prints `Reify 0.3.0`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
+| `reify --version` | *(none)* | Prints `Reify 0.3.2`, embedded `git_commit` (12-char) & `git_commit_full` (40-char) matching `ae_plugin_worker --version` and `<SDK>/REIFY_SDK_VERSION.json`, ABI v3 (`0x2aef63a7477ad85e`), scene ABI (`0xdd55abc5503b9d68`), `implicit_padding_bytes: 0`. |
 | `reify abi` | *(none)* | Live ABI introspection JSON (`abi_version: 3`, `abi_v3_layout_hash`, `scene_abi_layout_hash`, all struct `sizeof`/`alignof`/`offsets`). |
 | `reify --list-commands` | *(none)* | Lists all built-in and `CliCommandRegistry`-registered subcommands as structured JSON (`reify.cli_commands/1`). |
 | `reify schema` | `[--out <dir>]` / `--validate <file.json> --schema <name>` | Dumps all JSON Schemas (Draft 2020-12: `game.spec`, `policy`, `bundle`, `gate.verdict`, `abi.layout`, `modules`, `scene_manifest`) OR validates a JSON document against the single entry-point schema validator (`exit 0` on pass, `exit 1` with `SCHEMA_VIOLATION` / `issues` on failure). |

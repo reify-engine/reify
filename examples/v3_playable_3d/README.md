@@ -1,6 +1,6 @@
-# `v3_playable_3d` — Reify v0.3.0 Full-Stack Playable 3D Reference Sample
+# `v3_playable_3d` — Reify v0.3.2 Full-Stack Playable 3D Reference Sample
 
-A pure SDK-consumer `AeGameV3` plugin built strictly against an installed Reify `0.3.0` SDK via `find_package(Reify 0.3.0 CONFIG REQUIRED COMPONENTS core sim physics continuum)` with zero engine source access.
+A pure SDK-consumer `AeGameV3` plugin built strictly against an installed Reify `0.3.2` SDK via `find_package(Reify 0.3.2 CONFIG REQUIRED COMPONENTS core sim physics continuum)` with zero engine source access.
 
 ## Demonstrated Subsystems
 - **Windowed & Headless `reify play` (Linux Vulkan & macOS Metal)**: Continuous `WASD` movement (smooth release stop + diagonal partial release), `Space` jump, `1` dynamic physics projectile (`ae::physics::PhysicsWorld::add_dynamic_sphere` + lifetime `remove_body` cleanup with 0 body leaks), and `R` surgical barrier cleavage (`ae::continuum::matter::MatterVolume` + `ae::sim::crowd::EikonalCrowdWorld` pursuer re-routing through the new opening).
@@ -12,7 +12,7 @@ A pure SDK-consumer `AeGameV3` plugin built strictly against an installed Reify 
 ## Build & Play
 
 ```sh
-SDK=/path/to/reify-v0.3.0-sdk
+SDK=/path/to/reify-v0.3.2-sdk
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$SDK"
 cmake --build build -j4
 
