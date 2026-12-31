@@ -136,7 +136,7 @@ jobs:
             gcc-13 g++-13 \
             cmake ninja-build ccache pkg-config zstd \
             libpng-dev libssl-dev zlib1g-dev \
-            libvulkan-dev glslang-tools libshaderc-dev \
+            libvulkan-dev mesa-vulkan-drivers glslang-tools libshaderc-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols
@@ -571,6 +571,7 @@ jobs:
             bash scripts/sign_macos_release.sh \
               --target "${SDK_PREFIX}" \
               --mode adhoc \
+              --allow-sip-disabled-ci \
               --entitlements scripts/macos_entitlements.plist \
               --verify-negative-probe
           fi
