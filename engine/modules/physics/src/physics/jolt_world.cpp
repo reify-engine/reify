@@ -54,6 +54,16 @@ std::mutex g_jolt_init_mutex;
 int        g_jolt_ref_count = 0;
 
 inline JPH::Vec3  to_jph(core::Vec3 v) noexcept { return JPH::Vec3(v.x, v.y, v.z); }
+inline core::Vec3 canonicalize_vec3(core::Vec3 v) noexcept {
+    return {core::canonical_zero(v.x), core::canonical_zero(v.y), core::canonical_zero(v.z)};
+}
+inline BodyMaterialOptions canonicalize_material(BodyMaterialOptions m) noexcept {
+    m.friction        = core::canonical_zero(m.friction);
+    m.restitution     = core::canonical_zero(m.restitution);
+    m.linear_damping  = core::canonical_zero(m.linear_damping);
+    m.angular_damping = core::canonical_zero(m.angular_damping);
+    return m;
+}
 inline bool       try_to_jph_quat(core::Quat q, JPH::Quat& out) noexcept {
     if (!core::is_finite_f32(q.x) || !core::is_finite_f32(q.y) ||
         !core::is_finite_f32(q.z) || !core::is_finite_f32(q.w)) {
@@ -63,6 +73,18 @@ inline bool       try_to_jph_quat(core::Quat q, JPH::Quat& out) noexcept {
     if (!core::is_finite_f32(l2) || l2 <= 1e-12f) return false;
     const core::f32 inv = 1.0f / core::det_sqrt(l2);
     out = JPH::Quat(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+    return true;
+}
+// Validates an already-normalized unit quaternion and constructs JPH::Quat directly
+// without re-normalizing so creation-time joint frames survive rebuild bit-for-bit.
+inline bool       try_to_jph_unit_quat_exact(core::Quat q, JPH::Quat& out) noexcept {
+    if (!core::is_finite_f32(q.x) || !core::is_finite_f32(q.y) ||
+        !core::is_finite_f32(q.z) || !core::is_finite_f32(q.w)) {
+        return false;
+    }
+    const core::f32 l2 = ((q.x * q.x + q.y * q.y) + q.z * q.z) + q.w * q.w;
+    if (!core::is_finite_f32(l2) || std::fabs(l2 - 1.0f) > 1e-4f) return false;
+    out = JPH::Quat(q.x, q.y, q.z, q.w);
     return true;
 }
 inline bool valid_material_options(const BodyMaterialOptions& m) noexcept {
@@ -214,6 +236,29 @@ inline JPH::MotorSettings to_jph_motor(const JointMotorSettings& m) noexcept {
     return out;
 }
 
+inline JointDesc canonicalize_joint_desc(JointDesc d) noexcept {
+    d.anchor_a                             = canonicalize_vec3(d.anchor_a);
+    d.anchor_b                             = canonicalize_vec3(d.anchor_b);
+    d.axis_a                               = canonicalize_vec3(d.axis_a);
+    d.normal_a                             = canonicalize_vec3(d.normal_a);
+    d.axis_b                               = canonicalize_vec3(d.axis_b);
+    d.normal_b                             = canonicalize_vec3(d.normal_b);
+    d.limits_min                           = core::canonical_zero(d.limits_min);
+    d.limits_max                           = core::canonical_zero(d.limits_max);
+    d.max_friction                         = core::canonical_zero(d.max_friction);
+    d.limits_spring.frequency_or_stiffness = core::canonical_zero(d.limits_spring.frequency_or_stiffness);
+    d.limits_spring.damping                = core::canonical_zero(d.limits_spring.damping);
+    d.motor.spring.frequency_or_stiffness  = core::canonical_zero(d.motor.spring.frequency_or_stiffness);
+    d.motor.spring.damping                 = core::canonical_zero(d.motor.spring.damping);
+    d.motor.min_force_limit                = core::canonical_zero(d.motor.min_force_limit);
+    d.motor.max_force_limit                = core::canonical_zero(d.motor.max_force_limit);
+    d.motor.min_torque_limit               = core::canonical_zero(d.motor.min_torque_limit);
+    d.motor.max_torque_limit               = core::canonical_zero(d.motor.max_torque_limit);
+    d.motor.target_velocity                = core::canonical_zero(d.motor.target_velocity);
+    d.motor.target_position                = core::canonical_zero(d.motor.target_position);
+    return d;
+}
+
 inline bool validate_joint_desc(const JointDesc& d) noexcept {
     if (d.kind != JointKind::Fixed && d.kind != JointKind::Hinge &&
         d.kind != JointKind::Slider && d.kind != JointKind::Distance) {
@@ -330,12 +375,12 @@ inline JPH::Ref<JPH::TwoBodyConstraint> build_jolt_joint(const JointDesc& desc,
         s.mMotorSettings     = to_jph_motor(desc.motor);
         auto* hc = static_cast<JPH::HingeConstraint*>(s.Create(body_a, body_b));
         if (!hc) return nullptr;
+        hc->SetTargetAngularVelocity(core::canonical_zero(desc.motor.target_velocity));
+        hc->SetTargetAngle(core::canonical_zero(desc.motor.target_position));
         if (desc.motor.mode == JointMotorMode::Velocity) {
             hc->SetMotorState(JPH::EMotorState::Velocity);
-            hc->SetTargetAngularVelocity(desc.motor.target_velocity);
         } else if (desc.motor.mode == JointMotorMode::Position) {
             hc->SetMotorState(JPH::EMotorState::Position);
-            hc->SetTargetAngle(desc.motor.target_position);
         } else {
             hc->SetMotorState(JPH::EMotorState::Off);
         }
@@ -369,12 +414,12 @@ inline JPH::Ref<JPH::TwoBodyConstraint> build_jolt_joint(const JointDesc& desc,
         s.mMotorSettings    = to_jph_motor(desc.motor);
         auto* sc = static_cast<JPH::SliderConstraint*>(s.Create(body_a, body_b));
         if (!sc) return nullptr;
+        sc->SetTargetVelocity(core::canonical_zero(desc.motor.target_velocity));
+        sc->SetTargetPosition(core::canonical_zero(desc.motor.target_position));
         if (desc.motor.mode == JointMotorMode::Velocity) {
             sc->SetMotorState(JPH::EMotorState::Velocity);
-            sc->SetTargetVelocity(desc.motor.target_velocity);
         } else if (desc.motor.mode == JointMotorMode::Position) {
             sc->SetMotorState(JPH::EMotorState::Position);
-            sc->SetTargetPosition(desc.motor.target_position);
         } else {
             sc->SetMotorState(JPH::EMotorState::Off);
         }
@@ -550,13 +595,23 @@ enum class JoltPreflightResult : core::u8 {
     Invalid,
 };
 
+struct ExpectedJointState {
+    JointKind      kind            = JointKind::Fixed;
+    JointMotorMode motor_mode      = JointMotorMode::Off;
+    core::f32      target_velocity = 0.0f;
+    core::f32      target_position = 0.0f;
+};
+
 // Read-only pre-flight validator matching Jolt v5.7.0 PhysicsSystem::SaveState/RestoreState
-// wire layout. Rejects truncated, trailing-byte, or unknown-BodyID streams BEFORE mutating
-// live physics state without incurring a full SaveState backup on every fast-path restore.
+// wire layout (including ConstraintManager + Fixed/Hinge/Slider/Distance constraints).
+// Rejects truncated, trailing-byte, unknown-BodyID, invalid-bool, missing-constraint, or
+// conflicting-motor-target streams BEFORE mutating live physics state.
 JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
                                                 const PhysicsWorldConfig& cfg,
+                                                const std::vector<ExpectedJointState>& expected_joints,
                                                 const core::u8* ptr,
                                                 core::usize len) noexcept {
+    static_assert(sizeof(bool) == 1u, "Jolt Constraint::mEnabled expects 1-byte bool");
     if (!ptr || len < sizeof(JPH::EStateRecorderState)) return JoltPreflightResult::Invalid;
     core::usize pos = 0u;
     auto skip = [&](core::usize n) noexcept -> bool {
@@ -568,6 +623,13 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
         if (sizeof(out) > len - pos) return false;
         std::memcpy(&out, ptr + pos, sizeof(out));
         pos += sizeof(out);
+        return true;
+    };
+    auto read_finite_f32s = [&](core::usize count) noexcept -> bool {
+        for (core::usize k = 0u; k < count; ++k) {
+            core::f32 v = 0.0f;
+            if (!read_raw(v) || !core::is_finite_f32(v)) return false;
+        }
         return true;
     };
 
@@ -584,6 +646,8 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
     if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Global)) {
         if (!skip(sizeof(float) + kVec3WireBytes)) return JoltPreflightResult::Invalid;
     }
+
+    bool needs_backup = false;
 
     if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Bodies)) {
         core::u32 num_bodies = 0u;
@@ -656,11 +720,65 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
     if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Constraints)) {
         core::u32 num_constraints = 0u;
         if (!read_raw(num_constraints)) return JoltPreflightResult::Invalid;
-        if (num_constraints > 0u) return JoltPreflightResult::NeedsBackupFallback;
+        if (num_constraints != expected_joints.size()) return JoltPreflightResult::Invalid;
+        if (num_constraints > 0u) {
+            needs_backup = true;
+            std::vector<core::u8> seen_cidx(expected_joints.size(), 0u);
+            for (core::u32 idx = 0u; idx < num_constraints; ++idx) {
+                core::u32 cidx = 0u;
+                core::u8 enabled_byte = 0u;
+                if (!read_raw(cidx) || cidx >= expected_joints.size() || seen_cidx[cidx] != 0u) {
+                    return JoltPreflightResult::Invalid;
+                }
+                seen_cidx[cidx] = 1u;
+                if (!read_raw(enabled_byte) || enabled_byte > 1u) {
+                    return JoltPreflightResult::Invalid;
+                }
+
+                const ExpectedJointState& ej = expected_joints[cidx];
+                if (ej.kind == JointKind::Fixed) {
+                    // RotationConstraintPart (Vec3) + PointConstraintPart (Vec3)
+                    if (!read_finite_f32s(6u)) return JoltPreflightResult::Invalid;
+                } else if (ej.kind == JointKind::Distance) {
+                    // AxisConstraintPart (float) + mWorldSpaceNormal (Vec3)
+                    if (!read_finite_f32s(4u)) return JoltPreflightResult::Invalid;
+                } else if (ej.kind == JointKind::Hinge || ej.kind == JointKind::Slider) {
+                    // Motor(float) + Vector<2>(2*float) + Vec3(3*float) + Limits(float)
+                    constexpr core::usize kPartFloatCount =
+                        1u + (sizeof(JPH::Vector<2>) / sizeof(float)) + 3u + 1u;
+                    if (!read_finite_f32s(kPartFloatCount)) return JoltPreflightResult::Invalid;
+
+                    JPH::EMotorState mstate{};
+                    core::f32 jolt_vel = 0.0f, jolt_pos = 0.0f;
+                    if (!read_raw(mstate) || !read_raw(jolt_vel) || !read_raw(jolt_pos)) {
+                        return JoltPreflightResult::Invalid;
+                    }
+                    const JPH::EMotorState expected_mstate =
+                        (ej.motor_mode == JointMotorMode::Velocity) ? JPH::EMotorState::Velocity
+                        : ((ej.motor_mode == JointMotorMode::Position) ? JPH::EMotorState::Position
+                                                                       : JPH::EMotorState::Off);
+                    if (mstate != expected_mstate ||
+                        !core::is_finite_f32(jolt_vel) || !core::is_finite_f32(jolt_pos)) {
+                        return JoltPreflightResult::Invalid;
+                    }
+                    if (core::f32_to_bits(core::canonical_zero(jolt_vel)) !=
+                            core::f32_to_bits(core::canonical_zero(ej.target_velocity)) ||
+                        core::f32_to_bits(core::canonical_zero(jolt_pos)) !=
+                            core::f32_to_bits(core::canonical_zero(ej.target_position))) {
+                        return JoltPreflightResult::Invalid;
+                    }
+                } else {
+                    return JoltPreflightResult::Invalid;
+                }
+            }
+        }
+    } else if (!expected_joints.empty()) {
+        return JoltPreflightResult::Invalid;
     }
 
     if (pos != len) return JoltPreflightResult::Invalid;
-    return JoltPreflightResult::ExactValidNoBackup;
+    return needs_backup ? JoltPreflightResult::NeedsBackupFallback
+                        : JoltPreflightResult::ExactValidNoBackup;
 }
 
 enum class TrackedShapeKind : core::u8 {
@@ -1159,7 +1277,7 @@ struct PhysicsWorld::Impl {
 
     [[nodiscard]] bool has_v5_primitives() const noexcept {
         if (!joints.empty() || !free_joint_slots.empty() || next_joint_seq > 1u) return true;
-        if (!active_sensors.empty() || !pending_sensor_exits.empty()) return true;
+        if (!active_sensors.empty() || !pending_sensor_exits.empty() || !step_sensor_events.empty()) return true;
         for (const auto& tb : bodies) {
             if (!tb.alive || !ObjectLayers::is_layer_a(tb.layer)) continue;
             if (tb.is_sensor != 0u) return true;
@@ -1587,12 +1705,13 @@ struct PhysicsWorld::Impl {
             core::u8  is_sensor     = 0u;
             core::f32 convex_radius = 0.0f;
         };
-        std::vector<BodyV5Meta>              body_meta;
-        core::u64                            next_joint_seq = 1u;
-        std::vector<core::u32>               free_joint_slots;
-        std::vector<TrackedJoint>            joints;
+        std::vector<BodyV5Meta>                body_meta;
+        core::u64                              next_joint_seq = 1u;
+        std::vector<core::u32>                 free_joint_slots;
+        std::vector<TrackedJoint>              joints;
         std::map<ActiveSensorKey, SensorEvent> active_sensors;
-        std::vector<SensorEvent>             pending_sensor_exits;
+        std::vector<SensorEvent>               pending_sensor_exits;
+        std::vector<SensorEvent>               step_sensor_events;
     };
 
     static bool sensor_event_less(const SensorEvent& a, const SensorEvent& b) noexcept {
@@ -1695,10 +1814,11 @@ struct PhysicsWorld::Impl {
     }
 
     static bool joint_desc_immutable_equal(const JointDesc& a, const JointDesc& b) noexcept {
-        auto v3_eq = [](const core::Vec3& u, const core::Vec3& v) noexcept {
-            return core::f32_to_bits(u.x) == core::f32_to_bits(v.x) &&
-                   core::f32_to_bits(u.y) == core::f32_to_bits(v.y) &&
-                   core::f32_to_bits(u.z) == core::f32_to_bits(v.z);
+        auto f_eq = [](core::f32 x, core::f32 y) noexcept {
+            return core::f32_to_bits(core::canonical_zero(x)) == core::f32_to_bits(core::canonical_zero(y));
+        };
+        auto v3_eq = [&](const core::Vec3& u, const core::Vec3& v) noexcept {
+            return f_eq(u.x, v.x) && f_eq(u.y, v.y) && f_eq(u.z, v.z);
         };
         return a.kind == b.kind &&
                a.space == b.space &&
@@ -1709,21 +1829,19 @@ struct PhysicsWorld::Impl {
                v3_eq(a.anchor_a, b.anchor_a) && v3_eq(a.anchor_b, b.anchor_b) &&
                v3_eq(a.axis_a, b.axis_a) && v3_eq(a.normal_a, b.normal_a) &&
                v3_eq(a.axis_b, b.axis_b) && v3_eq(a.normal_b, b.normal_b) &&
-               core::f32_to_bits(a.limits_min) == core::f32_to_bits(b.limits_min) &&
-               core::f32_to_bits(a.limits_max) == core::f32_to_bits(b.limits_max) &&
-               core::f32_to_bits(a.max_friction) == core::f32_to_bits(b.max_friction) &&
+               f_eq(a.limits_min, b.limits_min) &&
+               f_eq(a.limits_max, b.limits_max) &&
+               f_eq(a.max_friction, b.max_friction) &&
                a.limits_spring.mode == b.limits_spring.mode &&
-               core::f32_to_bits(a.limits_spring.frequency_or_stiffness) ==
-                   core::f32_to_bits(b.limits_spring.frequency_or_stiffness) &&
-               core::f32_to_bits(a.limits_spring.damping) == core::f32_to_bits(b.limits_spring.damping) &&
+               f_eq(a.limits_spring.frequency_or_stiffness, b.limits_spring.frequency_or_stiffness) &&
+               f_eq(a.limits_spring.damping, b.limits_spring.damping) &&
                a.motor.spring.mode == b.motor.spring.mode &&
-               core::f32_to_bits(a.motor.spring.frequency_or_stiffness) ==
-                   core::f32_to_bits(b.motor.spring.frequency_or_stiffness) &&
-               core::f32_to_bits(a.motor.spring.damping) == core::f32_to_bits(b.motor.spring.damping) &&
-               core::f32_to_bits(a.motor.min_force_limit) == core::f32_to_bits(b.motor.min_force_limit) &&
-               core::f32_to_bits(a.motor.max_force_limit) == core::f32_to_bits(b.motor.max_force_limit) &&
-               core::f32_to_bits(a.motor.min_torque_limit) == core::f32_to_bits(b.motor.min_torque_limit) &&
-               core::f32_to_bits(a.motor.max_torque_limit) == core::f32_to_bits(b.motor.max_torque_limit);
+               f_eq(a.motor.spring.frequency_or_stiffness, b.motor.spring.frequency_or_stiffness) &&
+               f_eq(a.motor.spring.damping, b.motor.spring.damping) &&
+               f_eq(a.motor.min_force_limit, b.motor.min_force_limit) &&
+               f_eq(a.motor.max_force_limit, b.motor.max_force_limit) &&
+               f_eq(a.motor.min_torque_limit, b.motor.min_torque_limit) &&
+               f_eq(a.motor.max_torque_limit, b.motor.max_torque_limit);
     }
 
     static bool body_requires_v5_meta(const TrackedBody& tb) noexcept {
@@ -1799,12 +1917,21 @@ struct PhysicsWorld::Impl {
         for (const auto& ev : sorted_exits) {
             write_sensor_event(w, ev);
         }
+
+        // 5. Canonical sorted unpolled step sensor events
+        std::vector<SensorEvent> sorted_step_events = step_sensor_events;
+        std::sort(sorted_step_events.begin(), sorted_step_events.end(), sensor_event_less);
+        w.write_u32(static_cast<core::u32>(sorted_step_events.size()));
+        for (const auto& ev : sorted_step_events) {
+            write_sensor_event(w, ev);
+        }
     }
 
     static bool read_topo_extensions(
         core::LeReader& tr,
         core::u32 snap_version,
         core::u32 max_bodies_limit,
+        core::u32 saved_next_gen,
         const std::vector<TrackedBody>& target_bodies,
         std::map<ActiveContactKey, PhysicsContactEvent>& out_active_contacts,
         std::vector<PhysicsContactEvent>& out_pending_seps,
@@ -1841,7 +1968,11 @@ struct PhysicsWorld::Impl {
                     ev.body_a >= target_bodies.size() || ev.body_b >= target_bodies.size() ||
                     !target_bodies[ev.body_a].alive || !target_bodies[ev.body_b].alive ||
                     !ObjectLayers::is_layer_a(target_bodies[ev.body_a].layer) ||
-                    !ObjectLayers::is_layer_a(target_bodies[ev.body_b].layer)) {
+                    !ObjectLayers::is_layer_a(target_bodies[ev.body_b].layer) ||
+                    target_bodies[ev.body_a].layer == ObjectLayers::kGameplaySensor ||
+                    target_bodies[ev.body_b].layer == ObjectLayers::kGameplaySensor ||
+                    target_bodies[ev.body_a].is_sensor != 0u ||
+                    target_bodies[ev.body_b].is_sensor != 0u) {
                     return false;
                 }
                 const ActiveContactKey key{ev.body_a, ev.body_b, ev.sub_shape_key};
@@ -1907,7 +2038,7 @@ struct PhysicsWorld::Impl {
         core::u32 v5_ver = 0u;
         if (!tr.read_u32(v5_ver) || v5_ver != kPhysV5ExtVersion) return false;
 
-        // 1. Per-body v5 metadata (reject duplicates or non-Layer-A slots)
+        // 1. Per-body v5 metadata (reject duplicates, non-Layer-A slots, or sensor/layer mismatch)
         core::u32 v5_body_cnt = 0u;
         if (!tr.read_u32(v5_body_cnt) || v5_body_cnt > target_bodies.size()) return false;
         out_v5.body_meta.reserve(v5_body_cnt);
@@ -1920,7 +2051,8 @@ struct PhysicsWorld::Impl {
             if (bm.slot_idx >= target_bodies.size() || seen_v5_body[bm.slot_idx] != 0u ||
                 !target_bodies[bm.slot_idx].alive ||
                 !ObjectLayers::is_layer_a(target_bodies[bm.slot_idx].layer) ||
-                !core::is_finite_f32(bm.convex_radius) || bm.convex_radius < 0.0f || bm.is_sensor > 1u) {
+                !core::is_finite_f32(bm.convex_radius) || bm.convex_radius < 0.0f || bm.is_sensor > 1u ||
+                (bm.is_sensor != 0u) != (target_bodies[bm.slot_idx].layer == ObjectLayers::kGameplaySensor)) {
                 return false;
             }
             seen_v5_body[bm.slot_idx] = 1u;
@@ -1985,7 +2117,8 @@ struct PhysicsWorld::Impl {
                 return false;
             }
             JPH::Quat qa_chk, qb_chk;
-            if (!try_to_jph_quat(tj.body_a_join_rot, qa_chk) || !try_to_jph_quat(tj.body_b_join_rot, qb_chk)) {
+            if (!try_to_jph_unit_quat_exact(tj.body_a_join_rot, qa_chk) ||
+                !try_to_jph_unit_quat_exact(tj.body_b_join_rot, qb_chk)) {
                 return false;
             }
         }
@@ -1996,7 +2129,13 @@ struct PhysicsWorld::Impl {
             seen_free_j[s] = 1u;
         }
 
-        // 3. Active sensor overlaps (strictly canonical ascending order)
+        auto slot_is_sensor = [&](core::u32 slot) noexcept -> bool {
+            return slot < target_bodies.size() &&
+                   target_bodies[slot].alive &&
+                   target_bodies[slot].layer == ObjectLayers::kGameplaySensor;
+        };
+
+        // 3. Active sensor overlaps (strictly canonical ascending order; endpoint 1 sensor, endpoint 2 non-sensor)
         core::u32 as_cnt = 0u;
         if (!tr.read_u32(as_cnt)) return false;
         if (static_cast<core::usize>(as_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
@@ -2005,13 +2144,16 @@ struct PhysicsWorld::Impl {
         for (core::u32 i = 0u; i < as_cnt; ++i) {
             SensorEvent ev{};
             if (!read_sensor_event(tr, ev)) return false;
-            if (ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
+            if ((ev.kind != SensorEventKind::Enter && ev.kind != SensorEventKind::Stay) ||
+                ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
                 ev.sensor.index == ev.other.index ||
+                ev.sensor.generation == 0u || ev.other.generation == 0u ||
                 !target_bodies[ev.sensor.index].alive || !target_bodies[ev.other.index].alive ||
                 !ObjectLayers::is_layer_a(target_bodies[ev.sensor.index].layer) ||
                 !ObjectLayers::is_layer_a(target_bodies[ev.other.index].layer) ||
                 ev.sensor.generation != target_bodies[ev.sensor.index].generation ||
-                ev.other.generation != target_bodies[ev.other.index].generation) {
+                ev.other.generation != target_bodies[ev.other.index].generation ||
+                !slot_is_sensor(ev.sensor.index) || slot_is_sensor(ev.other.index)) {
                 return false;
             }
             const ActiveSensorKey sk{ev.sensor.index, ev.other.index, ev.sub_shape_key};
@@ -2021,7 +2163,36 @@ struct PhysicsWorld::Impl {
             out_v5.active_sensors.emplace(sk, ev);
         }
 
-        // 4. Pending sensor removal exits
+        auto validate_sensor_event_endpoints = [&](const SensorEvent& ev, bool require_at_least_one_dead) noexcept -> bool {
+            if (ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
+                ev.sensor.index == ev.other.index ||
+                ev.sensor.generation == 0u || ev.other.generation == 0u) {
+                return false;
+            }
+            if (saved_next_gen > 1u &&
+                (ev.sensor.generation >= saved_next_gen || ev.other.generation >= saved_next_gen)) {
+                return false;
+            }
+            const TrackedBody& tbS = target_bodies[ev.sensor.index];
+            const TrackedBody& tbO = target_bodies[ev.other.index];
+            if (ev.sensor.generation > tbS.generation || ev.other.generation > tbO.generation) {
+                return false;
+            }
+            const bool sensor_alive_match = (tbS.alive && tbS.generation == ev.sensor.generation);
+            const bool other_alive_match  = (tbO.alive && tbO.generation == ev.other.generation);
+            if (require_at_least_one_dead && sensor_alive_match && other_alive_match) {
+                return false;
+            }
+            if (sensor_alive_match) {
+                if (!ObjectLayers::is_layer_a(tbS.layer) || !slot_is_sensor(ev.sensor.index)) return false;
+            }
+            if (other_alive_match) {
+                if (!ObjectLayers::is_layer_a(tbO.layer) || slot_is_sensor(ev.other.index)) return false;
+            }
+            return true;
+        };
+
+        // 4. Pending sensor removal exits (non-zero bounded generations + role validation)
         core::u32 pse_cnt = 0u;
         if (!tr.read_u32(pse_cnt)) return false;
         if (static_cast<core::usize>(pse_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
@@ -2029,12 +2200,30 @@ struct PhysicsWorld::Impl {
         for (core::u32 i = 0u; i < pse_cnt; ++i) {
             SensorEvent ev{};
             if (!read_sensor_event(tr, ev)) return false;
-            if (ev.kind != SensorEventKind::Exit ||
-                ev.sensor.index >= target_bodies.size() || ev.other.index >= target_bodies.size() ||
-                ev.sensor.index == ev.other.index) {
+            if (ev.kind != SensorEventKind::Exit || !validate_sensor_event_endpoints(ev, true)) {
+                return false;
+            }
+            if (i > 0u && !sensor_event_less(out_v5.pending_sensor_exits.back(), ev)) {
                 return false;
             }
             out_v5.pending_sensor_exits.push_back(ev);
+        }
+
+        // 5. Unpolled step sensor events queue (canonical non-decreasing order + endpoint validation)
+        core::u32 se_cnt = 0u;
+        if (!tr.read_u32(se_cnt)) return false;
+        if (static_cast<core::usize>(se_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
+        out_v5.step_sensor_events.reserve(se_cnt);
+        for (core::u32 i = 0u; i < se_cnt; ++i) {
+            SensorEvent ev{};
+            if (!read_sensor_event(tr, ev)) return false;
+            if (!validate_sensor_event_endpoints(ev, false)) {
+                return false;
+            }
+            if (i > 0u && sensor_event_less(ev, out_v5.step_sensor_events.back())) {
+                return false;
+            }
+            out_v5.step_sensor_events.push_back(ev);
         }
 
         return tr.remaining() == 0u;
@@ -2057,9 +2246,10 @@ struct PhysicsWorld::Impl {
         StagedContactRing& out_ring,
         std::vector<StagedJointMotor>& out_joint_motors,
         std::map<ActiveSensorKey, SensorEvent>& out_active_sensors,
-        std::vector<SensorEvent>& out_pending_sensor_exits) const noexcept {
+        std::vector<SensorEvent>& out_pending_sensor_exits,
+        std::vector<SensorEvent>& out_step_sensor_events) const noexcept {
         StagedV5Extension v5{};
-        if (!read_topo_extensions(tr, snap_version, cfg.max_bodies, bodies,
+        if (!read_topo_extensions(tr, snap_version, cfg.max_bodies, next_gen, bodies,
                                   out_active, out_pending, out_ring, v5)) {
             return false;
         }
@@ -2112,12 +2302,17 @@ struct PhysicsWorld::Impl {
                 });
             }
             for (const auto& kv : v5.active_sensors) {
-                if (bodies[kv.second.sensor.index].is_sensor == 0u) return false;
+                if (bodies[kv.second.sensor.index].is_sensor == 0u ||
+                    bodies[kv.second.other.index].is_sensor != 0u) {
+                    return false;
+                }
             }
             out_active_sensors       = std::move(v5.active_sensors);
             out_pending_sensor_exits = std::move(v5.pending_sensor_exits);
+            out_step_sensor_events   = std::move(v5.step_sensor_events);
         } else {
             if (has_v5_primitives()) return false;
+            out_step_sensor_events.clear();
         }
         return true;
     }
@@ -2132,7 +2327,8 @@ struct PhysicsWorld::Impl {
         StagedContactRing& out_ring,
         std::vector<StagedJointMotor>& out_joint_motors,
         std::map<ActiveSensorKey, SensorEvent>& out_active_sensors,
-        std::vector<SensorEvent>& out_pending_sensor_exits) const noexcept {
+        std::vector<SensorEvent>& out_pending_sensor_exits,
+        std::vector<SensorEvent>& out_step_sensor_events) const noexcept {
         out_meta.clear();
         out_active.clear();
         out_pending.clear();
@@ -2140,6 +2336,7 @@ struct PhysicsWorld::Impl {
         out_joint_motors.clear();
         out_active_sensors.clear();
         out_pending_sensor_exits.clear();
+        out_step_sensor_events.clear();
         if (topo_ptr == nullptr || topo_len == 0u) return false;
 
         // Fast path: when topology_bytes_dirty is false and the snapshot's base topology prefix matches
@@ -2152,7 +2349,7 @@ struct PhysicsWorld::Impl {
                                    topo_len - cached_topology_bytes.size());
             return parse_and_validate_same_topo_extensions(
                 snap_version, tail_tr, out_active, out_pending, out_ring,
-                out_joint_motors, out_active_sensors, out_pending_sensor_exits);
+                out_joint_motors, out_active_sensors, out_pending_sensor_exits, out_step_sensor_events);
         }
 
         core::LeReader tr(topo_ptr, topo_len);
@@ -2349,7 +2546,7 @@ struct PhysicsWorld::Impl {
 
         return parse_and_validate_same_topo_extensions(
             snap_version, tr, out_active, out_pending, out_ring,
-            out_joint_motors, out_active_sensors, out_pending_sensor_exits);
+            out_joint_motors, out_active_sensors, out_pending_sensor_exits, out_step_sensor_events);
     }
 
     void apply_staged_joint_motors(const std::vector<StagedJointMotor>& staged_motors) noexcept {
@@ -2596,6 +2793,12 @@ struct PhysicsWorld::Impl {
                 w.write_u64(tj.creation_seq);
                 w.write_u32(tj.body_a_slot);
                 w.write_u32(tj.body_b_slot);
+                w.write_f32(tj.body_a_join_pos.x); w.write_f32(tj.body_a_join_pos.y); w.write_f32(tj.body_a_join_pos.z);
+                w.write_f32(tj.body_a_join_rot.x); w.write_f32(tj.body_a_join_rot.y);
+                w.write_f32(tj.body_a_join_rot.z); w.write_f32(tj.body_a_join_rot.w);
+                w.write_f32(tj.body_b_join_pos.x); w.write_f32(tj.body_b_join_pos.y); w.write_f32(tj.body_b_join_pos.z);
+                w.write_f32(tj.body_b_join_rot.x); w.write_f32(tj.body_b_join_rot.y);
+                w.write_f32(tj.body_b_join_rot.z); w.write_f32(tj.body_b_join_rot.w);
                 w.write_u8(static_cast<core::u8>(tj.desc.kind));
                 w.write_u8(static_cast<core::u8>(tj.desc.space));
                 w.write_u8(tj.desc.auto_detect_point);
@@ -2902,6 +3105,7 @@ struct PhysicsWorld::Impl {
     }
 
     void finalize_sensor_events() noexcept {
+        const bool had_v5 = has_v5_primitives();
         step_sensor_events.clear();
         if (!pending_sensor_exits.empty()) {
             step_sensor_events.insert(step_sensor_events.end(),
@@ -2985,6 +3189,9 @@ struct PhysicsWorld::Impl {
         }
 
         std::sort(step_sensor_events.begin(), step_sensor_events.end(), sensor_event_less);
+        if (had_v5 != has_v5_primitives()) {
+            topology_dirty = true;
+        }
     }
 
     [[nodiscard]] std::vector<SurfaceHit> collect_raycast_hits(core::Vec3 origin, core::Vec3 dir,
@@ -3217,12 +3424,14 @@ BodyHandle PhysicsWorld::add_static_box(core::Vec3 center, core::Vec3 half_exten
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
+    const BodyMaterialOptions mat = canonicalize_material(material);
+
     JPH::BodyCreationSettings bcs(
         shape_res.Get(), JPH::RVec3(center.x, center.y, center.z), JPH::Quat::sIdentity(),
         JPH::EMotionType::Static, ObjectLayers::kStaticWorld
     );
-    bcs.mFriction    = material.friction;
-    bcs.mRestitution = material.restitution;
+    bcs.mFriction    = mat.friction;
+    bcs.mRestitution = mat.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3241,8 +3450,8 @@ BodyHandle PhysicsWorld::add_static_box(core::Vec3 center, core::Vec3 half_exten
     tb.dim1            = half_extents.y;
     tb.dim2            = half_extents.z;
     tb.mass            = 0.0f;
-    tb.friction        = material.friction;
-    tb.restitution     = material.restitution;
+    tb.friction        = mat.friction;
+    tb.restitution     = mat.restitution;
     tb.linear_damping  = 0.0f;
     tb.angular_damping = 0.0f;
     tb.gravity_factor  = 0.0f;
@@ -3636,9 +3845,11 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
+    const BodyMaterialOptions mat = canonicalize_material(material);
+
     if (visual_layer_b) {
         if (!impl_->ensure_visual_world()) return {};
-        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, material);
+        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, mat);
     }
 
     JPH::BodyCreationSettings bcs(
@@ -3647,10 +3858,10 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     );
     bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
     bcs.mMassPropertiesOverride.mMass = mass;
-    bcs.mLinearDamping                = material.linear_damping;
-    bcs.mAngularDamping               = material.angular_damping;
-    bcs.mFriction                     = material.friction;
-    bcs.mRestitution                  = material.restitution;
+    bcs.mLinearDamping                = mat.linear_damping;
+    bcs.mAngularDamping               = mat.angular_damping;
+    bcs.mFriction                     = mat.friction;
+    bcs.mRestitution                  = mat.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3669,10 +3880,10 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     tb.dim1                  = half_extents.y;
     tb.dim2                  = half_extents.z;
     tb.mass                  = mass;
-    tb.friction              = material.friction;
-    tb.restitution           = material.restitution;
-    tb.linear_damping        = material.linear_damping;
-    tb.angular_damping       = material.angular_damping;
+    tb.friction              = mat.friction;
+    tb.restitution           = mat.restitution;
+    tb.linear_damping        = mat.linear_damping;
+    tb.angular_damping       = mat.angular_damping;
     tb.characteristic_radius = std::min(half_extents.x, std::min(half_extents.y, half_extents.z));
     tb.gravity_factor        = 1.0f;
     if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
@@ -3701,9 +3912,11 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
+    const BodyMaterialOptions mat = canonicalize_material(material);
+
     if (visual_layer_b) {
         if (!impl_->ensure_visual_world()) return {};
-        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, material);
+        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, mat);
     }
 
     JPH::BodyCreationSettings bcs(
@@ -3712,10 +3925,10 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     );
     bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
     bcs.mMassPropertiesOverride.mMass = mass;
-    bcs.mLinearDamping                = material.linear_damping;
-    bcs.mAngularDamping               = material.angular_damping;
-    bcs.mFriction                     = material.friction;
-    bcs.mRestitution                  = material.restitution;
+    bcs.mLinearDamping                = mat.linear_damping;
+    bcs.mAngularDamping               = mat.angular_damping;
+    bcs.mFriction                     = mat.friction;
+    bcs.mRestitution                  = mat.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3734,10 +3947,10 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     tb.dim1                  = 0.0f;
     tb.dim2                  = 0.0f;
     tb.mass                  = mass;
-    tb.friction              = material.friction;
-    tb.restitution           = material.restitution;
-    tb.linear_damping        = material.linear_damping;
-    tb.angular_damping       = material.angular_damping;
+    tb.friction              = mat.friction;
+    tb.restitution           = mat.restitution;
+    tb.linear_damping        = mat.linear_damping;
+    tb.angular_damping       = mat.angular_damping;
     tb.characteristic_radius = radius;
     tb.gravity_factor        = 1.0f;
     if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
@@ -3765,12 +3978,14 @@ BodyHandle PhysicsWorld::add_kinematic_box(core::Vec3 pos, core::Vec3 half_exten
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
+    const BodyMaterialOptions mat = canonicalize_material(material);
+
     JPH::BodyCreationSettings bcs(
         shape_res.Get(), JPH::RVec3(pos.x, pos.y, pos.z), JPH::Quat::sIdentity(),
         JPH::EMotionType::Kinematic, ObjectLayers::kGameplayKinematic
     );
-    bcs.mFriction    = material.friction;
-    bcs.mRestitution = material.restitution;
+    bcs.mFriction    = mat.friction;
+    bcs.mRestitution = mat.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3789,8 +4004,8 @@ BodyHandle PhysicsWorld::add_kinematic_box(core::Vec3 pos, core::Vec3 half_exten
     tb.dim1           = half_extents.y;
     tb.dim2           = half_extents.z;
     tb.mass           = 0.0f;
-    tb.friction       = material.friction;
-    tb.restitution    = material.restitution;
+    tb.friction       = mat.friction;
+    tb.restitution    = mat.restitution;
     tb.gravity_factor = 1.0f;
     const core::u32 idx = impl_->register_tracked_body(tb);
     return BodyHandle{idx, gen};
@@ -3937,12 +4152,14 @@ BodyHandle PhysicsWorld::add_body(const BodyDesc& desc) noexcept {
         layer = is_sensor ? ObjectLayers::kGameplaySensor : ObjectLayers::kGameplayDynamic;
     }
 
+    const BodyMaterialOptions mat = canonicalize_material(desc.material);
+
     JPH::BodyCreationSettings bcs(
         shape, JPH::RVec3(desc.position.x, desc.position.y, desc.position.z), jrot, mtype, layer
     );
     bcs.mIsSensor    = is_sensor;
-    bcs.mFriction    = desc.material.friction;
-    bcs.mRestitution = desc.material.restitution;
+    bcs.mFriction    = mat.friction;
+    bcs.mRestitution = mat.restitution;
     bcs.mUserData    = desc.user_id;
     if (mtype == JPH::EMotionType::Kinematic && is_sensor) {
         bcs.mCollideKinematicVsNonDynamic = true;
@@ -3950,8 +4167,8 @@ BodyHandle PhysicsWorld::add_body(const BodyDesc& desc) noexcept {
     if (mtype == JPH::EMotionType::Dynamic) {
         bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
         bcs.mMassPropertiesOverride.mMass = desc.mass;
-        bcs.mLinearDamping                = desc.material.linear_damping;
-        bcs.mAngularDamping               = desc.material.angular_damping;
+        bcs.mLinearDamping                = mat.linear_damping;
+        bcs.mAngularDamping               = mat.angular_damping;
         bcs.mLinearVelocity               = to_jph(desc.linear_velocity);
         bcs.mAngularVelocity              = to_jph(desc.angular_velocity);
     } else if (mtype == JPH::EMotionType::Kinematic) {
@@ -3978,10 +4195,10 @@ BodyHandle PhysicsWorld::add_body(const BodyDesc& desc) noexcept {
     tb.dim1                  = dim1;
     tb.dim2                  = dim2;
     tb.mass                  = (mtype == JPH::EMotionType::Dynamic) ? desc.mass : 0.0f;
-    tb.friction              = desc.material.friction;
-    tb.restitution           = desc.material.restitution;
-    tb.linear_damping        = (mtype == JPH::EMotionType::Dynamic) ? desc.material.linear_damping : 0.0f;
-    tb.angular_damping       = (mtype == JPH::EMotionType::Dynamic) ? desc.material.angular_damping : 0.0f;
+    tb.friction              = mat.friction;
+    tb.restitution           = mat.restitution;
+    tb.linear_damping        = (mtype == JPH::EMotionType::Dynamic) ? mat.linear_damping : 0.0f;
+    tb.angular_damping       = (mtype == JPH::EMotionType::Dynamic) ? mat.angular_damping : 0.0f;
     tb.characteristic_radius = char_radius;
     tb.convex_radius         = eff_convex_radius;
     tb.gravity_factor        = (mtype == JPH::EMotionType::Static) ? 0.0f : 1.0f;
@@ -3989,8 +4206,10 @@ BodyHandle PhysicsWorld::add_body(const BodyDesc& desc) noexcept {
     tb.material_id           = desc.material_id;
     tb.user_id               = desc.user_id;
     tb.shape_hash            = shape_hash;
-    tb.static_pos            = desc.position;
-    tb.static_rot            = from_jph(jrot);
+    if (mtype == JPH::EMotionType::Static) {
+        tb.static_pos = desc.position;
+        tb.static_rot = from_jph(jrot);
+    }
     tb.hull_points           = std::move(canonical_hull);
     if (mtype == JPH::EMotionType::Dynamic) {
         if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
@@ -4134,10 +4353,12 @@ JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
         return {};
     }
 
+    const JointDesc cdesc = canonicalize_joint_desc(desc);
     const JPH::BodyID lock_ids[2] = {ba->jolt_id, bb->jolt_id};
     JPH::Ref<JPH::TwoBodyConstraint> c;
     JPH::RVec3 pa{}, pb{};
     JPH::Quat  qa = JPH::Quat::sIdentity(), qb = JPH::Quat::sIdentity();
+    JointDesc stored_desc = cdesc;
     {
         // BodyLockMultiWrite deduplicates & sorts per-body mutex buckets via MutexMask,
         // preventing EDEADLK when two distinct BodyIDs hash to the same SharedMutex bucket
@@ -4147,8 +4368,19 @@ JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
         JPH::Body* jb_b = lock.GetBody(1);
         if (!jb_a || !jb_b) return {};
 
-        c = build_jolt_joint(desc, *jb_a, *jb_b);
+        c = build_jolt_joint(cdesc, *jb_a, *jb_b);
         if (!c) return {};
+
+        // Synchronize clamped Jolt motor targets back into stored_desc so AEP5 and Jolt stream match bit-for-bit
+        if (stored_desc.kind == JointKind::Hinge) {
+            const auto* hc = static_cast<const JPH::HingeConstraint*>(c.GetPtr());
+            stored_desc.motor.target_velocity = core::canonical_zero(hc->GetTargetAngularVelocity());
+            stored_desc.motor.target_position = core::canonical_zero(hc->GetTargetAngle());
+        } else if (stored_desc.kind == JointKind::Slider) {
+            const auto* sc = static_cast<const JPH::SliderConstraint*>(c.GetPtr());
+            stored_desc.motor.target_velocity = core::canonical_zero(sc->GetTargetVelocity());
+            stored_desc.motor.target_position = core::canonical_zero(sc->GetTargetPosition());
+        }
 
         pa = jb_a->GetPosition();
         qa = jb_a->GetRotation();
@@ -4163,13 +4395,13 @@ JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
     tj.constraint      = std::move(c);
     tj.generation      = gen;
     tj.creation_seq    = impl_->next_joint_seq++;
-    tj.body_a_slot     = desc.body_a.index;
-    tj.body_b_slot     = desc.body_b.index;
+    tj.body_a_slot     = cdesc.body_a.index;
+    tj.body_b_slot     = cdesc.body_b.index;
     tj.body_a_join_pos = {static_cast<core::f32>(pa.GetX()), static_cast<core::f32>(pa.GetY()), static_cast<core::f32>(pa.GetZ())};
     tj.body_a_join_rot = from_jph(qa);
     tj.body_b_join_pos = {static_cast<core::f32>(pb.GetX()), static_cast<core::f32>(pb.GetY()), static_cast<core::f32>(pb.GetZ())};
     tj.body_b_join_rot = from_jph(qb);
-    tj.desc            = desc;
+    tj.desc            = stored_desc;
     tj.alive           = true;
 
     core::u32 jslot = 0u;
@@ -4212,34 +4444,42 @@ bool PhysicsWorld::try_set_joint_motor(JointHandle jh, JointMotorMode mode,
         ++impl_->invalid_handle_ops;
         return false;
     }
+    const core::f32 c_vel = core::canonical_zero(target_velocity);
+    const core::f32 c_pos = core::canonical_zero(target_position);
+    core::f32 eff_vel = c_vel;
+    core::f32 eff_pos = c_pos;
     if (tj->desc.kind == JointKind::Hinge) {
         auto* hc = static_cast<JPH::HingeConstraint*>(tj->constraint.GetPtr());
+        hc->SetTargetAngularVelocity(c_vel);
+        hc->SetTargetAngle(c_pos);
         if (mode == JointMotorMode::Velocity) {
             hc->SetMotorState(JPH::EMotorState::Velocity);
-            hc->SetTargetAngularVelocity(target_velocity);
         } else if (mode == JointMotorMode::Position) {
             hc->SetMotorState(JPH::EMotorState::Position);
-            hc->SetTargetAngle(target_position);
         } else {
             hc->SetMotorState(JPH::EMotorState::Off);
         }
+        eff_vel = core::canonical_zero(hc->GetTargetAngularVelocity());
+        eff_pos = core::canonical_zero(hc->GetTargetAngle());
     } else if (tj->desc.kind == JointKind::Slider) {
         auto* sc = static_cast<JPH::SliderConstraint*>(tj->constraint.GetPtr());
+        sc->SetTargetVelocity(c_vel);
+        sc->SetTargetPosition(c_pos);
         if (mode == JointMotorMode::Velocity) {
             sc->SetMotorState(JPH::EMotorState::Velocity);
-            sc->SetTargetVelocity(target_velocity);
         } else if (mode == JointMotorMode::Position) {
             sc->SetMotorState(JPH::EMotorState::Position);
-            sc->SetTargetPosition(target_position);
         } else {
             sc->SetMotorState(JPH::EMotorState::Off);
         }
+        eff_vel = core::canonical_zero(sc->GetTargetVelocity());
+        eff_pos = core::canonical_zero(sc->GetTargetPosition());
     } else {
         return false;
     }
     tj->desc.motor.mode            = mode;
-    tj->desc.motor.target_velocity = target_velocity;
-    tj->desc.motor.target_position = target_position;
+    tj->desc.motor.target_velocity = eff_vel;
+    tj->desc.motor.target_position = eff_pos;
     // Wake attached dynamic bodies so new motor targets take effect deterministically
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     if (tj->body_a_slot < impl_->bodies.size() && impl_->bodies[tj->body_a_slot].alive &&
@@ -4893,6 +5133,7 @@ core::usize PhysicsWorld::poll_sensor_events(SensorEvent* out_events, core::usiz
     if (out_events == nullptr || max_events == 0u || impl_->step_sensor_events.empty()) {
         return 0u;
     }
+    const bool had_v5 = impl_->has_v5_primitives();
     const core::usize n = std::min(impl_->step_sensor_events.size(), max_events);
     for (core::usize i = 0u; i < n; ++i) {
         out_events[i] = impl_->step_sensor_events[i];
@@ -4913,6 +5154,9 @@ core::usize PhysicsWorld::poll_sensor_events(SensorEvent* out_events, core::usiz
     }
     impl_->step_sensor_events.erase(impl_->step_sensor_events.begin(),
                                     impl_->step_sensor_events.begin() + static_cast<std::ptrdiff_t>(n));
+    if (had_v5 != impl_->has_v5_primitives()) {
+        impl_->topology_dirty = true;
+    }
     return n;
 }
 
@@ -5490,13 +5734,15 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
     std::vector<Impl::StagedJointMotor> staged_joint_motors;
     std::map<Impl::ActiveSensorKey, SensorEvent> staged_active_sensors;
     std::vector<SensorEvent> staged_pending_sensor_exits;
+    std::vector<SensorEvent> staged_step_sensor_events;
     const bool use_same_topology_fast_path =
         same_topology &&
         impl_->parse_same_topology_state(version, topo_ptr, topo_len, staged_meta,
                                          staged_active_contacts, staged_pending_seps,
                                          staged_contact_ring,
                                          staged_joint_motors, staged_active_sensors,
-                                         staged_pending_sensor_exits);
+                                         staged_pending_sensor_exits,
+                                         staged_step_sensor_events);
 
     if (!use_same_topology_fast_path) {
         if (!allow_topology_rebuild || topo_len == 0u) return false;
@@ -5662,7 +5908,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         std::vector<PhysicsContactEvent> rb_pending_seps;
         Impl::StagedContactRing rb_contact_ring;
         Impl::StagedV5Extension staged_v5{};
-        if (!Impl::read_topo_extensions(tr, version, impl_->cfg.max_bodies, parsed_bodies,
+        if (!Impl::read_topo_extensions(tr, version, impl_->cfg.max_bodies, saved_next_gen, parsed_bodies,
                                         rb_active_contacts, rb_pending_seps, rb_contact_ring, staged_v5)) {
             return false;
         }
@@ -5695,7 +5941,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 }
             }
             for (const auto& kv : staged_v5.active_sensors) {
-                if (parsed_bodies[kv.second.sensor.index].is_sensor == 0u) return false;
+                if (parsed_bodies[kv.second.sensor.index].is_sensor == 0u ||
+                    parsed_bodies[kv.second.other.index].is_sensor != 0u) {
+                    return false;
+                }
             }
         } else {
             for (const auto& tb : parsed_bodies) {
@@ -5752,7 +6001,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
             JPH::RVec3 init_pos(tb.static_pos.x, tb.static_pos.y, tb.static_pos.z);
             JPH::Quat  init_rot = JPH::Quat::sIdentity();
             if (tb.is_static != 0u) {
-                if (!try_to_jph_quat(tb.static_rot, init_rot)) return false;
+                if (!try_to_jph_unit_quat_exact(tb.static_rot, init_rot) &&
+                    !try_to_jph_quat(tb.static_rot, init_rot)) {
+                    return false;
+                }
             }
 
             if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::Box)) {
@@ -5945,7 +6197,8 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 TrackedBody&  tb = new_impl->bodies[tj.body_b_slot];
 
                 JPH::Quat qa, qb;
-                if (!try_to_jph_quat(tj.body_a_join_rot, qa) || !try_to_jph_quat(tj.body_b_join_rot, qb)) {
+                if (!try_to_jph_unit_quat_exact(tj.body_a_join_rot, qa) ||
+                    !try_to_jph_unit_quat_exact(tj.body_b_join_rot, qb)) {
                     new_impl->clear_all_joints_unlocked();
                     return false;
                 }
@@ -6037,6 +6290,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         if (version == kPhysicsSnapVersionV5) {
             new_impl->active_sensors       = std::move(staged_v5.active_sensors);
             new_impl->pending_sensor_exits = std::move(staged_v5.pending_sensor_exits);
+            new_impl->step_sensor_events   = std::move(staged_v5.step_sensor_events);
         }
 
         if (new_impl->count_layer_a_tracked_bodies() != la_body_cnt ||
@@ -6087,6 +6341,26 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
             return false;
         }
 
+        // Pre-flight validate Jolt state stream (including constraints, mEnabled bools, and motor parity)
+        // BEFORE calling Jolt RestoreState so invalid/conflicting streams fail closed with zero UB.
+        {
+            std::vector<ExpectedJointState> rb_expected_joints;
+            rb_expected_joints.reserve(new_impl->active_joint_order.size());
+            for (core::u32 jslot : new_impl->active_joint_order) {
+                const TrackedJoint& tj = new_impl->joints[jslot];
+                rb_expected_joints.push_back(ExpectedJointState{
+                    tj.desc.kind, tj.desc.motor.mode,
+                    tj.desc.motor.target_velocity, tj.desc.motor.target_position
+                });
+            }
+            if (preflight_jolt_state_stream(new_impl->system, new_impl->cfg,
+                                            rb_expected_joints, jolt_ptr, jolt_len) ==
+                JoltPreflightResult::Invalid) {
+                new_impl->clear_all_joints_unlocked();
+                return false;
+            }
+        }
+
         // Restore Jolt state (bodies + contacts + constraint warm-start/motor state) onto new_impl
         FlatStateRecorder jolt_rec(jolt_ptr, jolt_len);
         if (!new_impl->system.RestoreState(jolt_rec, nullptr) ||
@@ -6114,7 +6388,6 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         new_impl->active_contacts            = std::move(rb_active_contacts);
         new_impl->pending_remove_separations = std::move(rb_pending_seps);
         new_impl->apply_staged_contact_ring(rb_contact_ring);
-        new_impl->step_sensor_events.clear();
         new_impl->last_step_errors           = StepErrorBits::kNone;
 
         // Atomic commit: preserve monotonic Layer-B visual generation counter so pre-restore
@@ -6180,9 +6453,26 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         return false;
     }
 
-    // 3b. Pre-flight validate Jolt state stream bounds & BodyIDs BEFORE mutating chars/nav/PhysicsSystem
+    // 3b. Pre-flight validate Jolt state stream bounds, BodyIDs, constraints, and motor parity
+    //     BEFORE mutating chars/nav/PhysicsSystem
+    std::vector<ExpectedJointState> expected_joints;
+    expected_joints.reserve(impl_->active_joint_order.size());
+    for (core::u32 jslot : impl_->active_joint_order) {
+        const TrackedJoint& tj = impl_->joints[jslot];
+        ExpectedJointState ej{tj.desc.kind, tj.desc.motor.mode,
+                              tj.desc.motor.target_velocity, tj.desc.motor.target_position};
+        for (const auto& sm : staged_joint_motors) {
+            if (sm.slot_idx == jslot) {
+                ej.motor_mode      = sm.mode;
+                ej.target_velocity = sm.target_velocity;
+                ej.target_position = sm.target_position;
+                break;
+            }
+        }
+        expected_joints.push_back(ej);
+    }
     const JoltPreflightResult jolt_pf =
-        preflight_jolt_state_stream(impl_->system, impl_->cfg, jolt_ptr, jolt_len);
+        preflight_jolt_state_stream(impl_->system, impl_->cfg, expected_joints, jolt_ptr, jolt_len);
     if (jolt_pf == JoltPreflightResult::Invalid) {
         return false;
     }
@@ -6273,7 +6563,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
     impl_->apply_staged_contact_ring(staged_contact_ring);
     impl_->active_sensors             = std::move(staged_active_sensors);
     impl_->pending_sensor_exits       = std::move(staged_pending_sensor_exits);
-    impl_->step_sensor_events.clear();
+    impl_->step_sensor_events         = std::move(staged_step_sensor_events);
     impl_->last_step_errors           = StepErrorBits::kNone;
     return true;
 }
@@ -6347,12 +6637,37 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
     std::vector<Impl::StagedJointMotor> staged_joint_motors;
     std::map<Impl::ActiveSensorKey, SensorEvent> staged_active_sensors;
     std::vector<SensorEvent> staged_pending_sensor_exits;
+    std::vector<SensorEvent> staged_step_sensor_events;
     if (!impl_->parse_same_topology_state(version, topo_ptr, topo_len, staged_meta,
                                           staged_active_contacts, staged_pending_seps,
                                           staged_contact_ring,
                                           staged_joint_motors, staged_active_sensors,
-                                          staged_pending_sensor_exits)) {
+                                          staged_pending_sensor_exits,
+                                          staged_step_sensor_events)) {
         return false;
+    }
+
+    {
+        std::vector<ExpectedJointState> legacy_expected_joints;
+        legacy_expected_joints.reserve(impl_->active_joint_order.size());
+        for (core::u32 jslot : impl_->active_joint_order) {
+            const TrackedJoint& tj = impl_->joints[jslot];
+            ExpectedJointState ej{tj.desc.kind, tj.desc.motor.mode,
+                                  tj.desc.motor.target_velocity, tj.desc.motor.target_position};
+            for (const auto& sm : staged_joint_motors) {
+                if (sm.slot_idx == jslot) {
+                    ej.motor_mode      = sm.mode;
+                    ej.target_velocity = sm.target_velocity;
+                    ej.target_position = sm.target_position;
+                    break;
+                }
+            }
+            legacy_expected_joints.push_back(ej);
+        }
+        if (preflight_jolt_state_stream(impl_->system, impl_->cfg, legacy_expected_joints,
+                                        jolt_ptr, jolt_len) == JoltPreflightResult::Invalid) {
+            return false;
+        }
     }
 
     // Pre-validate character framing and nav bytes before taking backup or mutating state
@@ -6477,7 +6792,7 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
     impl_->apply_staged_contact_ring(staged_contact_ring);
     impl_->active_sensors             = std::move(staged_active_sensors);
     impl_->pending_sensor_exits       = std::move(staged_pending_sensor_exits);
-    impl_->step_sensor_events.clear();
+    impl_->step_sensor_events         = std::move(staged_step_sensor_events);
     impl_->last_step_errors           = StepErrorBits::kNone;
     return true;
 }
@@ -6559,6 +6874,12 @@ core::u64 PhysicsWorld::compute_layer_a_hash() const noexcept {
             w.write_u32(tj.generation);
             w.write_u64(tj.creation_seq);
             w.write_u8(static_cast<core::u8>(tj.desc.kind));
+            w.write_f32(tj.body_a_join_pos.x); w.write_f32(tj.body_a_join_pos.y); w.write_f32(tj.body_a_join_pos.z);
+            w.write_f32(tj.body_a_join_rot.x); w.write_f32(tj.body_a_join_rot.y);
+            w.write_f32(tj.body_a_join_rot.z); w.write_f32(tj.body_a_join_rot.w);
+            w.write_f32(tj.body_b_join_pos.x); w.write_f32(tj.body_b_join_pos.y); w.write_f32(tj.body_b_join_pos.z);
+            w.write_f32(tj.body_b_join_rot.x); w.write_f32(tj.body_b_join_rot.y);
+            w.write_f32(tj.body_b_join_rot.z); w.write_f32(tj.body_b_join_rot.w);
             w.write_u8(static_cast<core::u8>(tj.desc.motor.mode));
             w.write_f32(core::canonical_zero(tj.desc.motor.target_velocity));
             w.write_f32(core::canonical_zero(tj.desc.motor.target_position));
@@ -6568,28 +6889,35 @@ core::u64 PhysicsWorld::compute_layer_a_hash() const noexcept {
             } else if (tj.desc.kind == JointKind::Slider) {
                 const auto* sc = static_cast<const JPH::SliderConstraint*>(tj.constraint.GetPtr());
                 w.write_f32(core::canonical_zero(sc->GetCurrentPosition()));
+            } else if (tj.desc.kind == JointKind::Distance) {
+                const auto* dc = static_cast<const JPH::DistanceConstraint*>(tj.constraint.GetPtr());
+                const JPH::Ref<JPH::ConstraintSettings> cs = dc->GetConstraintSettings();
+                const auto* dcs = static_cast<const JPH::DistanceConstraintSettings*>(cs.GetPtr());
+                const JPH::RVec3 w1 = dc->GetBody1()->GetCenterOfMassTransform() * dcs->mPoint1;
+                const JPH::RVec3 w2 = dc->GetBody2()->GetCenterOfMassTransform() * dcs->mPoint2;
+                const core::Vec3 diff{
+                    static_cast<core::f32>(w2.GetX() - w1.GetX()),
+                    static_cast<core::f32>(w2.GetY() - w1.GetY()),
+                    static_cast<core::f32>(w2.GetZ() - w1.GetZ())
+                };
+                w.write_f32(core::canonical_zero(core::det_sqrt(core::length_sq(diff))));
             }
         }
         w.write_u32(static_cast<core::u32>(impl_->active_sensors.size()));
         for (const auto& kv : impl_->active_sensors) {
-            const SensorEvent& ev = kv.second;
-            w.write_u32(ev.sensor.index);
-            w.write_u32(ev.sensor.generation);
-            w.write_u32(ev.other.index);
-            w.write_u32(ev.other.generation);
-            w.write_u64(ev.sub_shape_key);
-            w.write_u8(static_cast<core::u8>(ev.kind));
+            Impl::write_sensor_event(w, kv.second);
         }
         std::vector<SensorEvent> sorted_exits = impl_->pending_sensor_exits;
         std::sort(sorted_exits.begin(), sorted_exits.end(), Impl::sensor_event_less);
         w.write_u32(static_cast<core::u32>(sorted_exits.size()));
         for (const auto& ev : sorted_exits) {
-            w.write_u32(ev.sensor.index);
-            w.write_u32(ev.sensor.generation);
-            w.write_u32(ev.other.index);
-            w.write_u32(ev.other.generation);
-            w.write_u64(ev.sub_shape_key);
-            w.write_u8(static_cast<core::u8>(ev.kind));
+            Impl::write_sensor_event(w, ev);
+        }
+        std::vector<SensorEvent> sorted_step_events = impl_->step_sensor_events;
+        std::sort(sorted_step_events.begin(), sorted_step_events.end(), Impl::sensor_event_less);
+        w.write_u32(static_cast<core::u32>(sorted_step_events.size()));
+        for (const auto& ev : sorted_step_events) {
+            Impl::write_sensor_event(w, ev);
         }
     }
 
