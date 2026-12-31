@@ -2091,6 +2091,140 @@ void testPhysicsV5SnapshotCorruptionAndLayerBIsolation() {
     std::printf("[PASS] v5 AEP5 corruption fail-closed, rollback next_gen/joint_seq, Layer-B isolation, static v4 hull\n");
 }
 
+void testPhysicsJointBodyMutexBucketCollisionAndSingleThreadParity() {
+    using namespace ae::physics;
+
+    // Jolt allocates clamp(pow2(2 * hardware_concurrency()), 1, 64) body mutexes when inNumBodyMutexes == 0.
+    // Creating >= 70 bodies and joining pairs colliding modulo 8, 16, 32, and 64 guarantees same-bucket
+    // BodyLockMultiWrite coverage on every host CPU count (1-core, 4-core CI runners, 48-core workstations).
+    const std::array<ae::core::Vec3, 5> hull_pts{{
+        {-0.35f, -0.35f, -0.35f}, { 0.35f, -0.35f, -0.35f},
+        { 0.35f, -0.35f,  0.35f}, {-0.35f, -0.35f,  0.35f},
+        { 0.0f,   0.55f,  0.0f},
+    }};
+
+    struct BucketScene {
+        std::vector<BodyHandle> bodies;
+        BodyHandle              sensor{};
+        JointHandle             j_mod64_a{};
+        JointHandle             j_mod8{};
+        JointHandle             j_mod64_b{};
+        JointHandle             j_mod32{};
+        JointHandle             j_mod16{};
+    };
+
+    auto build_scene = [&](PhysicsWorld& w, uint32_t threads) -> BucketScene {
+        PhysicsWorldConfig cfg{};
+        cfg.num_threads = threads;
+        require(w.init(cfg), "bucket collision world init failed");
+        BucketScene sc{};
+        sc.bodies.reserve(72u);
+        for (uint32_t i = 0u; i < 72u; ++i) {
+            const float x = static_cast<float>(i % 12u) * 2.5f;
+            const float z = static_cast<float>(i / 12u) * 2.5f;
+            BodyHandle bh{};
+            if (i < 4u) {
+                bh = w.add_static_box({x, 5.0f, z}, {0.3f, 0.3f, 0.3f});
+            } else if (i == 64u) {
+                bh = w.add_dynamic_convex_hull({0.0f, 3.6f, 0.0f}, hull_pts.data(), hull_pts.size(),
+                                               1.4f, BodyMaterialOptions::dynamic_box_default(),
+                                               {0.2f, 0.0f, 0.0f}, {0.0f, 2.0f, -1.0f});
+            } else if (i == 65u) {
+                bh = w.add_dynamic_capsule({2.5f, 3.6f, 0.0f}, 0.25f, 0.35f, 1.2f, false,
+                                           BodyMaterialOptions::dynamic_box_default(),
+                                           {0.0f, 0.0f, 0.1f}, {1.5f, 0.0f, 0.5f});
+            } else if (i == 9u) {
+                bh = w.add_dynamic_box({2.5f, 3.2f, 1.2f}, {0.25f, 0.25f, 0.25f}, 1.0f, false);
+            } else if (i == 18u) {
+                bh = w.add_dynamic_box({5.0f, 3.6f, 0.0f}, {0.25f, 0.25f, 0.25f}, 1.1f, false);
+            } else if (i == 35u) {
+                bh = w.add_dynamic_box({7.5f, 3.6f, 0.0f}, {0.25f, 0.25f, 0.25f}, 1.3f, false);
+            } else {
+                bh = w.add_static_box({x, -4.0f, z}, {0.4f, 0.4f, 0.4f});
+            }
+            require(bh.valid(), "bucket collision body creation failed at index " + std::to_string(i));
+            sc.bodies.push_back(bh);
+        }
+        sc.sensor = w.add_sensor_box({0.0f, 3.6f, 0.0f}, {1.5f, 1.5f, 1.5f}, {0, 0, 0, 1}, 9001u);
+        require(sc.sensor.valid(), "bucket collision sensor creation failed");
+
+        // Pairs colliding mod 64 (0 & 64, 1 & 65), mod 8 (1 & 9), mod 16 (2 & 18), mod 32 (3 & 35)
+        sc.j_mod64_a = w.add_joint(JointDesc::make_distance(
+            sc.bodies[0], sc.bodies[64], {0.0f, 5.0f, 0.0f}, {0.0f, 3.6f, 0.0f}, 0.8f, 1.6f));
+        sc.j_mod8 = w.add_joint(JointDesc::make_hinge(
+            sc.bodies[1], sc.bodies[9], {2.5f, 4.1f, 0.6f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}));
+        sc.j_mod64_b = w.add_joint(JointDesc::make_slider(
+            sc.bodies[1], sc.bodies[65], {2.5f, 3.6f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            -0.8f, 0.8f, true));
+        sc.j_mod16 = w.add_joint(JointDesc::make_fixed(sc.bodies[2], sc.bodies[18]));
+        sc.j_mod32 = w.add_joint(JointDesc::make_distance(
+            sc.bodies[3], sc.bodies[35], {7.5f, 5.0f, 0.0f}, {7.5f, 3.6f, 0.0f}, 0.7f, 1.8f));
+        require(sc.j_mod64_a.valid() && sc.j_mod8.valid() && sc.j_mod64_b.valid() &&
+                sc.j_mod16.valid() && sc.j_mod32.valid(),
+                "same-bucket BodyMutex joint creation failed");
+        return sc;
+    };
+
+    PhysicsWorld w1t, w4t, r1t, r4t;
+    const BucketScene s1 = build_scene(w1t, 1u);
+    const BucketScene s4 = build_scene(w4t, 4u);
+    {
+        PhysicsWorldConfig c1{}, c4{};
+        c1.num_threads = 1u;
+        c4.num_threads = 4u;
+        require(r1t.init(c1) && r4t.init(c4), "bucket collision restored world init failed");
+    }
+
+    PhysicsSnapshot snap20{};
+    bool saw_enter = false;
+    bool saw_exit  = false;
+    for (int t = 1; t <= 50; ++t) {
+        if (t == 15) {
+            require(w1t.try_set_angular_velocity(s1.bodies[64], {-1.5f, 2.5f, 1.0f}) &&
+                    w4t.try_set_angular_velocity(s4.bodies[64], {-1.5f, 2.5f, 1.0f}),
+                    "bucket collision set_angular_velocity failed");
+        }
+        if (t == 35) {
+            // Removing body 64 exercises auto-detach on a colliding-bucket joint AND sensor Exit.
+            require(w1t.remove_body(s1.bodies[64]) && w4t.remove_body(s4.bodies[64]) &&
+                    r1t.remove_body(s1.bodies[64]) && r4t.remove_body(s4.bodies[64]),
+                    "bucket collision remove_body failed");
+        }
+        require(w1t.try_step(1.0f / 60.0f) && w4t.try_step(1.0f / 60.0f),
+                "bucket collision unbroken step failed");
+        for (const auto& ev : w1t.sensor_events()) {
+            if (ev.sensor.index == s1.sensor.index && ev.other.index == s1.bodies[64].index) {
+                if (ev.kind == SensorEventKind::Enter) saw_enter = true;
+                if (ev.kind == SensorEventKind::Exit)  saw_exit  = true;
+            }
+        }
+        if (t == 20) {
+            require(w1t.save_snapshot(snap20), "bucket collision save_snapshot failed");
+            require(r1t.restore_snapshot(snap20, nullptr, true) &&
+                    r4t.restore_snapshot(snap20, nullptr, true),
+                    "bucket collision restore_snapshot failed");
+        } else if (t > 20) {
+            require(r1t.try_step(1.0f / 60.0f) && r4t.try_step(1.0f / 60.0f),
+                    "bucket collision restored step failed");
+        }
+
+        const uint64_t sh = w1t.compute_layer_a_hash();
+        const uint64_t eh = w1t.compute_sensor_events_hash();
+        require(sh == w4t.compute_layer_a_hash() && eh == w4t.compute_sensor_events_hash(),
+                "bucket collision 1T vs 4T diverged at tick " + std::to_string(t));
+        if (t >= 20) {
+            require(sh == r1t.compute_layer_a_hash() && sh == r4t.compute_layer_a_hash(),
+                    "bucket collision restored 1T/4T state hash diverged at tick " + std::to_string(t));
+            if (t > 20) {
+                require(eh == r1t.compute_sensor_events_hash() && eh == r4t.compute_sensor_events_hash(),
+                        "bucket collision restored 1T/4T sensor hash diverged at tick " + std::to_string(t));
+            }
+        }
+    }
+    require(saw_enter && saw_exit, "bucket collision sensor Enter/Exit not observed");
+    std::printf("[PASS] Joint same-bucket BodyMutex collision (mod 8/16/32/64) & 1T==4T==restore 0-bit parity\n");
+}
+
 // =============================================================================
 // 3. StepperV3 Amend Atomicity, Paused Payload Exposure, Summary Consistency, Hot-Reload
 // =============================================================================
@@ -2441,6 +2575,7 @@ int main(int argc, char** argv) {
         testPhysicsFourJointsAndRestoreOrder();
         testPhysicsCombined1Tvs4TFullParity();
         testPhysicsV5SnapshotCorruptionAndLayerBIsolation();
+        testPhysicsJointBodyMutexBucketCollisionAndSingleThreadParity();
         testStepperAndSessionLifecycle(pluginPath);
         testStateSpaceExplorerScratchDestroy();
         std::printf("[PASS] ae_r2a_physics_session_determinism_test: ALL CHECKS PASSED\n");

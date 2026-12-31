@@ -13,6 +13,7 @@
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -4128,20 +4129,32 @@ JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
         ++impl_->invalid_handle_ops;
         return {};
     }
+    const core::usize max_joint_slots = static_cast<core::usize>(impl_->cfg.max_bodies) * 4u;
+    if (impl_->free_joint_slots.empty() && impl_->joints.size() >= max_joint_slots) {
+        return {};
+    }
 
-    JPH::BodyLockWrite lock_a(impl_->system.GetBodyLockInterface(), ba->jolt_id);
-    JPH::BodyLockWrite lock_b(impl_->system.GetBodyLockInterface(), bb->jolt_id);
-    if (!lock_a.Succeeded() || !lock_b.Succeeded()) return {};
+    const JPH::BodyID lock_ids[2] = {ba->jolt_id, bb->jolt_id};
+    JPH::Ref<JPH::TwoBodyConstraint> c;
+    JPH::RVec3 pa{}, pb{};
+    JPH::Quat  qa = JPH::Quat::sIdentity(), qb = JPH::Quat::sIdentity();
+    {
+        // BodyLockMultiWrite deduplicates & sorts per-body mutex buckets via MutexMask,
+        // preventing EDEADLK when two distinct BodyIDs hash to the same SharedMutex bucket
+        // (e.g. indices 1 and 9 on 4-vCPU hosts where Jolt allocates 8 body mutexes).
+        JPH::BodyLockMultiWrite lock(impl_->system.GetBodyLockInterface(), lock_ids, 2);
+        JPH::Body* jb_a = lock.GetBody(0);
+        JPH::Body* jb_b = lock.GetBody(1);
+        if (!jb_a || !jb_b) return {};
 
-    JPH::Body& jb_a = lock_a.GetBody();
-    JPH::Body& jb_b = lock_b.GetBody();
-    JPH::Ref<JPH::TwoBodyConstraint> c = build_jolt_joint(desc, jb_a, jb_b);
-    if (!c) return {};
+        c = build_jolt_joint(desc, *jb_a, *jb_b);
+        if (!c) return {};
 
-    const JPH::RVec3 pa = jb_a.GetPosition();
-    const JPH::Quat  qa = jb_a.GetRotation();
-    const JPH::RVec3 pb = jb_b.GetPosition();
-    const JPH::Quat  qb = jb_b.GetRotation();
+        pa = jb_a->GetPosition();
+        qa = jb_a->GetRotation();
+        pb = jb_b->GetPosition();
+        qb = jb_b->GetRotation();
+    }
 
     impl_->system.AddConstraint(c.GetPtr());
 
@@ -5951,13 +5964,15 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
 
                 JPH::Ref<JPH::TwoBodyConstraint> c;
                 {
-                    JPH::BodyLockWrite lock_a(lock_iface, ta.jolt_id);
-                    JPH::BodyLockWrite lock_b(lock_iface, tb.jolt_id);
-                    if (!lock_a.Succeeded() || !lock_b.Succeeded()) {
+                    const JPH::BodyID lock_ids[2] = {ta.jolt_id, tb.jolt_id};
+                    JPH::BodyLockMultiWrite lock(lock_iface, lock_ids, 2);
+                    JPH::Body* jb_a = lock.GetBody(0);
+                    JPH::Body* jb_b = lock.GetBody(1);
+                    if (!jb_a || !jb_b) {
                         new_impl->clear_all_joints_unlocked();
                         return false;
                     }
-                    c = build_jolt_joint(tj.desc, lock_a.GetBody(), lock_b.GetBody());
+                    c = build_jolt_joint(tj.desc, *jb_a, *jb_b);
                 }
                 if (!c) {
                     new_impl->clear_all_joints_unlocked();
