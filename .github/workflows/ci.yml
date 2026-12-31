@@ -165,6 +165,17 @@ jobs:
           print(f"[commit-identity] PASS: Verified {checked} commit(s) in range '{rev_range}' (0 private-email leaks)")
           PY
 
+      - name: PR size & monolith-growth cap
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "${HEAD_SHA}"
+          python3 scripts/check_pr_size_cap.py --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" --event-path "${GITHUB_EVENT_PATH}"
+
       - name: Enforce 0 libm transcendental calls in Zone A modules
         run: |
           set -euo pipefail
