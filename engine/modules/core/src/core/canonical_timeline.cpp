@@ -539,7 +539,6 @@ struct CanonicalTapeStepperV3::Impl {
     AeStepSummaryV3     lastSummary{};
     uint64_t            finalStateHash     = 0;
     uint64_t            initialRawSaveHash = 0;
-    uint64_t            finalRawSaveHash   = 0;
 
     std::vector<QueuedPausedItem> pausedQueue;
 
@@ -575,7 +574,6 @@ struct CanonicalTapeStepperV3::Impl {
         haltedFinished     = false;
         finalStateHash     = 0;
         initialRawSaveHash = 0;
-        finalRawSaveHash   = 0;
     }
 
     CanonicalError applyPausedEvent(const AeInputEventV3& ev,
@@ -607,11 +605,9 @@ struct CanonicalTapeStepperV3::Impl {
             // Refresh canonical state hash on every committed apply_paused_command call
             // (matches StepperV3 and replayTapeFileStreamingV3 even when status == AE_CMD_REJECTED).
             uint64_t h = 0ULL;
-            uint64_t rawH = 0ULL;
-            const auto herr = hashSavedState(api, state, stateBytes, h, &rawH);
+            const auto herr = hashSavedState(api, state, stateBytes, h);
             if (!herr.ok) return herr;
             finalStateHash            = h;
-            finalRawSaveHash          = rawH;
             lastSummary.state_hash_64 = h;
             outAppliedImmediate = true;
             return CanonicalError::success();
@@ -836,7 +832,6 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     }
     impl_->finalStateHash                   = initHash;
     impl_->initialRawSaveHash               = initRawHash;
-    impl_->finalRawSaveHash                 = initRawHash;
 
     // Bucket validated events across [0 .. maxBucket] inclusive
     impl_->byTick.assign(static_cast<size_t>(maxBucket) + 1u, {});
@@ -1170,7 +1165,6 @@ uint32_t CanonicalTapeStepperV3::tapeTickCount() const noexcept { return impl_->
 uint32_t CanonicalTapeStepperV3::currentTickIndex() const noexcept { return impl_->nextTick; }
 uint64_t CanonicalTapeStepperV3::finalStateHash() const noexcept { return impl_->finalStateHash; }
 uint64_t CanonicalTapeStepperV3::initialRawSaveHash() const noexcept { return impl_->initialRawSaveHash; }
-uint64_t CanonicalTapeStepperV3::finalRawSaveHash() const noexcept { return impl_->finalRawSaveHash; }
 AeHostSpeedV3 CanonicalTapeStepperV3::currentSpeed() const noexcept { return impl_->curSpeed; }
 bool CanonicalTapeStepperV3::haltedWhilePaused() const noexcept { return impl_->haltedPaused; }
 bool CanonicalTapeStepperV3::haltedFinished() const noexcept { return impl_->haltedFinished; }
