@@ -35,7 +35,7 @@
 
 ## 概念 — 一端是 208 字节，另一端是原生窗口
 
-这次倒转就是 Reify **`v0.3.2`** 的全部前提。我们拆掉了全部创作窗口、Gizmo 与属性面板（`0%` 人类 GUI），也不往引擎内塞任何 LLM、提示词路由或智能体框架（`0%` 内置 AI）。留下来的是一道干净的机械边界：上游，任何编程智能体通过冻结的 `208-byte` C ABI（`ae/abi_v3.h`，布局哈希 `0x2aef63a7477ad85e`，外加可选零填充旁路契约 `ae/cut_desc_v1.h` 与 `ae/rig_pose_v1.h`）、**`29` 条命令的 `reify` CLI** 与 **`18` 个按需链接 CMake 模块**驱动一切；下游，人类玩家只面对 `Vulkan`（Linux）或 `Metal`（macOS Apple Silicon）原生系统窗口与 `48 kHz` 音频。
+这次倒转就是 Reify **`v0.3.2`** 的全部前提。我们拆掉了全部创作窗口、Gizmo 与属性面板（`0%` 人类 GUI），也不往引擎内塞任何 LLM、提示词路由或智能体框架（`0%` 内置 AI）。留下来的是一道干净的机械边界：上游，任何编程智能体通过冻结的 `208-byte` C ABI（`ae/abi_v3.h`，布局哈希 `0x2aef63a7477ad85e`，外加可选零填充旁路契约 `ae/cut_desc_v1.h`、`ae/rig_pose_v1.h` 与 `ae/vfx_batch_v1.h`）、**`29` 条命令的 `reify` CLI** 与 **`18` 个按需链接 CMake 模块**驱动一切；下游，人类玩家只面对 `Vulkan`（Linux）或 `Metal`（macOS Apple Silicon）原生系统窗口与 `48 kHz` 音频。
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
@@ -155,11 +155,11 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## 实测证据与适用边界
 
-Reify 当前为 **`v0.3.2`** — 所有实测数字均附带硬件、负载与样本量，未测量领域均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 透明披露：
+Reify 当前为 **`v0.3.2`** — 所有实测数字均附带硬件、负载与样本量。下方物理 GPU/Metal 实测数据为**已封版 `v0.3.0` 物理硬件基准**，`v0.3.2` Stage 2 物理 RTX PRO 6000 / M4 Max 复测计划与全部未测量领域均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 透明披露：
 
-### 智能体工程闭环：传统方式 vs. Reify `v0.3.2`（实测）
+### 智能体工程闭环：传统方式 vs. Reify（已封版 `v0.3.0` 硬件基准）
 
-| 阶段 | 传统 GUI / 裸写代码闭环 | Reify v0.3.2 机械闭环（实测） |
+| 阶段 | 传统 GUI / 裸写代码闭环 | Reify 机械闭环（`v0.3.0` 基准） |
 |---|---|---|
 | **场景与缺陷观测** | 盯着 `2D` PNG 截图猜测或临时插 `printf` 重编译 | `reify inspect` 与 `why-invisible` 读取真实 GPU `rgba8`/`depth`/`object_id`/`shadow` 通道（Linux Vulkan 与 macOS Metal；关闭时 `0 B / 0 ms`） |
 | **多轮会话回归防线** | 随轮次衰减的提示词提醒或同改测试 | 隔离 `ae_plugin_worker` 沙箱 + `reify gate`（`receipt.sha256`）+ 最小反例缩减（`rc=1` fail-closed） |
@@ -176,9 +176,9 @@ Reify 当前为 **`v0.3.2`** — 所有实测数字均附带硬件、负载与�
 | **仿真与状态** | 确定性回放、`ae::consensus` 内存回滚与 `64-byte` 会话锚点、`explore` 证明、`208-byte` `C23/C++23/Rust/Zig` 插件 | 开箱即用的 OS 网络套接字，或任意有损逻辑的零字节逆转（`ae::sim::chrono` 严格限定于模 `Z / 2^64 Z`） |
 | **资产与音频** | 程序化合成（`ae::geo::op`、`ae::surf`、`ae::acoustics` `48 kHz` DSP）或 `scene_manifest` 加载 `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` | 内置 `WAV`/`OGG`/`MP3` 文件解码器、内置区域字体（`0` 个随包分发）或审美/趣味打分（`"visual_quality": "not_measured"`） |
 
-- **已验证 Linux `x86_64` 矩阵**：`GCP g4-standard-48`（AMD EPYC 9B45 48 vCPU、NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM、Ubuntu 24.04、离屏无头 Vulkan 1.4、全部 18 模块）— `Clang 18.1.3 Release`（`117.77 s`）、`GCC 13.3.0 Release`（`118.42 s`）与 `Clang 18.1.3 ASan+UBSan`（`282.71 s`，引擎泄漏 `0`，UB `0`）均 **`74/74` CTest 通过**；`1080p` Vulkan GPU `p50 1.271 ms`（CPU 提交 `p50 0.157 ms`）。
-- **已验证 macOS `ARM64` 矩阵**：Apple M4 Max（`16` 核 `ARM64`、macOS `26.6.2`、`AppleClang 21.0.0 Release`、全部 18 模块）— 原生 Metal `play`、`inspect`（4 个 GPU 通道）、`why-invisible`、`vision-sheet`；实时 `CAMetalLayer` WSI `600/600` 帧（`0` 丢帧、`0` NaN/Inf）；`ae_v03_playable_example_sdk_test` `24/24` 通过；与 Linux `x86_64` 4 路 0 比特跨 ISA 哈希 `19/19` 一致。
-- **两块表绝不混看**：离线无头仿真吞吐（`3.40M ticks/s`）与实时 GPU 渲染耗时（`1.271 ms` GPU `p50`）处于不同时钟；所有未测量硬件、室内声学与跨模型生产力范围均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 披露。
+- **已验证 Linux `x86_64` 矩阵（已封版 `v0.3.0` 基准）**：`GCP g4-standard-48`（AMD EPYC 9B45 48 vCPU、NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM、Ubuntu 24.04、离屏无头 Vulkan 1.4、全部 18 模块）— `Clang 18.1.3 Release`（`117.77 s`）、`GCC 13.3.0 Release`（`118.42 s`）与 `Clang 18.1.3 ASan+UBSan`（`282.71 s`，引擎泄漏 `0`，UB `0`）均 **`74/74` CTest 通过**；`1080p` Vulkan GPU `p50 1.271 ms`（CPU 提交 `p50 0.157 ms`）。
+- **已验证 macOS `ARM64` 矩阵（已封版 `v0.3.0` 基准）**：Apple M4 Max（`16` 核 `ARM64`、macOS `26.6.2`、`AppleClang 21.0.0 Release`、全部 18 模块）— 原生 Metal `play`、`inspect`（4 个 GPU 通道）、`why-invisible`、`vision-sheet`；实时 `CAMetalLayer` WSI `600/600` 帧（`0` 丢帧、`0` NaN/Inf）；`ae_v03_playable_example_sdk_test` `24/24` 通过；与 Linux `x86_64` 4 路 0 比特跨 ISA 哈希 `19/19` 一致。
+- **两块表绝不混看**：离线无头仿真吞吐（`3.40M ticks/s`）与实时 GPU 渲染耗时（`1.271 ms` GPU `p50`，已封版 `v0.3.0` 基准）处于不同时钟；`v0.3.2` 物理 GPU/Metal RC 复测及所有未测量硬件、室内声学与跨模型生产力范围均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 披露。
 
 ---
 
