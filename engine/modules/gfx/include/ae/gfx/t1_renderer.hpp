@@ -192,6 +192,8 @@ struct T1SkinMeshAllocation {
     uint32_t morph_delta_offset   = 0u; // element offset in morph_delta_buf_ (target_count * vertex_count)
     uint32_t morph_delta_capacity = 0u;
     uint32_t morph_target_count   = 0u; // 0..T1_MAX_MORPH_TARGETS (64)
+    uint32_t geom_lease_id        = T1_INVALID_INDEX; // Refcounted shared IBO + bind-pose lease
+    uint32_t morph_lease_id       = T1_INVALID_INDEX; // Independent refcounted morph-delta slice lease
     bool     owns_bind_and_ibo    = true;
     bool     alive                = true;
 };
@@ -926,6 +928,29 @@ private:
     uint64_t                          total_deferred_reclaimed_ = 0u;
     mutable uint64_t                  stale_handle_rejections_  = 0u;
     uint32_t                          deferred_frame_window() const noexcept;
+
+    struct SkinnedGeomLease {
+        uint32_t ibo_offset    = 0u;
+        uint32_t ibo_capacity  = 0u;
+        uint32_t bind_offset   = 0u;
+        uint32_t bind_capacity = 0u;
+        uint32_t refcount      = 0u;
+    };
+    struct MorphDeltaLease {
+        uint32_t offset   = 0u;
+        uint32_t capacity = 0u;
+        uint32_t refcount = 0u;
+    };
+    std::vector<SkinnedGeomLease>     skinned_geom_leases_;
+    std::vector<uint32_t>             free_skinned_geom_leases_;
+    std::vector<MorphDeltaLease>      morph_delta_leases_;
+    std::vector<uint32_t>             free_morph_delta_leases_;
+    uint32_t alloc_skinned_geom_lease(uint32_t ibo_off, uint32_t ibo_cap, uint32_t bind_off, uint32_t bind_cap);
+    void     retain_skinned_geom_lease(uint32_t lease_id) noexcept;
+    void     release_skinned_geom_lease(uint32_t& lease_id, DeferredAssetReclaim& out_reclaim);
+    uint32_t alloc_morph_delta_lease(uint32_t offset, uint32_t capacity);
+    void     retain_morph_delta_lease(uint32_t lease_id) noexcept;
+    void     release_morph_delta_lease(uint32_t& lease_id, DeferredAssetReclaim* attach_reclaim);
 
     struct PendingDescUpdate {
         bool        is_ui   = false;

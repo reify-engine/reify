@@ -1207,6 +1207,389 @@ bool run_gate_d_lifecycle(RendererT& r, const char* backend_tag) {
     }
 #endif
 
+    // D8a: Unloading a skinned base before a live clone MUST preserve shared bind/IBO/morph GPU slices
+    //      until the last clone is unloaded, then reclaim every slice cleanly with 0 steady-state growth.
+    {
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats base_st = r.asset_lifecycle_stats();
+        std::string err;
+
+        Skin8MeshData mesh_a = make_skinned8_panel(0.4f, 0.4f, 2u, 2u, false);
+        for (auto& v : mesh_a.verts) v.pos_u[0] += 0.25f;
+        Skin8MeshData mesh_b = make_skinned8_panel(0.4f, 0.4f, 2u, 2u, false);
+        for (auto& v : mesh_b.verts) v.pos_u[0] -= 3.0f;
+        const uint32_t vcnt = static_cast<uint32_t>(mesh_a.verts.size());
+
+        const uint32_t id_a = r.register_skinned_mesh_8(
+            mesh_a.verts.data(), vcnt,
+            mesh_a.indices.data(), static_cast<uint32_t>(mesh_a.indices.size()), 1u, &err);
+        if (id_a == T1_INVALID_INDEX) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: register base A failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        T1MorphTargetDesc mt_a{};
+        mt_a.name = "mt_a";
+        mt_a.deltas.resize(vcnt);
+        for (uint32_t i = 0u; i < vcnt; ++i) mt_a.deltas[i].delta_pos[0] = 1.0f;
+        if (!r.set_mesh_morph_targets(id_a, &mt_a, 1u, &err)) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: set_mesh_morph_targets(A) failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+
+        const uint32_t id_clone = r.clone_skinned_mesh_slot(id_a, &err);
+        if (id_clone == T1_INVALID_INDEX) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: clone_skinned_mesh_slot(A) failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        const T1MeshHandle h_a     = r.mesh_handle(id_a);
+        const T1MeshHandle h_clone = r.mesh_handle(id_clone);
+
+        // Unload base A BEFORE clone and drain deferred reclaims completely
+        if (!r.unload_mesh(h_a, &err)) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: unload base A failed: %s\n", backend_tag, err.c_str());
+            return false;
+        }
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+
+        const T1AssetLifecycleStats mid_st = r.asset_lifecycle_stats();
+        if (mid_st.skin_bind_used_verts <= base_st.skin_bind_used_verts ||
+            mid_st.ibo_used_indices <= base_st.ibo_used_indices ||
+            mid_st.morph_delta_used_elems <= base_st.morph_delta_used_elems) {
+            std::fprintf(stderr,
+                         "FAIL[%s Gate D8a]: base unload prematurely reclaimed shared clone slices! "
+                         "bind=%u/%u ibo=%u/%u morph=%u/%u\n",
+                         backend_tag, mid_st.skin_bind_used_verts, base_st.skin_bind_used_verts,
+                         mid_st.ibo_used_indices, base_st.ibo_used_indices,
+                         mid_st.morph_delta_used_elems, base_st.morph_delta_used_elems);
+            return false;
+        }
+
+        // Register equally sized mesh B + morph target M_B: must NOT overwrite clone's shared slices
+        const uint32_t id_b = r.register_skinned_mesh_8(
+            mesh_b.verts.data(), vcnt,
+            mesh_b.indices.data(), static_cast<uint32_t>(mesh_b.indices.size()), 1u, &err);
+        if (id_b == T1_INVALID_INDEX) return false;
+        T1MorphTargetDesc mt_b{};
+        mt_b.name = "mt_b";
+        mt_b.deltas.resize(vcnt);
+        for (uint32_t i = 0u; i < vcnt; ++i) mt_b.deltas[i].delta_pos[0] = -4.0f;
+        if (!r.set_mesh_morph_targets(id_b, &mt_b, 1u, &err)) return false;
+        const T1MeshHandle h_b = r.mesh_handle(id_b);
+
+        // Render clone with morph weight 1.0 and verify skinned vertices still match A + M_A
+        const T1DualQuat id_bone = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+        const float w1 = 1.0f;
+        RecorderT rec;
+        rec.reset(kW, kH);
+        rec.set_csm_enabled(false);
+        rec.set_sscs_enabled(false);
+        set_rec_cam(rec, make_camera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f));
+        const uint32_t poff = rec.push_skin_pose(&id_bone, &id_bone, 1u);
+        rec.set_skinned_morph_weights(id_clone, std::span<const float>(&w1, 1u));
+        AeFrameRecorderV3 v3 = rec.make_v3_table();
+        const AeFrameInstance3DV3 inst = make_inst(960u, id_clone, mat_id, 0.0f, 0.0f, 0.0f, poff, false);
+        v3.push_instance_3d(&rec, &inst);
+        T1ReadbackData rb{};
+        T1FrameStats st{};
+        if (!invoke_render_sync(rec, st, rb) || st.nan_inf_count != 0u) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: render clone after base unload failed\n", backend_tag);
+            return false;
+        }
+        std::vector<ReifyVertex> out_v;
+        if (!r.readback_skinned_vertices(id_clone, out_v) || out_v.size() != vcnt) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: readback_skinned_vertices(clone) failed\n", backend_tag);
+            return false;
+        }
+        const float expect_x = mesh_a.verts[0].pos_u[0] + 1.0f;
+        if (std::fabs(out_v[0].pos[0] - expect_x) > 0.05f) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: clone geometry/morph corrupted after base unload (got=%.4f expect=%.4f)\n",
+                         backend_tag, out_v[0].pos[0], expect_x);
+            return false;
+        }
+
+        if (!r.unload_mesh(h_clone, &err) || !r.unload_mesh(h_b, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats end_st = r.asset_lifecycle_stats();
+        if (end_st.pending_deferred_reclaims != 0u ||
+            end_st.vbo_used_verts != base_st.vbo_used_verts ||
+            end_st.ibo_used_indices != base_st.ibo_used_indices ||
+            end_st.skin_bind_used_verts != base_st.skin_bind_used_verts ||
+            end_st.skin_prev_used_verts != base_st.skin_prev_used_verts ||
+            end_st.morph_delta_used_elems != base_st.morph_delta_used_elems) {
+            std::fprintf(stderr, "FAIL[%s Gate D8a]: slices not reclaimed after clone+B unload\n", backend_tag);
+            return false;
+        }
+        std::printf("[PASS %s Gate D8a] skinned base unload preserves live clone slices, then reclaims cleanly\n", backend_tag);
+    }
+
+    // D8b: Replacing or clearing morph targets on a skinned base MUST NOT free a live clone's shared morph slice.
+    {
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats base_st = r.asset_lifecycle_stats();
+        std::string err;
+
+        const Skin8MeshData panel = make_skinned8_panel(0.4f, 0.4f, 2u, 2u, false);
+        const uint32_t vcnt = static_cast<uint32_t>(panel.verts.size());
+        const uint32_t id_a = r.register_skinned_mesh_8(
+            panel.verts.data(), vcnt,
+            panel.indices.data(), static_cast<uint32_t>(panel.indices.size()), 1u, &err);
+        if (id_a == T1_INVALID_INDEX) return false;
+
+        auto make_mt = [&](const char* name, float dx) {
+            T1MorphTargetDesc mt{};
+            mt.name = name;
+            mt.deltas.resize(vcnt);
+            for (uint32_t i = 0u; i < vcnt; ++i) mt.deltas[i].delta_pos[0] = dx;
+            return mt;
+        };
+        const T1MorphTargetDesc m1      = make_mt("m1", +1.5f);
+        const T1MorphTargetDesc m2      = make_mt("m2", -2.5f);
+        const T1MorphTargetDesc m_decoy = make_mt("decoy", +9.0f);
+        const T1MorphTargetDesc m_dec2  = make_mt("decoy2", -7.0f);
+
+        if (!r.set_mesh_morph_targets(id_a, &m1, 1u, &err)) return false;
+        const uint32_t id_clone = r.clone_skinned_mesh_slot(id_a, &err);
+        if (id_clone == T1_INVALID_INDEX) return false;
+
+        // Replace base's morph targets, drain reclaims, and allocate a decoy morph mesh
+        if (!r.set_mesh_morph_targets(id_a, &m2, 1u, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const uint32_t id_decoy = r.register_skinned_mesh_8(
+            panel.verts.data(), vcnt,
+            panel.indices.data(), static_cast<uint32_t>(panel.indices.size()), 1u, &err);
+        if (id_decoy == T1_INVALID_INDEX || !r.set_mesh_morph_targets(id_decoy, &m_decoy, 1u, &err)) return false;
+
+        const T1DualQuat id_bone = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+        const float w1 = 1.0f;
+        auto check_morph_dx = [&](uint32_t mid, uint32_t oid, float expect_dx, const char* phase) -> bool {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f));
+            const uint32_t poff = rec.push_skin_pose(&id_bone, &id_bone, 1u);
+            rec.set_skinned_morph_weights(mid, std::span<const float>(&w1, 1u));
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            const AeFrameInstance3DV3 inst = make_inst(oid, mid, mat_id, 0.0f, 0.0f, 0.0f, poff, false);
+            v3.push_instance_3d(&rec, &inst);
+            T1ReadbackData rb{};
+            T1FrameStats st{};
+            if (!invoke_render_sync(rec, st, rb) || st.nan_inf_count != 0u) return false;
+            std::vector<ReifyVertex> out_v;
+            if (!r.readback_skinned_vertices(mid, out_v) || out_v.size() != vcnt) return false;
+            const float got_dx = out_v[0].pos[0] - panel.verts[0].pos_u[0];
+            if (std::fabs(got_dx - expect_dx) > 0.05f) {
+                std::fprintf(stderr, "FAIL[%s Gate D8b %s]: got_dx=%.4f expect_dx=%.4f\n",
+                             backend_tag, phase, got_dx, expect_dx);
+                return false;
+            }
+            return true;
+        };
+
+        if (!check_morph_dx(id_clone, 961u, +1.5f, "clone_after_base_replace") ||
+            !check_morph_dx(id_a,     962u, -2.5f, "base_after_replace")) {
+            return false;
+        }
+
+        // Now clear base's morph targets while clone is still live + allocate another decoy
+        if (!r.set_mesh_morph_targets(id_a, nullptr, 0u, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const uint32_t id_decoy2 = r.register_skinned_mesh_8(
+            panel.verts.data(), vcnt,
+            panel.indices.data(), static_cast<uint32_t>(panel.indices.size()), 1u, &err);
+        if (id_decoy2 == T1_INVALID_INDEX || !r.set_mesh_morph_targets(id_decoy2, &m_dec2, 1u, &err)) return false;
+        if (!check_morph_dx(id_clone, 963u, +1.5f, "clone_after_base_clear")) return false;
+
+        if (!r.unload_mesh(r.mesh_handle(id_clone), &err) ||
+            !r.unload_mesh(r.mesh_handle(id_a), &err) ||
+            !r.unload_mesh(r.mesh_handle(id_decoy), &err) ||
+            !r.unload_mesh(r.mesh_handle(id_decoy2), &err)) {
+            return false;
+        }
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats end_st = r.asset_lifecycle_stats();
+        if (end_st.pending_deferred_reclaims != 0u ||
+            end_st.morph_delta_used_elems != base_st.morph_delta_used_elems ||
+            end_st.vbo_used_verts != base_st.vbo_used_verts ||
+            end_st.ibo_used_indices != base_st.ibo_used_indices ||
+            end_st.skin_bind_used_verts != base_st.skin_bind_used_verts) {
+            std::fprintf(stderr, "FAIL[%s Gate D8b]: morph/geom leak after cleanup (morph=%u/%u)\n",
+                         backend_tag, end_st.morph_delta_used_elems, base_st.morph_delta_used_elems);
+            return false;
+        }
+        std::printf("[PASS %s Gate D8b] base morph replace/clear preserves live clone morph slice\n", backend_tag);
+    }
+
+    // D8c: Clone-owned morph slices MUST be reclaimed when the clone is unloaded (0 unbounded growth across 64 cycles).
+    {
+        r.reclaim_deferred_resources(true);
+        std::string err;
+        const Skin8MeshData panel = make_skinned8_panel(0.3f, 0.3f, 2u, 2u, false);
+        const uint32_t vcnt = static_cast<uint32_t>(panel.verts.size());
+        const uint32_t id_base = r.register_skinned_mesh_8(
+            panel.verts.data(), vcnt,
+            panel.indices.data(), static_cast<uint32_t>(panel.indices.size()), 1u, &err);
+        if (id_base == T1_INVALID_INDEX) return false;
+        const T1MeshHandle h_base = r.mesh_handle(id_base);
+        const T1AssetLifecycleStats base_st = r.asset_lifecycle_stats();
+
+        T1MorphTargetDesc mt_clone{};
+        mt_clone.name = "clone_mt";
+        mt_clone.deltas.resize(vcnt);
+        for (uint32_t i = 0u; i < vcnt; ++i) mt_clone.deltas[i].delta_pos[1] = 0.5f;
+        const T1DualQuat id_bone = make_dq(0, 1, 0, 0.0f, 0, 0, 0, 1.0f);
+        const float w1 = 1.0f;
+
+        constexpr uint32_t kCloneCycles = 64u;
+        for (uint32_t c = 0u; c < kCloneCycles; ++c) {
+            const uint32_t cid = r.clone_skinned_mesh_slot(id_base, &err);
+            if (cid == T1_INVALID_INDEX) {
+                std::fprintf(stderr, "FAIL[%s Gate D8c]: clone failed at cycle %u: %s\n", backend_tag, c, err.c_str());
+                return false;
+            }
+            if (!r.set_mesh_morph_targets(cid, &mt_clone, 1u, &err)) {
+                std::fprintf(stderr, "FAIL[%s Gate D8c]: set_mesh_morph_targets(clone) failed at cycle %u: %s\n",
+                             backend_tag, c, err.c_str());
+                return false;
+            }
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 0.0f));
+            const uint32_t poff = rec.push_skin_pose(&id_bone, &id_bone, 1u);
+            rec.set_skinned_morph_weights(cid, std::span<const float>(&w1, 1u));
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            const AeFrameInstance3DV3 inst = make_inst(970u, cid, mat_id, 0.0f, 0.0f, 0.0f, poff, false);
+            v3.push_instance_3d(&rec, &inst);
+            T1FrameStats st{};
+            if (!invoke_render_async(rec, st)) return false;
+
+            if (!r.unload_mesh(r.mesh_handle(cid), &err)) return false;
+            if (!render_empty_frames(4)) return false;
+            r.reclaim_deferred_resources(false);
+        }
+        r.reclaim_deferred_resources(true);
+        const T1AssetLifecycleStats after_st = r.asset_lifecycle_stats();
+        if (after_st.pending_deferred_reclaims != 0u ||
+            after_st.morph_delta_used_elems != base_st.morph_delta_used_elems ||
+            after_st.vbo_used_verts != base_st.vbo_used_verts ||
+            after_st.skin_bind_used_verts != base_st.skin_bind_used_verts) {
+            std::fprintf(stderr,
+                         "FAIL[%s Gate D8c]: clone-owned morph slice leaked over %u cycles (morph=%u/%u vbo=%u/%u)\n",
+                         backend_tag, kCloneCycles, after_st.morph_delta_used_elems, base_st.morph_delta_used_elems,
+                         after_st.vbo_used_verts, base_st.vbo_used_verts);
+            return false;
+        }
+        if (!r.unload_mesh(h_base, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D8c] clone-owned morph slice reclaimed cleanly across %u cycles (morph=%u)\n",
+                    backend_tag, kCloneCycles, after_st.morph_delta_used_elems);
+    }
+
+    // D8d: Rejected strict_submission frame MUST NOT mutate instance_prev_generation or consume velocity cuts.
+    {
+        std::string err;
+        const uint32_t mid = r.register_static_mesh(
+            box_a.verts.data(), static_cast<uint32_t>(box_a.verts.size()),
+            box_a.indices.data(), static_cast<uint32_t>(box_a.indices.size()), &err);
+        const T1MeshHandle mh = r.mesh_handle(mid);
+#if defined(__APPLE__)
+        r.reset_taa_history();
+#else
+        r.reset_temporal_history();
+#endif
+        r.set_strict_submission(true);
+
+        // Frame 1 (valid): register (id=777, gen=1)
+        {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+            AeFrameInstance3DV3 inst = make_inst(777u, mid, mat_id, 0.0f, 0.0f, 0.0f);
+            inst.generation = 1u;
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            v3.push_instance_3d(&rec, &inst);
+            T1FrameStats st{};
+            if (!invoke_render_async(rec, st)) {
+                r.set_strict_submission(false);
+                std::fprintf(stderr, "FAIL[%s Gate D8d]: frame 1 unexpectedly failed\n", backend_tag);
+                return false;
+            }
+        }
+        const uint64_t cuts_after_f1 = r.velocity_cut_count();
+
+        // Frame 2 (INVALID): valid bumped-generation (id=777, gen=2) PLUS an invalid instance (mesh_id=999999)
+        {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+            AeFrameInstance3DV3 inst_ok = make_inst(777u, mid, mat_id, 0.5f, 0.0f, 0.0f);
+            inst_ok.generation = 2u;
+            AeFrameInstance3DV3 inst_bad = make_inst(778u, 999999u, mat_id, 0.0f, 0.0f, 0.0f);
+            inst_bad.generation = 1u;
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            v3.push_instance_3d(&rec, &inst_ok);
+            v3.push_instance_3d(&rec, &inst_bad);
+            T1FrameStats st{};
+            if (invoke_render_async(rec, st)) {
+                r.set_strict_submission(false);
+                std::fprintf(stderr, "FAIL[%s Gate D8d]: invalid strict frame was not rejected\n", backend_tag);
+                return false;
+            }
+        }
+        const uint64_t cuts_after_reject = r.velocity_cut_count();
+        if (cuts_after_reject != cuts_after_f1) {
+            r.set_strict_submission(false);
+            std::fprintf(stderr, "FAIL[%s Gate D8d]: rejected strict frame mutated velocity_cut_count (%llu -> %llu)\n",
+                         backend_tag, static_cast<unsigned long long>(cuts_after_f1),
+                         static_cast<unsigned long long>(cuts_after_reject));
+            return false;
+        }
+
+        // Resubmit corrected Frame 2 (ONLY id=777, gen=2): MUST now apply the velocity cut (+1)!
+        {
+            RecorderT rec;
+            rec.reset(kW, kH);
+            rec.set_csm_enabled(false);
+            rec.set_sscs_enabled(false);
+            set_rec_cam(rec, make_camera(0.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f));
+            AeFrameInstance3DV3 inst_ok = make_inst(777u, mid, mat_id, 0.5f, 0.0f, 0.0f);
+            inst_ok.generation = 2u;
+            AeFrameRecorderV3 v3 = rec.make_v3_table();
+            v3.push_instance_3d(&rec, &inst_ok);
+            T1FrameStats st{};
+            if (!invoke_render_async(rec, st)) {
+                r.set_strict_submission(false);
+                std::fprintf(stderr, "FAIL[%s Gate D8d]: corrected frame 2 unexpectedly failed\n", backend_tag);
+                return false;
+            }
+        }
+        r.set_strict_submission(false);
+        const uint64_t cuts_after_accept = r.velocity_cut_count();
+        if (cuts_after_accept != cuts_after_f1 + 1u) {
+            std::fprintf(stderr, "FAIL[%s Gate D8d]: resubmitted frame 2 lost velocity cut (%llu -> %llu)\n",
+                         backend_tag, static_cast<unsigned long long>(cuts_after_f1),
+                         static_cast<unsigned long long>(cuts_after_accept));
+            return false;
+        }
+        if (!r.unload_mesh(mh, &err)) return false;
+        if (!render_empty_frames(4)) return false;
+        r.reclaim_deferred_resources(true);
+        std::printf("[PASS %s Gate D8d] rejected strict_submission frame preserves generation history & velocity cut\n",
+                    backend_tag);
+    }
+
     return true;
 }
 

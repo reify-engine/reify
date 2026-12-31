@@ -373,6 +373,8 @@ struct T1SkinMeshSlot {
     uint32_t           morph_delta_offset   = 0u;
     uint32_t           morph_delta_capacity = 0u;
     uint32_t           morph_target_count   = 0u;
+    uint32_t           geom_lease_id        = T1_INVALID_INDEX;
+    uint32_t           morph_lease_id       = T1_INVALID_INDEX;
     bool               owns_bind_and_ibo    = true;
     bool               alive                = true;
     std::vector<float> default_morph_weights;
@@ -2785,6 +2787,115 @@ struct T1MetalRenderer::Impl {
         uint32_t       mat_tex_slot     = T1_INVALID_INDEX;
         id<MTLTexture> retired_tex      = nil;
     };
+    struct SkinnedGeomLease {
+        uint32_t ibo_offset    = 0u;
+        uint32_t ibo_capacity  = 0u;
+        uint32_t bind_offset   = 0u;
+        uint32_t bind_capacity = 0u;
+        uint32_t refcount      = 0u;
+    };
+    struct MorphDeltaLease {
+        uint32_t offset   = 0u;
+        uint32_t capacity = 0u;
+        uint32_t refcount = 0u;
+    };
+    std::vector<SkinnedGeomLease> skinned_geom_leases;
+    std::vector<uint32_t>         free_skinned_geom_leases;
+    std::vector<MorphDeltaLease>  morph_delta_leases;
+    std::vector<uint32_t>         free_morph_delta_leases;
+
+    uint32_t alloc_skinned_geom_lease(uint32_t ibo_off, uint32_t ibo_cap, uint32_t bind_off, uint32_t bind_cap) {
+        SkinnedGeomLease lease{};
+        lease.ibo_offset    = ibo_off;
+        lease.ibo_capacity  = ibo_cap;
+        lease.bind_offset   = bind_off;
+        lease.bind_capacity = bind_cap;
+        lease.refcount      = 1u;
+        if (!free_skinned_geom_leases.empty()) {
+            const uint32_t id = free_skinned_geom_leases.back();
+            free_skinned_geom_leases.pop_back();
+            skinned_geom_leases[id] = lease;
+            return id;
+        }
+        const uint32_t id = static_cast<uint32_t>(skinned_geom_leases.size());
+        skinned_geom_leases.push_back(lease);
+        return id;
+    }
+    void retain_skinned_geom_lease(uint32_t lease_id) {
+        if (lease_id < skinned_geom_leases.size() && skinned_geom_leases[lease_id].refcount > 0u) {
+            ++skinned_geom_leases[lease_id].refcount;
+        }
+    }
+    void release_skinned_geom_lease(uint32_t& lease_id, DeferredAssetReclaim& out_reclaim) {
+        if (lease_id >= skinned_geom_leases.size()) {
+            lease_id = T1_INVALID_INDEX;
+            return;
+        }
+        auto& lease = skinned_geom_leases[lease_id];
+        if (lease.refcount > 0u) {
+            --lease.refcount;
+            if (lease.refcount == 0u) {
+                out_reclaim.ibo_offset       = lease.ibo_offset;
+                out_reclaim.ibo_capacity     = lease.ibo_capacity;
+                out_reclaim.skin_bind_offset = lease.bind_offset;
+                out_reclaim.skin_bind_cap    = lease.bind_capacity;
+                lease = SkinnedGeomLease{};
+                free_skinned_geom_leases.push_back(lease_id);
+            }
+        }
+        lease_id = T1_INVALID_INDEX;
+    }
+    uint32_t alloc_morph_delta_lease(uint32_t offset, uint32_t capacity) {
+        if (capacity == 0u) return T1_INVALID_INDEX;
+        MorphDeltaLease lease{};
+        lease.offset   = offset;
+        lease.capacity = capacity;
+        lease.refcount = 1u;
+        if (!free_morph_delta_leases.empty()) {
+            const uint32_t id = free_morph_delta_leases.back();
+            free_morph_delta_leases.pop_back();
+            morph_delta_leases[id] = lease;
+            return id;
+        }
+        const uint32_t id = static_cast<uint32_t>(morph_delta_leases.size());
+        morph_delta_leases.push_back(lease);
+        return id;
+    }
+    void retain_morph_delta_lease(uint32_t lease_id) {
+        if (lease_id < morph_delta_leases.size() && morph_delta_leases[lease_id].refcount > 0u) {
+            ++morph_delta_leases[lease_id].refcount;
+        }
+    }
+    void release_morph_delta_lease(uint32_t& lease_id, DeferredAssetReclaim* out_reclaim) {
+        if (lease_id >= morph_delta_leases.size()) {
+            lease_id = T1_INVALID_INDEX;
+            return;
+        }
+        auto& lease = morph_delta_leases[lease_id];
+        if (lease.refcount > 0u) {
+            --lease.refcount;
+            if (lease.refcount == 0u) {
+                if (lease.capacity > 0u) {
+                    if (out_reclaim != nullptr) {
+                        out_reclaim->morph_delta_off = lease.offset;
+                        out_reclaim->morph_delta_cap = lease.capacity;
+                    } else {
+                        DeferredAssetReclaim d{};
+                        d.retire_frame    = frame_counter + deferred_frame_window();
+                        d.retire_gpu_seq  = async->lifetime_frames_submitted.load(std::memory_order_acquire);
+                        d.morph_delta_off = lease.offset;
+                        d.morph_delta_cap = lease.capacity;
+                        deferred_reclaims.push_back(std::move(d));
+                        ++total_deferred_enqueued;
+                    }
+                }
+                lease = MorphDeltaLease{};
+                free_morph_delta_leases.push_back(lease_id);
+            }
+        }
+        lease_id = T1_INVALID_INDEX;
+    }
+
     std::vector<DeferredAssetReclaim> deferred_reclaims;
     uint64_t                          total_deferred_enqueued  = 0u;
     uint64_t                          total_deferred_reclaimed = 0u;
@@ -4204,6 +4315,10 @@ bool T1MetalRenderer::init(const T1MetalConfig& cfg, std::string& out_error) {
         impl_->instance_prev_generation.clear();
         impl_->velocity_cut_count = 0u;
         impl_->deferred_reclaims.clear();
+        impl_->skinned_geom_leases.clear();
+        impl_->free_skinned_geom_leases.clear();
+        impl_->morph_delta_leases.clear();
+        impl_->free_morph_delta_leases.clear();
         impl_->total_deferred_enqueued  = 0u;
         impl_->total_deferred_reclaimed = 0u;
         impl_->stale_handle_rejections  = 0u;
@@ -4229,6 +4344,10 @@ void T1MetalRenderer::shutdown() {
         wait_idle();
         impl_->metal_layer = nil;
         impl_->deferred_reclaims.clear();
+        impl_->skinned_geom_leases.clear();
+        impl_->free_skinned_geom_leases.clear();
+        impl_->morph_delta_leases.clear();
+        impl_->free_morph_delta_leases.clear();
         impl_->meshes.clear();
         impl_->cpu_mesh_table.clear();
         impl_->free_mesh_slots.clear();
@@ -4714,8 +4833,6 @@ bool T1MetalRenderer::unregister_skinned_mesh(uint32_t mesh_id, std::string* out
         const uint32_t skin_slot = alloc.skin_slot;
         const uint32_t voff = alloc.vertex_offset;
         const uint32_t vcap = (alloc.vertex_capacity > 0u) ? alloc.vertex_capacity : alloc.vertex_count;
-        const uint32_t ioff = alloc.index_offset;
-        const uint32_t icap = (alloc.index_capacity > 0u) ? alloc.index_capacity : alloc.index_count;
 
         Impl::DeferredAssetReclaim d{};
         d.retire_frame   = impl_->frame_counter + impl_->deferred_frame_window();
@@ -4727,14 +4844,8 @@ bool T1MetalRenderer::unregister_skinned_mesh(uint32_t mesh_id, std::string* out
 
         if (skin_slot < impl_->skin_meshes.size()) {
             auto& sms = impl_->skin_meshes[skin_slot];
-            if (sms.owns_bind_and_ibo) {
-                d.ibo_offset       = ioff;
-                d.ibo_capacity     = icap;
-                d.skin_bind_offset = sms.bind_offset;
-                d.skin_bind_cap    = (sms.bind_capacity > 0u) ? sms.bind_capacity : sms.vertex_count;
-                d.morph_delta_off  = sms.morph_delta_offset;
-                d.morph_delta_cap  = sms.morph_delta_capacity;
-            }
+            impl_->release_skinned_geom_lease(sms.geom_lease_id, d);
+            impl_->release_morph_delta_lease(sms.morph_lease_id, &d);
             sms.alive                = false;
             sms.morph_target_count   = 0u;
             sms.morph_delta_offset   = 0u;
@@ -4923,6 +5034,8 @@ uint32_t T1MetalRenderer::register_skinned_mesh_8(const T1SkinBindVertex8* bind_
         sms.vertex_count      = vert_count;
         sms.out_vertex_offset = voff;
         sms.bone_count        = bone_count;
+        sms.geom_lease_id     = impl_->alloc_skinned_geom_lease(ioff, icap, boff, bcap);
+        sms.morph_lease_id    = T1_INVALID_INDEX;
         sms.owns_bind_and_ibo = true;
         sms.alive             = true;
         if (reuse_skin) impl_->skin_meshes[skin_slot] = sms;
@@ -4988,15 +5101,7 @@ bool T1MetalRenderer::set_mesh_morph_targets(uint32_t mesh_id,
         }
         auto& sms = impl_->skin_meshes[impl_->meshes[mesh_id].skin_slot];
         if (target_count == 0u || !targets) {
-            if (sms.owns_bind_and_ibo && sms.morph_delta_capacity > 0u) {
-                Impl::DeferredAssetReclaim d{};
-                d.retire_frame    = impl_->frame_counter + impl_->deferred_frame_window();
-                d.retire_gpu_seq  = impl_->async->lifetime_frames_submitted.load(std::memory_order_acquire);
-                d.morph_delta_off = sms.morph_delta_offset;
-                d.morph_delta_cap = sms.morph_delta_capacity;
-                impl_->deferred_reclaims.push_back(std::move(d));
-                ++impl_->total_deferred_enqueued;
-            }
+            impl_->release_morph_delta_lease(sms.morph_lease_id, nullptr);
             sms.morph_target_count   = 0u;
             sms.morph_delta_offset   = 0u;
             sms.morph_delta_capacity = 0u;
@@ -5058,15 +5163,8 @@ bool T1MetalRenderer::set_mesh_morph_targets(uint32_t mesh_id,
                                    packed.data(),
                                    static_cast<uint64_t>(packed.size()) * sizeof(T1MorphDelta));
 
-        if (sms.owns_bind_and_ibo && sms.morph_delta_capacity > 0u) {
-            Impl::DeferredAssetReclaim d{};
-            d.retire_frame    = impl_->frame_counter + impl_->deferred_frame_window();
-            d.retire_gpu_seq  = impl_->async->lifetime_frames_submitted.load(std::memory_order_acquire);
-            d.morph_delta_off = sms.morph_delta_offset;
-            d.morph_delta_cap = sms.morph_delta_capacity;
-            impl_->deferred_reclaims.push_back(std::move(d));
-            ++impl_->total_deferred_enqueued;
-        }
+        impl_->release_morph_delta_lease(sms.morph_lease_id, nullptr);
+        sms.morph_lease_id        = impl_->alloc_morph_delta_lease(base_off, base_cap);
         sms.morph_delta_offset    = base_off;
         sms.morph_delta_capacity  = base_cap;
         sms.morph_target_count    = target_count;
@@ -5158,6 +5256,8 @@ uint32_t T1MetalRenderer::clone_skinned_mesh_slot(uint32_t src_mesh_id, std::str
         sms.out_vertex_offset = voff;
         sms.owns_bind_and_ibo = false;
         sms.alive             = true;
+        impl_->retain_skinned_geom_lease(sms.geom_lease_id);
+        impl_->retain_morph_delta_lease(sms.morph_lease_id);
         if (reuse_skin) impl_->skin_meshes[skin_slot] = sms;
         else            impl_->skin_meshes.push_back(sms);
 
@@ -6909,6 +7009,7 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
             const auto& ri_list = rec.instances();
             impl.scratch_inst_gens.clear();
             impl.scratch_inst_gens.reserve(ri_list.size());
+            uint64_t frame_velocity_cuts = 0u;
             uint32_t accepted = 0u;
             for (uint32_t i = 0u; i < ri_list.size() && accepted < impl.cfg.max_instances; ++i) {
                 const auto& ri = ri_list[i];
@@ -6928,7 +7029,7 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                     auto git = impl.instance_prev_generation.find(ri.instance_id);
                     if (git != impl.instance_prev_generation.end() && git->second != ri.generation) {
                         velocity_cut = true;
-                        ++impl.velocity_cut_count;
+                        ++frame_velocity_cuts;
                     }
                     impl.scratch_inst_gens.emplace_back(ri.instance_id, ri.generation);
                 }
@@ -6963,14 +7064,15 @@ bool T1MetalRenderer::Impl::run_c11_frame(const T1MetalFrameRecorder& rec,
                 total_tris += impl.meshes[ri.mesh_id].index_count / 3u;
                 ++accepted;
             }
-            for (const auto& kv : impl.scratch_inst_gens) {
-                impl.instance_prev_generation[kv.first] = kv.second;
-            }
             ledger.accepted_3d = accepted; instance_count = accepted; delta_count = accepted;
-            impl.active_scene_instances = accepted;
             if (impl.cfg.strict_submission && ledger.has_drops()) {
                 dispatch_semaphore_signal(impl.in_flight_sem);
                 return false;
+            }
+            impl.active_scene_instances = accepted;
+            impl.velocity_cut_count += frame_velocity_cuts;
+            for (const auto& kv : impl.scratch_inst_gens) {
+                impl.instance_prev_generation[kv.first] = kv.second;
             }
         }
         if (alpha_blend_items.size() > 1u) {
