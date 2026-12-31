@@ -35,7 +35,7 @@
 
 ## 컨셉 — 에이전트에게는 208바이트, 플레이어에게는 네이티브 창
 
-이 발상의 전환이 Reify **`v0.3.2`**의 전부입니다. 에디터 창·기즈모·인스펙터 패널은 남김없이 걷어냈고(`0%` 저작 GUI), 엔진 안에 LLM이나 프롬프트 라우터도 전혀 넣지 않았습니다(`0%` 내장 AI). 그 자리에 남은 것은 단정한 기계적 경계선 하나입니다. 위쪽에서 코딩 에이전트는 동결된 `208-byte` C ABI(`ae/abi_v3.h`, 레이아웃 해시 `0x2aef63a7477ad85e`, 선택적 제로패딩 사이드카 `ae/cut_desc_v1.h`·`ae/rig_pose_v1.h`)와 **`29`개 명령의 `reify` CLI**, **`18`개 선택 링크 CMake 모듈**로 대화하고, 아래쪽에서 플레이어는 `Vulkan`(Linux) 또는 `Metal`(macOS Apple Silicon) 네이티브 OS 창과 `48 kHz` 오디오만 마주합니다.
+이 발상의 전환이 Reify **`v0.3.2`**의 전부입니다. 에디터 창·기즈모·인스펙터 패널은 남김없이 걷어냈고(`0%` 저작 GUI), 엔진 안에 LLM이나 프롬프트 라우터도 전혀 넣지 않았습니다(`0%` 내장 AI). 그 자리에 남은 것은 단정한 기계적 경계선 하나입니다. 위쪽에서 코딩 에이전트는 동결된 `208-byte` C ABI(`ae/abi_v3.h`, 레이아웃 해시 `0x2aef63a7477ad85e`, 선택적 제로패딩 사이드카 `ae/cut_desc_v1.h`·`ae/rig_pose_v1.h`·`ae/vfx_batch_v1.h`)와 **`29`개 명령의 `reify` CLI**, **`18`개 선택 링크 CMake 모듈**로 대화하고, 아래쪽에서 플레이어는 `Vulkan`(Linux) 또는 `Metal`(macOS Apple Silicon) 네이티브 OS 창과 `48 kHz` 오디오만 마주합니다.
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
@@ -155,11 +155,11 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## 실측 근거 & 적합성
 
-Reify는 **`v0.3.2`**이며 모든 실측치에는 하드웨어·워크로드·표본 수를 병기하고, 미측정 영역은 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)에 공개합니다.
+Reify는 **`v0.3.2`**이며 모든 실측치에는 하드웨어·워크로드·표본 수를 병기합니다. 아래 물리 GPU/Metal 실측치는 **봉인된 `v0.3.0` 물리 하드웨어 기준선**이며, `v0.3.2` Stage 2 물리 RTX PRO 6000 / M4 Max 재측정 계획과 모든 미측정 영역은 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)에 공개합니다.
 
-### 에이전트 엔지니어링 루프: 기존 방식 vs. Reify `v0.3.2` (실측)
+### 에이전트 엔지니어링 루프: 기존 방식 vs. Reify (봉인된 `v0.3.0` 하드웨어 기준선)
 
-| 단계 | 기존 GUI / 맨바닥 코드 루프 | Reify v0.3.2 기계적 루프 (실측) |
+| 단계 | 기존 GUI / 맨바닥 코드 루프 | Reify 기계적 루프 (`v0.3.0` 기준선) |
 |---|---|---|
 | **장면·버그 관측** | `2D` PNG 스크린샷 추측 또는 임시 `printf` 재컴파일 | `reify inspect`·`why-invisible` 실제 GPU `rgba8`/`depth`/`object_id`/`shadow` 채널(Linux Vulkan & macOS Metal; 비활성 시 `0 B / 0 ms`) |
 | **다중 세션 회귀 방어** | 세션마다 흐려지는 프롬프트 당부·함께 수정되는 테스트 | 격리 `ae_plugin_worker` 샌드박스 + `reify gate`(`receipt.sha256`) + 최소 반례 축약(`rc=1` fail-closed) |
@@ -176,9 +176,9 @@ Reify는 **`v0.3.2`**이며 모든 실측치에는 하드웨어·워크로드·�
 | **시뮬레이션·상태** | 결정론 리플레이, `ae::consensus` 인메모리 롤백 및 `64-byte` 세션 앵커, `explore` 증명, `208-byte` `C23/C++23/Rust/Zig` 플러그인 | 완제품 멀티플레이 OS 네트워크 소켓, 또는 임의 손실 로직의 0바이트 역행(`ae::sim::chrono`는 모듈러 `Z / 2^64 Z` 한정) |
 | **에셋·오디오** | 절차적 합성(`ae::geo::op`, `ae::surf`, `ae::acoustics` `48 kHz` DSP) 또는 `scene_manifest` 기반 `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` | 번들 `WAV`/`OGG`/`MP3` 파일 디코더, 번들 지역 폰트(`0`개 배포), 미감/재미 자동 채점(`"visual_quality": "not_measured"`) |
 
-- **검증된 Linux `x86_64` 매트릭스**: `GCP g4-standard-48`(AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, 오프스크린 헤드리스 Vulkan 1.4, 18개 모듈 전체) — `Clang 18.1.3 Release`(`117.77 s`), `GCC 13.3.0 Release`(`118.42 s`), `Clang 18.1.3 ASan+UBSan`(`282.71 s`, 엔진 누수 `0`, UB `0`) 모두 **`74/74` CTest 통과**; `1080p` Vulkan GPU `p50 1.271 ms`(CPU 제출 `p50 0.157 ms`).
-- **검증된 macOS `ARM64` 매트릭스**: Apple M4 Max(`16`코어 `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, 18개 모듈 전체) — 네이티브 Metal `play`, `inspect`(4개 GPU 채널), `why-invisible`, `vision-sheet`; 실시간 `CAMetalLayer` WSI `600/600` 프레임(`0` 드롭, `0` NaN/Inf); `ae_v03_playable_example_sdk_test` `24/24` 통과; Linux `x86_64` 대비 4-Way 0비트 교차 ISA 해시 `19/19` 일치.
-- **두 시계를 섞지 않습니다**: 오프라인 헤드리스 시뮬레이션 처리량(`3.40M ticks/s`)과 실시간 GPU 프레임 렌더링(`1.271 ms` GPU `p50`)은 별개의 시계이며, 미측정 하드웨어·실내 공기음·모델 간 생산성 영역은 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)에 공개합니다.
+- **검증된 Linux `x86_64` 매트릭스 (봉인된 `v0.3.0` 기준선)**: `GCP g4-standard-48`(AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, 오프스크린 헤드리스 Vulkan 1.4, 18개 모듈 전체) — `Clang 18.1.3 Release`(`117.77 s`), `GCC 13.3.0 Release`(`118.42 s`), `Clang 18.1.3 ASan+UBSan`(`282.71 s`, 엔진 누수 `0`, UB `0`) 모두 **`74/74` CTest 통과**; `1080p` Vulkan GPU `p50 1.271 ms`(CPU 제출 `p50 0.157 ms`).
+- **검증된 macOS `ARM64` 매트릭스 (봉인된 `v0.3.0` 기준선)**: Apple M4 Max(`16`코어 `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, 18개 모듈 전체) — 네이티브 Metal `play`, `inspect`(4개 GPU 채널), `why-invisible`, `vision-sheet`; 실시간 `CAMetalLayer` WSI `600/600` 프레임(`0` 드롭, `0` NaN/Inf); `ae_v03_playable_example_sdk_test` `24/24` 통과; Linux `x86_64` 대비 4-Way 0비트 교차 ISA 해시 `19/19` 일치.
+- **두 시계를 섞지 않습니다**: 오프라인 헤드리스 시뮬레이션 처리량(`3.40M ticks/s`)과 실시간 GPU 프레임 렌더링(`1.271 ms` GPU `p50`, 봉인된 `v0.3.0` 기준선)은 별개의 시계이며, `v0.3.2` 물리 GPU/Metal RC 재측정 및 미측정 하드웨어·실내 공기음·모델 간 생산성 영역은 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)에 공개합니다.
 
 ---
 

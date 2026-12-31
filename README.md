@@ -35,7 +35,7 @@ Asking an AI coding agent to build a game through that furniture adds friction a
 
 ## The Concept — 208 Bytes on One Side, a Native Window on the Other
 
-That inversion is the whole premise of Reify **`v0.3.2`**. Every authoring window, gizmo, and inspector panel is removed (`0%` human GUI), and zero LLMs, prompt routers, or agent frameworks live inside the engine (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`ae/abi_v3.h`, layout hash `0x2aef63a7477ad85e`, plus optional zero-padding sidecars `ae/cut_desc_v1.h` and `ae/rig_pose_v1.h`) and a **`29`-command `reify` CLI** across **`18` selective-link CMake modules**; downstream, a human player opens a native OS window with `Vulkan` (Linux) or `Metal` (macOS Apple Silicon) rendering and `48 kHz` audio.
+That inversion is the whole premise of Reify **`v0.3.2`**. Every authoring window, gizmo, and inspector panel is removed (`0%` human GUI), and zero LLMs, prompt routers, or agent frameworks live inside the engine (`0%` embedded AI). What remains is a clean mechanical boundary: upstream, any coding agent drives a frozen `208-byte` C ABI (`ae/abi_v3.h`, layout hash `0x2aef63a7477ad85e`, plus optional zero-padding sidecars `ae/cut_desc_v1.h`, `ae/rig_pose_v1.h`, and `ae/vfx_batch_v1.h`) and a **`29`-command `reify` CLI** across **`18` selective-link CMake modules**; downstream, a human player opens a native OS window with `Vulkan` (Linux) or `Metal` (macOS Apple Silicon) rendering and `48 kHz` audio.
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
@@ -155,11 +155,11 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## Measured Evidence & Fit
 
-Reify is **`v0.3.2`** — every measured claim attaches hardware, workload, and sample count, and every unmeasured domain is explicitly disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md):
+Reify is **`v0.3.2`** — every measured claim attaches hardware, workload, and sample count. The physical GPU/Metal figures below are the **sealed `v0.3.0` physical hardware reference baseline**; `v0.3.2` Stage 2 physical RTX PRO 6000 / M4 Max re-measurement and every unmeasured domain are explicitly disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md):
 
-### Agent Engineering Loop: Conventional vs. Reify `v0.3.2` (Measured)
+### Agent Engineering Loop: Conventional vs. Reify (Sealed `v0.3.0` Hardware Baseline)
 
-| Stage | Conventional GUI / Raw Code Loop | Reify v0.3.2 Mechanical Loop (Measured) |
+| Stage | Conventional GUI / Raw Code Loop | Reify Mechanical Loop (`v0.3.0` Baseline) |
 |---|---|---|
 | **Scene & Bug Observation** | `2D` PNG screenshot guessing or ad-hoc `printf` recompiles | `reify inspect` & `why-invisible` real GPU `rgba8`/`depth`/`object_id`/`shadow` channels on Linux Vulkan & macOS Metal (`0 B / 0 ms` when off) |
 | **Multi-Session Regression Guard** | Prompt reminders or co-edited tests that drift silently | Isolated `ae_plugin_worker` sandbox + `reify gate` (`receipt.sha256`) + minimal counterexample shrinking (`rc=1` fail-closed) |
@@ -176,9 +176,9 @@ Reify is **`v0.3.2`** — every measured claim attaches hardware, workload, and 
 | **Simulation & State** | Deterministic replay, `ae::consensus` in-memory rollback & `64-byte` session anchor, `explore` proofs, `208-byte` `C23/C++23/Rust/Zig` plugins | Turnkey OS network sockets, or zero-byte reversal for arbitrary lossy logic (`ae::sim::chrono` is strictly modular `Z / 2^64 Z`) |
 | **Assets & Audio** | Procedural synthesis (`ae::geo::op`, `ae::surf`, `ae::acoustics` `48 kHz` DSP) or `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` via `scene_manifest` | Bundled `WAV`/`OGG`/`MP3` file decoders, bundled regional fonts (`0` shipped), or art/fun scoring (`"visual_quality": "not_measured"`) |
 
-- **Verified Linux `x86_64` Matrix**: `GCP g4-standard-48` (AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, offscreen headless Vulkan 1.4, all 18 modules) — **`74/74` CTest PASS** across `Clang 18.1.3 Release` (`117.77 s`), `GCC 13.3.0 Release` (`118.42 s`), and `Clang 18.1.3 ASan+UBSan` (`282.71 s`, `0` engine leaks, `0` UB); `1080p` Vulkan `p50 1.271 ms` (`0.157 ms` CPU submit `p50`).
-- **Verified macOS `ARM64` Matrix**: Apple M4 Max (`16`-core `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, all 18 modules) — native Metal `play`, `inspect` (4 GPU channels), `why-invisible`, `vision-sheet`; `600/600` live `CAMetalLayer` WSI frames (`0` dropped, `0` NaN/Inf); `24/24` `ae_v03_playable_example_sdk_test` PASS; `19/19` 4-way 0-bit cross-ISA hash matches against Linux `x86_64`.
-- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`) and real-time GPU frame rendering (`1.271 ms` GPU `p50`) live on separate clocks; all unmeasured hardware, acoustics, and cross-model productivity domains are disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md).
+- **Verified Linux `x86_64` Matrix (Sealed `v0.3.0` Baseline)**: `GCP g4-standard-48` (AMD EPYC 9B45 48 vCPU, NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM, Ubuntu 24.04, offscreen headless Vulkan 1.4, all 18 modules) — **`74/74` CTest PASS** across `Clang 18.1.3 Release` (`117.77 s`), `GCC 13.3.0 Release` (`118.42 s`), and `Clang 18.1.3 ASan+UBSan` (`282.71 s`, `0` engine leaks, `0` UB); `1080p` Vulkan `p50 1.271 ms` (`0.157 ms` CPU submit `p50`).
+- **Verified macOS `ARM64` Matrix (Sealed `v0.3.0` Baseline)**: Apple M4 Max (`16`-core `ARM64`, macOS `26.6.2`, `AppleClang 21.0.0 Release`, all 18 modules) — native Metal `play`, `inspect` (4 GPU channels), `why-invisible`, `vision-sheet`; `600/600` live `CAMetalLayer` WSI frames (`0` dropped, `0` NaN/Inf); `24/24` `ae_v03_playable_example_sdk_test` PASS; `19/19` 4-way 0-bit cross-ISA hash matches against Linux `x86_64`.
+- **Two clocks, never mixed**: Offline headless simulation throughput (`3.40M ticks/s`) and real-time GPU frame rendering (`1.271 ms` GPU `p50`, sealed `v0.3.0` baseline) live on separate clocks; `v0.3.2` physical GPU/Metal RC re-measurement and all unmeasured hardware, acoustics, and cross-model productivity domains are disclosed in [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md).
 
 ---
 

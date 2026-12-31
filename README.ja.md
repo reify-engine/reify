@@ -35,7 +35,7 @@
 
 ## コンセプト — エージェントには 208 バイト、プレイヤーにはネイティブウィンドウ
 
-この発想の逆転が Reify **`v0.3.2`** のすべてである。オーサリング用のウィンドウ・ギズモ・インスペクタはすべて取り払い（人間向け GUI `0%`）、エンジン内部への LLM やプロンプトルータの組み込みも行わない（内蔵 AI `0%`）。残るのはクリーンな機械的境界ひとつだけだ。上流ではコーディングエージェントが凍結された `208-byte` C ABI（`ae/abi_v3.h`、レイアウトハッシュ `0x2aef63a7477ad85e`、選択的ゼロパディングサイドカー `ae/cut_desc_v1.h`・`ae/rig_pose_v1.h`）と **`29` コマンドの `reify` CLI**、**`18` 個の選択リンク CMake モジュール**を駆動し、下流では人間のプレイヤーが `Vulkan`（Linux）または `Metal`（macOS Apple Silicon）のネイティブ OS ウィンドウと `48 kHz` オーディオだけを受け取る。
+この発想の逆転が Reify **`v0.3.2`** のすべてである。オーサリング用のウィンドウ・ギズモ・インスペクタはすべて取り払い（人間向け GUI `0%`）、エンジン内部への LLM やプロンプトルータの組み込みも行わない（内蔵 AI `0%`）。残るのはクリーンな機械的境界ひとつだけだ。上流ではコーディングエージェントが凍結された `208-byte` C ABI（`ae/abi_v3.h`、レイアウトハッシュ `0x2aef63a7477ad85e`、選択的ゼロパディングサイドカー `ae/cut_desc_v1.h`・`ae/rig_pose_v1.h`・`ae/vfx_batch_v1.h`）と **`29` コマンドの `reify` CLI**、**`18` 個の選択リンク CMake モジュール**を駆動し、下流では人間のプレイヤーが `Vulkan`（Linux）または `Metal`（macOS Apple Silicon）のネイティブ OS ウィンドウと `48 kHz` オーディオだけを受け取る。
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
@@ -155,11 +155,11 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## 実測根拠と適用適合性
 
-Reify は **`v0.3.2`** である。すべての実測値にハードウェア・負荷・サンプル数を明記し、未計測領域は [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) に開示している。
+Reify は **`v0.3.2`** である。すべての実測値にハードウェア・負荷・サンプル数を明記する。以下の物理 GPU/Metal 実測値は**確定済み `v0.3.0` 物理ハードウェア基準値**であり、`v0.3.2` Stage 2 の物理 RTX PRO 6000 / M4 Max 再計測および未計測領域は [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) に開示している。
 
-### エージェント開発ループ：従来手法 vs. Reify `v0.3.2`（実測）
+### エージェント開発ループ：従来手法 vs. Reify（確定済み `v0.3.0` ハードウェア基準値）
 
-| 工程 | 従来 GUI / 素のコードループ | Reify v0.3.2 機械的ループ（実測） |
+| 工程 | 従来 GUI / 素のコードループ | Reify 機械的ループ（`v0.3.0` 基準値） |
 |---|---|---|
 | **シーン・不具合観測** | `2D` PNG 推測または場当たり的 `printf` 再ビルド | `reify inspect`・`why-invisible` 実 GPU `rgba8`/`depth`/`object_id`/`shadow` チャネル（Linux Vulkan & macOS Metal；無効時 `0 B / 0 ms`） |
 | **複数セッション回帰防御** | 風化するプロンプト指示や同時編集されるテスト | 隔離 `ae_plugin_worker` サンドボックス + `reify gate`（`receipt.sha256`）+ 最小反例縮約（`rc=1` fail-closed） |
@@ -176,9 +176,9 @@ Reify は **`v0.3.2`** である。すべての実測値にハードウェア・
 | **シミュレーション・状態** | 決定論リプレイ、`ae::consensus` インメモリロールバック & `64-byte` セッションアンカー、`explore` 証明、`208-byte` `C23/C++23/Rust/Zig` プラグイン | 既製の OS ネットワークソケット、または任意損失ロジックの 0 バイト逆行（`ae::sim::chrono` はモジュラ `Z / 2^64 Z` 限定） |
 | **アセット・音響** | 手続き合成（`ae::geo::op`、`ae::surf`、`ae::acoustics` `48 kHz` DSP）または `scene_manifest` 経由の `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` | 同梱 `WAV`/`OGG`/`MP3` デコーダ、同梱地域フォント（`0` 個）、美的/面白さ自動採点（`"visual_quality": "not_measured"`） |
 
-- **検証済み Linux `x86_64` マトリクス**：`GCP g4-standard-48`（AMD EPYC 9B45 48 vCPU、NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM、Ubuntu 24.04、オフスクリーン・ヘッドレス Vulkan 1.4、全 18 モジュール）— `Clang 18.1.3 Release`（`117.77 s`）、`GCC 13.3.0 Release`（`118.42 s`）、`Clang 18.1.3 ASan+UBSan`（`282.71 s`、エンジンリーク `0`、UB `0`）のすべてで **`74/74` CTest 合格**；`1080p` Vulkan GPU `p50 1.271 ms`（CPU submit `p50 0.157 ms`）。
-- **検証済み macOS `ARM64` マトリクス**：Apple M4 Max（`16` コア `ARM64`、macOS `26.6.2`、`AppleClang 21.0.0 Release`、全 18 モジュール）— ネイティブ Metal `play`、`inspect`（4 GPU チャネル）、`why-invisible`、`vision-sheet`；実 `CAMetalLayer` WSI `600/600` フレーム（ドロップ `0`、NaN/Inf `0`）；`ae_v03_playable_example_sdk_test` `24/24` 合格；Linux `x86_64` との 4-Way 0 ビット交差 ISA ハッシュ `19/19` 一致。
-- **ふたつの時計を混ぜない**：オフライン・ヘッドレス計算速度（`3.40M ticks/s`）とリアルタイム GPU 描画時間（`1.271 ms` GPU `p50`）は別の時計であり、未計測ハードウェア・空気音響・モデル間生産性領域は [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) に開示している。
+- **検証済み Linux `x86_64` マトリクス（確定済み `v0.3.0` 基準値）**：`GCP g4-standard-48`（AMD EPYC 9B45 48 vCPU、NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM、Ubuntu 24.04、オフスクリーン・ヘッドレス Vulkan 1.4、全 18 モジュール）— `Clang 18.1.3 Release`（`117.77 s`）、`GCC 13.3.0 Release`（`118.42 s`）、`Clang 18.1.3 ASan+UBSan`（`282.71 s`、エンジンリーク `0`、UB `0`）のすべてで **`74/74` CTest 合格**；`1080p` Vulkan GPU `p50 1.271 ms`（CPU submit `p50 0.157 ms`）。
+- **検証済み macOS `ARM64` マトリクス（確定済み `v0.3.0` 基準値）**：Apple M4 Max（`16` コア `ARM64`、macOS `26.6.2`、`AppleClang 21.0.0 Release`、全 18 モジュール）— ネイティブ Metal `play`、`inspect`（4 GPU チャネル）、`why-invisible`、`vision-sheet`；実 `CAMetalLayer` WSI `600/600` フレーム（ドロップ `0`、NaN/Inf `0`）；`ae_v03_playable_example_sdk_test` `24/24` 合格；Linux `x86_64` との 4-Way 0 ビット交差 ISA ハッシュ `19/19` 一致。
+- **ふたつの時計を混ぜない**：オフライン・ヘッドレス計算速度（`3.40M ticks/s`）とリアルタイム GPU 描画時間（`1.271 ms` GPU `p50`、確定済み `v0.3.0` 基準値）は別の時計であり、`v0.3.2` 物理 GPU/Metal RC 再計測および未計測ハードウェア・空気音響・モデル間生産性領域は [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) に開示している。
 
 ---
 

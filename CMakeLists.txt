@@ -1360,7 +1360,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   )
 
   # Install authoritative AI-only SDK docs & unmeasured boundaries (0 host paths)
-  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.3.2.md)
+  foreach(_sdk_doc REIFY_SDK.md REIFY_SCAN_EXPLORE.md REIFY_SWEEP.md REIFY_VFX.md REIFY_WHY_INVISIBLE.md UNMEASURED.md UNMEASURED_v0.3.0.md UNMEASURED_v0.3.2.md)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}")
       install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/docs/${_sdk_doc}"
         DESTINATION "docs"
