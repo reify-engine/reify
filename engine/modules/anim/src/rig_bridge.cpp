@@ -266,17 +266,24 @@ inline RigBridgeStatus validateBindMappingTopology(const RigBindMapping& mapping
     return RigBridgeStatus::Ok;
 }
 
-inline void locateKeyframeIntervalDet(const std::vector<float>& times,
-                                      float timeSec,
-                                      size_t& outI0,
-                                      size_t& outI1,
-                                      float& outAlpha,
-                                      float& outDt) noexcept {
+[[nodiscard]] inline RigBridgeStatus locateKeyframeIntervalDet(const std::vector<float>& times,
+                                                               float timeSec,
+                                                               size_t& outI0,
+                                                               size_t& outI1,
+                                                               float& outAlpha,
+                                                               float& outDt) noexcept {
     const size_t nK = times.size();
     outI0    = 0u;
     outI1    = 0u;
     outAlpha = 0.0f;
     outDt    = 0.0f;
+
+    if (nK == 0u) return RigBridgeStatus::ErrInvalidAsset;
+    if (!isFiniteF32(timeSec)) return RigBridgeStatus::ErrNonFiniteInput;
+    for (size_t k = 0u; k < nK; ++k) {
+        if (!isFiniteF32(times[k])) return RigBridgeStatus::ErrNonFiniteInput;
+        if (k > 0u && times[k] < times[k - 1u]) return RigBridgeStatus::ErrNonFiniteInput;
+    }
 
     if (nK <= 1u || timeSec <= times.front()) {
         outI0 = outI1 = 0u;
@@ -284,44 +291,62 @@ inline void locateKeyframeIntervalDet(const std::vector<float>& times,
         outI0 = outI1 = nK - 1u;
     } else {
         auto it = std::upper_bound(times.begin(), times.end(), timeSec);
+        if (it == times.end()) return RigBridgeStatus::ErrNonFiniteInput;
         outI1 = static_cast<size_t>(std::distance(times.begin(), it));
+        if (outI1 >= nK) return RigBridgeStatus::ErrNonFiniteInput;
         outI0 = (outI1 > 0u) ? (outI1 - 1u) : 0u;
         outDt = times[outI1] - times[outI0];
+        if (!isFiniteF32(outDt)) return RigBridgeStatus::ErrNonFiniteInput;
         if (outDt > 1e-8f) {
-            outAlpha = clamp01((timeSec - times[outI0]) / outDt);
+            const float rawAlpha = (timeSec - times[outI0]) / outDt;
+            if (!isFiniteF32(rawAlpha)) return RigBridgeStatus::ErrNonFiniteInput;
+            outAlpha = clamp01(rawAlpha);
         }
     }
+    return RigBridgeStatus::Ok;
 }
 
-inline bool evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
-                              float timeSec,
-                              Vec3& ioT,
-                              Quat& ioR,
-                              Vec3& ioS) noexcept {
-    if (ch.times.empty() || ch.path == ae::geo::AnimPath::Weights) return false;
+[[nodiscard]] inline RigBridgeStatus evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
+                                                       float timeSec,
+                                                       Vec3& ioT,
+                                                       Quat& ioR,
+                                                       Vec3& ioS,
+                                                       bool& outAnimated) noexcept {
+    outAnimated = false;
+    if (ch.times.empty() || ch.path == ae::geo::AnimPath::Weights) return RigBridgeStatus::Ok;
     const uint32_t C = ch.components;
-    if (C == 0u || C > 4u) return false;
+    if (C == 0u || C > 4u) return RigBridgeStatus::ErrInvalidAsset;
 
     const size_t nK = ch.times.size();
     const size_t stride = (ch.interpolation == ae::geo::AnimInterpolation::CubicSpline) ? (3u * C) : C;
-    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) return false;
+    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) {
+        return RigBridgeStatus::ErrInvalidAsset;
+    }
 
     size_t i0 = 0u, i1 = 0u;
     float alpha = 0.0f, dt = 0.0f;
-    locateKeyframeIntervalDet(ch.times, timeSec, i0, i1, alpha, dt);
+    const RigBridgeStatus locSt = locateKeyframeIntervalDet(ch.times, timeSec, i0, i1, alpha, dt);
+    if (locSt != RigBridgeStatus::Ok) return locSt;
 
     float res[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (ch.interpolation == ae::geo::AnimInterpolation::Step || i0 == i1) {
         const size_t valOff = (ch.interpolation == ae::geo::AnimInterpolation::CubicSpline) ? C : 0u;
         const size_t base = i0 * stride + valOff;
-        for (uint32_t k = 0u; k < C; ++k) res[k] = ch.values[base + k];
+        for (uint32_t k = 0u; k < C; ++k) {
+            if (!isFiniteF32(ch.values[base + k])) return RigBridgeStatus::ErrNonFiniteInput;
+            res[k] = ch.values[base + k];
+        }
     } else if (ch.interpolation == ae::geo::AnimInterpolation::Linear) {
         const float* v0 = &ch.values[i0 * C];
         const float* v1 = &ch.values[i1 * C];
+        for (uint32_t k = 0u; k < C; ++k) {
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(v1[k])) return RigBridgeStatus::ErrNonFiniteInput;
+        }
         if (ch.path == ae::geo::AnimPath::Rotation && C == 4u) {
             const Quat q0{v0[0], v0[1], v0[2], v0[3]};
             Quat q1{v1[0], v1[1], v1[2], v1[3]};
             const float d = (((q0.x * q1.x) + (q0.y * q1.y)) + (q0.z * q1.z)) + (q0.w * q1.w);
+            if (!isFiniteF32(d)) return RigBridgeStatus::ErrNonFiniteInput;
             if (d < 0.0f) q1 = {-q1.x, -q1.y, -q1.z, -q1.w};
             const float w0 = 1.0f - alpha;
             const Quat q = normalizeQuatDet({
@@ -334,6 +359,7 @@ inline bool evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         } else {
             for (uint32_t k = 0u; k < C; ++k) {
                 res[k] = v0[k] + ((v1[k] - v0[k]) * alpha);
+                if (!isFiniteF32(res[k])) return RigBridgeStatus::ErrNonFiniteInput;
             }
         }
     } else {
@@ -344,6 +370,9 @@ inline bool evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         const float h10 = ((t3 - (2.0f * t2)) + t) * dt;
         const float h01 = (-2.0f * t3) + (3.0f * t2);
         const float h11 = (t3 - t2) * dt;
+        if (!isFiniteF32(h00) || !isFiniteF32(h10) || !isFiniteF32(h01) || !isFiniteF32(h11)) {
+            return RigBridgeStatus::ErrNonFiniteInput;
+        }
 
         const float* v0 = &ch.values[i0 * stride + C];
         const float* b0 = &ch.values[i0 * stride + (2u * C)];
@@ -351,9 +380,14 @@ inline bool evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         const float* v1 = &ch.values[i1 * stride + C];
 
         for (uint32_t k = 0u; k < C; ++k) {
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(b0[k]) ||
+                !isFiniteF32(a1[k]) || !isFiniteF32(v1[k])) {
+                return RigBridgeStatus::ErrNonFiniteInput;
+            }
             const float p0 = (h00 * v0[k]) + (h10 * b0[k]);
             const float p1 = (h01 * v1[k]) + (h11 * a1[k]);
             res[k] = p0 + p1;
+            if (!isFiniteF32(res[k])) return RigBridgeStatus::ErrNonFiniteInput;
         }
         if (ch.path == ae::geo::AnimPath::Rotation && C == 4u) {
             const Quat q = normalizeQuatDet({res[0], res[1], res[2], res[3]});
@@ -361,49 +395,62 @@ inline bool evalTrsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         }
     }
 
+    for (uint32_t k = 0u; k < C; ++k) {
+        if (!isFiniteF32(res[k])) return RigBridgeStatus::ErrNonFiniteInput;
+    }
+
     if (ch.path == ae::geo::AnimPath::Translation && C >= 3u) {
         ioT = {detCanonicalZero(res[0]), detCanonicalZero(res[1]), detCanonicalZero(res[2])};
-        return true;
+        outAnimated = true;
+        return RigBridgeStatus::Ok;
     }
     if (ch.path == ae::geo::AnimPath::Rotation && C == 4u) {
         ioR = normalizeQuatDet({res[0], res[1], res[2], res[3]});
-        return true;
+        outAnimated = true;
+        return RigBridgeStatus::Ok;
     }
     if (ch.path == ae::geo::AnimPath::Scale && C >= 3u) {
         ioS = {detCanonicalZero(res[0]), detCanonicalZero(res[1]), detCanonicalZero(res[2])};
-        return true;
+        outAnimated = true;
+        return RigBridgeStatus::Ok;
     }
-    return false;
+    return RigBridgeStatus::ErrInvalidAsset;
 }
 
-inline bool evalWeightsChannelDet(const ae::geo::ImportedAnimChannel& ch,
-                                  float timeSec,
-                                  RigMorphFrame64& ioMorphs) noexcept {
-    if (ch.path != ae::geo::AnimPath::Weights || ch.times.empty()) return false;
+[[nodiscard]] inline RigBridgeStatus evalWeightsChannelDet(const ae::geo::ImportedAnimChannel& ch,
+                                                           float timeSec,
+                                                           RigMorphFrame64& ioMorphs) noexcept {
+    if (ch.path != ae::geo::AnimPath::Weights || ch.times.empty()) return RigBridgeStatus::Ok;
     const uint32_t C = ch.components;
-    if (C == 0u || C > kRigBridgeMaxMorphs) return false;
+    if (C == 0u || C > kRigBridgeMaxMorphs) return RigBridgeStatus::ErrInvalidAsset;
 
     const size_t nK = ch.times.size();
     const size_t stride = (ch.interpolation == ae::geo::AnimInterpolation::CubicSpline) ? (3u * C) : C;
-    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) return false;
+    if (stride == 0u || nK > (std::numeric_limits<size_t>::max() / stride) || ch.values.size() < nK * stride) {
+        return RigBridgeStatus::ErrInvalidAsset;
+    }
 
     size_t i0 = 0u, i1 = 0u;
     float alpha = 0.0f, dt = 0.0f;
-    locateKeyframeIntervalDet(ch.times, timeSec, i0, i1, alpha, dt);
+    const RigBridgeStatus locSt = locateKeyframeIntervalDet(ch.times, timeSec, i0, i1, alpha, dt);
+    if (locSt != RigBridgeStatus::Ok) return locSt;
 
-    if (C > ioMorphs.count) ioMorphs.count = C;
-
+    float staged[kRigBridgeMaxMorphs]{};
     if (ch.interpolation == ae::geo::AnimInterpolation::Step || i0 == i1) {
         const size_t valOff = (ch.interpolation == ae::geo::AnimInterpolation::CubicSpline) ? C : 0u;
         const size_t base = i0 * stride + valOff;
         for (uint32_t k = 0u; k < C; ++k) {
-            ioMorphs.weights[k] = detCanonicalZero(ch.values[base + k]);
+            if (!isFiniteF32(ch.values[base + k])) return RigBridgeStatus::ErrNonFiniteInput;
+            staged[k] = detCanonicalZero(ch.values[base + k]);
         }
     } else if (ch.interpolation == ae::geo::AnimInterpolation::Linear) {
         const float* v0 = &ch.values[i0 * C];
         const float* v1 = &ch.values[i1 * C];
         for (uint32_t k = 0u; k < C; ++k) {
-            ioMorphs.weights[k] = detCanonicalZero(v0[k] + ((v1[k] - v0[k]) * alpha));
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(v1[k])) return RigBridgeStatus::ErrNonFiniteInput;
+            const float outV = v0[k] + ((v1[k] - v0[k]) * alpha);
+            if (!isFiniteF32(outV)) return RigBridgeStatus::ErrNonFiniteInput;
+            staged[k] = detCanonicalZero(outV);
         }
     } else {
         const float t   = alpha;
@@ -413,6 +460,9 @@ inline bool evalWeightsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         const float h10 = ((t3 - (2.0f * t2)) + t) * dt;
         const float h01 = (-2.0f * t3) + (3.0f * t2);
         const float h11 = (t3 - t2) * dt;
+        if (!isFiniteF32(h00) || !isFiniteF32(h10) || !isFiniteF32(h01) || !isFiniteF32(h11)) {
+            return RigBridgeStatus::ErrNonFiniteInput;
+        }
 
         const float* v0 = &ch.values[i0 * stride + C];
         const float* b0 = &ch.values[i0 * stride + (2u * C)];
@@ -420,18 +470,30 @@ inline bool evalWeightsChannelDet(const ae::geo::ImportedAnimChannel& ch,
         const float* v1 = &ch.values[i1 * stride + C];
 
         for (uint32_t k = 0u; k < C; ++k) {
-            const float p0 = (h00 * v0[k]) + (h10 * b0[k]);
-            const float p1 = (h01 * v1[k]) + (h11 * a1[k]);
-            ioMorphs.weights[k] = detCanonicalZero(p0 + p1);
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(b0[k]) ||
+                !isFiniteF32(a1[k]) || !isFiniteF32(v1[k])) {
+                return RigBridgeStatus::ErrNonFiniteInput;
+            }
+            const float p0   = (h00 * v0[k]) + (h10 * b0[k]);
+            const float p1   = (h01 * v1[k]) + (h11 * a1[k]);
+            const float outV = p0 + p1;
+            if (!isFiniteF32(outV)) return RigBridgeStatus::ErrNonFiniteInput;
+            staged[k] = detCanonicalZero(outV);
         }
     }
-    return true;
+
+    if (C > ioMorphs.count) ioMorphs.count = C;
+    for (uint32_t k = 0u; k < C; ++k) {
+        ioMorphs.weights[k] = staged[k];
+    }
+    return RigBridgeStatus::Ok;
 }
 
-inline ae::geo::Mat4 evalNodeLocalMatAtTime(const ae::geo::ImportedGltfAsset& asset,
-                                            const ae::geo::ImportedAnimClip* clip,
-                                            int32_t nodeIndex,
-                                            float sampledT) noexcept {
+[[nodiscard]] inline RigBridgeStatus evalNodeLocalMatAtTime(const ae::geo::ImportedGltfAsset& asset,
+                                                            const ae::geo::ImportedAnimClip* clip,
+                                                            int32_t nodeIndex,
+                                                            float sampledT,
+                                                            ae::geo::Mat4& outMat) noexcept {
     const auto& nd = asset.nodes[static_cast<size_t>(nodeIndex)];
     Vec3 t{nd.localTranslation.x, nd.localTranslation.y, nd.localTranslation.z};
     Quat r{nd.localRotation.x, nd.localRotation.y, nd.localRotation.z, nd.localRotation.w};
@@ -441,25 +503,30 @@ inline ae::geo::Mat4 evalNodeLocalMatAtTime(const ae::geo::ImportedGltfAsset& as
     if (clip != nullptr) {
         for (const auto& ch : clip->channels) {
             if (ch.targetNode == nodeIndex && ch.path != ae::geo::AnimPath::Weights) {
-                if (evalTrsChannelDet(ch, sampledT, t, r, s)) anim = true;
+                bool chAnim = false;
+                const RigBridgeStatus st = evalTrsChannelDet(ch, sampledT, t, r, s, chAnim);
+                if (st != RigBridgeStatus::Ok) return st;
+                if (chAnim) anim = true;
             }
         }
     }
     if (anim) {
-        return mat4FromTrsDet(t, r, s);
+        outMat = mat4FromTrsDet(t, r, s);
+        return RigBridgeStatus::Ok;
     }
     ae::geo::Mat4 lm = nd.localMatrix;
     for (int k = 0; k < 16; ++k) lm.m[k] = detCanonicalZero(lm.m[k]);
-    return lm;
+    outMat = lm;
+    return RigBridgeStatus::Ok;
 }
 
-// Compute global transform of `nodeIndex` up to `stopBeforeNode` (-1 = full root-to-node chain) using fixed stack.
-inline bool evalNodeChainMatAtTime(const ae::geo::ImportedGltfAsset& asset,
-                                   const ae::geo::ImportedAnimClip* clip,
-                                   int32_t nodeIndex,
-                                   int32_t stopBeforeNode,
-                                   float sampledT,
-                                   ae::geo::Mat4& outMat) noexcept {
+// Compute global transform of `nodeIndex` up to `stopBeforeNode` (-1 = full root-to-node chain with asset.unitScale).
+[[nodiscard]] inline RigBridgeStatus evalNodeChainMatAtTime(const ae::geo::ImportedGltfAsset& asset,
+                                                            const ae::geo::ImportedAnimClip* clip,
+                                                            int32_t nodeIndex,
+                                                            int32_t stopBeforeNode,
+                                                            float sampledT,
+                                                            ae::geo::Mat4& outMat) noexcept {
     constexpr uint32_t kMaxChainDepth = 64u;
     int32_t chain[kMaxChainDepth]{};
     uint32_t depth = 0u;
@@ -467,19 +534,27 @@ inline bool evalNodeChainMatAtTime(const ae::geo::ImportedGltfAsset& asset,
     const int32_t nNodes = static_cast<int32_t>(asset.nodes.size());
 
     while (cur >= 0 && cur < nNodes && cur != stopBeforeNode) {
-        if (depth >= kMaxChainDepth) return false;
+        if (depth >= kMaxChainDepth) return RigBridgeStatus::ErrCycleDetected;
         chain[depth++] = cur;
         cur = asset.nodes[static_cast<size_t>(cur)].parentIndex;
     }
-    if (stopBeforeNode >= 0 && cur != stopBeforeNode) return false;
+    if (stopBeforeNode >= 0 && cur != stopBeforeNode) return RigBridgeStatus::ErrCycleDetected;
 
+    // Match importer contract (`gltf_importer.cpp:902-924, 1003-1004`): apply unitScale once at scene root
+    // so skinMat = (S * G) * IBM and child joints inherit unitScale cleanly without double-scaling.
     ae::geo::Mat4 acc = ae::geo::Mat4::identity();
+    if (stopBeforeNode < 0) {
+        const float u = detCanonicalZero(asset.unitScale);
+        acc = mat4FromTrsDet({0.0f, 0.0f, 0.0f}, Quat::identity(), {u, u, u});
+    }
     for (uint32_t k = depth; k > 0u; --k) {
-        const ae::geo::Mat4 lm = evalNodeLocalMatAtTime(asset, clip, chain[k - 1u], sampledT);
+        ae::geo::Mat4 lm{};
+        const RigBridgeStatus st = evalNodeLocalMatAtTime(asset, clip, chain[k - 1u], sampledT, lm);
+        if (st != RigBridgeStatus::Ok) return st;
         acc = mat4MulDet(acc, lm);
     }
     outMat = acc;
-    return true;
+    return RigBridgeStatus::Ok;
 }
 
 } // namespace
@@ -618,6 +693,10 @@ RigBridgeDiagnostics buildRigBindMapping(
     if (!asset.ok || asset.nodes.empty() || skin_index < 0 ||
         static_cast<size_t>(skin_index) >= asset.skins.size()) {
         diag.status = RigBridgeStatus::ErrInvalidAsset;
+        return diag;
+    }
+    if (!isFiniteF32(asset.unitScale) || !(asset.unitScale > 0.0f)) {
+        diag.status = RigBridgeStatus::ErrNonFiniteInput;
         return diag;
     }
 
@@ -1119,6 +1198,10 @@ RigBridgeDiagnostics sampleGltfClipFixedPhaseToPose64(
         diag.status = RigBridgeStatus::ErrInvalidAsset;
         return diag;
     }
+    if (!isFiniteF32(asset.unitScale) || !(asset.unitScale > 0.0f)) {
+        diag.status = RigBridgeStatus::ErrNonFiniteInput;
+        return diag;
+    }
     if (mapping.bone_count == 0u) {
         diag.status = RigBridgeStatus::ErrInvalidBoneCount;
         return diag;
@@ -1181,13 +1264,19 @@ RigBridgeDiagnostics sampleGltfClipFixedPhaseToPose64(
         ae::geo::Mat4 mat = ae::geo::Mat4::identity();
         const int16_t p = mapping.parent[i];
         if (p < 0) {
-            if (!evalNodeChainMatAtTime(asset, clip, jNode, -1, sampledT, mat)) {
-                diag.status         = RigBridgeStatus::ErrCycleDetected;
+            const RigBridgeStatus cst = evalNodeChainMatAtTime(asset, clip, jNode, -1, sampledT, mat);
+            if (cst != RigBridgeStatus::Ok) {
+                diag.status         = cst;
                 diag.offending_bone = static_cast<int32_t>(i);
                 return diag;
             }
         } else if (mapping.is_direct_child[i] != 0u) {
-            mat = evalNodeLocalMatAtTime(asset, clip, jNode, sampledT);
+            const RigBridgeStatus lst = evalNodeLocalMatAtTime(asset, clip, jNode, sampledT, mat);
+            if (lst != RigBridgeStatus::Ok) {
+                diag.status         = lst;
+                diag.offending_bone = static_cast<int32_t>(i);
+                return diag;
+            }
         } else {
             const int32_t pNode = mapping.gltf_node_of_bone[static_cast<size_t>(p)];
             if (pNode < 0 || pNode >= nNodes) {
@@ -1195,8 +1284,9 @@ RigBridgeDiagnostics sampleGltfClipFixedPhaseToPose64(
                 diag.offending_bone = static_cast<int32_t>(i);
                 return diag;
             }
-            if (!evalNodeChainMatAtTime(asset, clip, jNode, pNode, sampledT, mat)) {
-                diag.status         = RigBridgeStatus::ErrCycleDetected;
+            const RigBridgeStatus cst = evalNodeChainMatAtTime(asset, clip, jNode, pNode, sampledT, mat);
+            if (cst != RigBridgeStatus::Ok) {
+                diag.status         = cst;
                 diag.offending_bone = static_cast<int32_t>(i);
                 return diag;
             }
@@ -1238,7 +1328,11 @@ RigBridgeDiagnostics sampleGltfClipFixedPhaseToPose64(
                 return diag;
             }
             if (mapping.primary_morph_node < 0 || ch.targetNode == mapping.primary_morph_node) {
-                (void)evalWeightsChannelDet(ch, sampledT, stagedMorphs);
+                const RigBridgeStatus wst = evalWeightsChannelDet(ch, sampledT, stagedMorphs);
+                if (wst != RigBridgeStatus::Ok) {
+                    diag.status = wst;
+                    return diag;
+                }
             }
         }
     }
