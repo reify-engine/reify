@@ -116,7 +116,8 @@ std::string formatHexU64(uint64_t v) {
     return std::string(buf, 18);
 }
 
-CanonicalError hashSavedState(const AeGameV3* api, const void* statePtr, size_t stateBytes, uint64_t& outHash) {
+CanonicalError hashSavedState(const AeGameV3* api, const void* statePtr, size_t stateBytes,
+                              uint64_t& outHash, uint64_t* outRawSaveHash = nullptr) {
     if (!api || !api->save_state || !statePtr) {
         return CanonicalError::fail("SAVE_FAILED", "Plugin save_state callback is null");
     }
@@ -137,6 +138,10 @@ CanonicalError hashSavedState(const AeGameV3* api, const void* statePtr, size_t 
     if (rc != AE_V3_OK || outLen > cap) {
         return CanonicalError::fail("SAVE_FAILED", "Plugin save_state failed rc=" + std::to_string(rc));
     }
+    const uint64_t rawHash = (outLen == 0u) ? 0ULL : xxh3_64(buf.data(), outLen, 0ULL);
+    if (outRawSaveHash) {
+        *outRawSaveHash = rawHash;
+    }
     if (api->extract_entities) {
         const uint32_t entCap = std::max<uint32_t>(1u, api->max_entities);
         std::vector<AeEntityObsRecord> recs(entCap);
@@ -147,7 +152,7 @@ CanonicalError hashSavedState(const AeGameV3* api, const void* statePtr, size_t 
             return CanonicalError::success();
         }
     }
-    outHash = (outLen == 0u) ? 0ULL : xxh3_64(buf.data(), outLen, 0ULL);
+    outHash = rawHash;
     return CanonicalError::success();
 }
 
@@ -530,9 +535,11 @@ struct CanonicalTapeStepperV3::Impl {
     size_t              payloadSize   = 0;
     std::vector<std::vector<AeInputEventV3>> byTick;
 
-    AeHostSpeedV3       curSpeed       = ae_host_speed_v3_make(1u, 1u);
+    AeHostSpeedV3       curSpeed           = ae_host_speed_v3_make(1u, 1u);
     AeStepSummaryV3     lastSummary{};
-    uint64_t            finalStateHash = 0;
+    uint64_t            finalStateHash     = 0;
+    uint64_t            initialRawSaveHash = 0;
+    uint64_t            finalRawSaveHash   = 0;
 
     std::vector<QueuedPausedItem> pausedQueue;
 
@@ -563,9 +570,12 @@ struct CanonicalTapeStepperV3::Impl {
         ownsPrev       = false;
         created         = false;
         trailingDone    = false;
-        trailingApplied = false;
-        haltedPaused    = false;
-        haltedFinished  = false;
+        trailingApplied    = false;
+        haltedPaused       = false;
+        haltedFinished     = false;
+        finalStateHash     = 0;
+        initialRawSaveHash = 0;
+        finalRawSaveHash   = 0;
     }
 
     CanonicalError applyPausedEvent(const AeInputEventV3& ev,
@@ -597,9 +607,11 @@ struct CanonicalTapeStepperV3::Impl {
             // Refresh canonical state hash on every committed apply_paused_command call
             // (matches StepperV3 and replayTapeFileStreamingV3 even when status == AE_CMD_REJECTED).
             uint64_t h = 0ULL;
-            const auto herr = hashSavedState(api, state, stateBytes, h);
+            uint64_t rawH = 0ULL;
+            const auto herr = hashSavedState(api, state, stateBytes, h, &rawH);
             if (!herr.ok) return herr;
             finalStateHash            = h;
+            finalRawSaveHash          = rawH;
             lastSummary.state_hash_64 = h;
             outAppliedImmediate = true;
             return CanonicalError::success();
@@ -804,8 +816,10 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
     std::memcpy(impl_->prevState, impl_->state, impl_->stateBytes);
 
     // Compute canonical initial state hash (matches StepperV3 / SessionV3 initial finalStateHash)
+    // alongside the unconditional raw save_state XXH3 hash for serialized-bytes diffing.
     uint64_t initHash = 0ULL;
-    if (const auto herr = hashSavedState(api, impl_->state, impl_->stateBytes, initHash); !herr.ok) {
+    uint64_t initRawHash = 0ULL;
+    if (const auto herr = hashSavedState(api, impl_->state, impl_->stateBytes, initHash, &initRawHash); !herr.ok) {
         impl_->cleanup();
         return herr;
     }
@@ -821,6 +835,8 @@ CanonicalError CanonicalTapeStepperV3::init(const AeGameV3* api,
         impl_->lastSummary.exec_state = AE_EXEC_PAUSED;
     }
     impl_->finalStateHash                   = initHash;
+    impl_->initialRawSaveHash               = initRawHash;
+    impl_->finalRawSaveHash                 = initRawHash;
 
     // Bucket validated events across [0 .. maxBucket] inclusive
     impl_->byTick.assign(static_cast<size_t>(maxBucket) + 1u, {});
@@ -1153,6 +1169,8 @@ uint32_t CanonicalTapeStepperV3::plannedTicks() const noexcept { return impl_->p
 uint32_t CanonicalTapeStepperV3::tapeTickCount() const noexcept { return impl_->tapeTicks; }
 uint32_t CanonicalTapeStepperV3::currentTickIndex() const noexcept { return impl_->nextTick; }
 uint64_t CanonicalTapeStepperV3::finalStateHash() const noexcept { return impl_->finalStateHash; }
+uint64_t CanonicalTapeStepperV3::initialRawSaveHash() const noexcept { return impl_->initialRawSaveHash; }
+uint64_t CanonicalTapeStepperV3::finalRawSaveHash() const noexcept { return impl_->finalRawSaveHash; }
 AeHostSpeedV3 CanonicalTapeStepperV3::currentSpeed() const noexcept { return impl_->curSpeed; }
 bool CanonicalTapeStepperV3::haltedWhilePaused() const noexcept { return impl_->haltedPaused; }
 bool CanonicalTapeStepperV3::haltedFinished() const noexcept { return impl_->haltedFinished; }

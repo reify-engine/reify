@@ -259,7 +259,7 @@ Two color packing orders exist across frozen ABI structs — always use the buil
 ## 6. Wave R2, R3, R4 & R5 Engine Subsystems
 
 ### 6.1 Versioned Save/Load/Migrate (`LSS2`, `ae/core/save_format.hpp`) & `save_migrate` Gate
-- **`LSS2` Binary Container**: **`96`-byte** little-endian fixed header (`kSaveLss2Header == 96`, `magic = "LSS2"`, `format_version = 2`, `total_size`, `header_size = 96`, `state_schema_version`, `game_id_hash`, `config_hash`, `data_pack_hash`, `seed`, `tick`, `state_hash_64`, `elapsed_ms`, `flags`, `payload_xxh3_64`, `header_xxh3_64`) followed by length-prefixed `game_identity` UTF-8 and opaque plugin state payload (plus backward-compatible `LSS1` reader).
+- **`LSS2` Binary Container**: **`96`-byte** little-endian fixed header (`kSaveLss2Header == 96`, `magic = "LSS2"`, `format_version = 2 | 3`, `total_size`, `header_size = 96`, `state_schema_version`, `game_id_hash`, `config_hash`, `data_pack_hash`, `seed`, `tick`, `state_hash_64`, `elapsed_ms`, `flags`, `payload_xxh3_64`, `header_xxh3_64`) followed by length-prefixed `game_identity` UTF-8 and opaque plugin state payload (plus backward-compatible `LSS1` reader). Unbound `AE_EXEC_RUNNING` saves encode `format_version = 2` with `flags = 0` (backward-compatible with v0.3.0 readers; non-zero `flags` on v2 fail closed with `UnsupportedFormat`). Saves with non-zero metadata `flags` encode `format_version = 3` (`0x1` = companion `.hostcp` checkpoint binding with an 8-byte `host_checkpoint_binding_hash` trailer covered by `header_xxh3_64`, `0x2` = `AE_EXEC_PAUSED`, `0x4` = `AE_EXEC_FINISHED`; `flags == 0` or unknown flag bits on v3 fail closed with `UnsupportedFormat`).
 - **`AeGameV3::migrate` (exact 4-argument signature)**:
   ```c
   int (*migrate)(uint32_t from_version,

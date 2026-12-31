@@ -205,6 +205,8 @@ public:
     [[nodiscard]] uint32_t                 tapeTickCount() const noexcept;
     [[nodiscard]] uint32_t                 currentTickIndex() const noexcept;
     [[nodiscard]] uint64_t                 finalStateHash() const noexcept;
+    [[nodiscard]] uint64_t                 initialRawSaveHash() const noexcept;
+    [[nodiscard]] uint64_t                 finalRawSaveHash() const noexcept;
     [[nodiscard]] AeHostSpeedV3            currentSpeed() const noexcept;
     [[nodiscard]] bool                     haltedWhilePaused() const noexcept;
     [[nodiscard]] bool                     haltedFinished() const noexcept;

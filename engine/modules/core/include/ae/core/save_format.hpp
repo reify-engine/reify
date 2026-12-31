@@ -324,6 +324,11 @@ inline SaveParseResult parseSaveContainer(const uint8_t* data, size_t len, const
             res.message = "Unsupported non-zero LSS2 v2 flags in " + label;
             return res;
         }
+        if (fmtVer == kSaveLss2VersionV3 && flags == 0u) {
+            res.error = SaveParseError::UnsupportedFormat;
+            res.message = "Unsupported zero LSS2 v3 flags (use format_version 2 for flags == 0) in " + label;
+            return res;
+        }
         if ((flags & ~kSaveLss2KnownFlags) != 0u) {
             res.error = SaveParseError::UnsupportedFormat;
             res.message = "Unsupported non-zero LSS2 flags in " + label;
