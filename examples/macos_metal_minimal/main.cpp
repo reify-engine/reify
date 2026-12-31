@@ -475,7 +475,7 @@ float4 eval_custom_fullscreen(
         writeTranslateMat4(cubeInst.prev_transform, emitterPos.x, 0.0f, emitterPos.z);
         v3.push_instance_3d(&recorder, &cubeInst);
 
-        const std::string hud = std::string("Reify v0.3.0 Metal Minimal | WASD: Move | Wheel(") +
+        const std::string hud = std::string("Reify v0.3.2 Metal Minimal | WASD: Move | Wheel(") +
                                 (lastTrackpad ? "Trackpad" : "Mouse") +
                                 ") | L: LPF | R: Reverb | M: Mute | P: Post";
         AeFrame2DTextV3 td{};

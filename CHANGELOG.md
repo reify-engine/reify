@@ -1,5 +1,25 @@
 # Reify Changelog
 
+## [0.3.2] - 2026-12-31
+
+Built Exclusively for AI Agents — Frozen C ABI v3 (`0x2aef63a7477ad85e`, 0 bytes changed).
+
+### Determinism, Runtime, Verification & CLI Hardening
+- **Deterministic Math & Boundary Enforcement (`ae_core`, `tools/lint_det_math.sh`)**: Eliminated remaining Zone-A `libm` `sqrt`/`cbrt`/`hypot` calls (`0` transcendental calls across `240` files and `0` Zone-A `sqrt`/`cbrt`/`hypot` calls across `153` files) and hardened the Zone-A link-time math gate.
+- **Session, Replay, Save WAL & Physics Rollback (`ae_session`, `ae_physics`, `ae_core`)**: Enforced `LSS2` v2/v3 metadata split (`AE_EXEC_PAUSED`/`AE_EXEC_FINISHED` and `.hostcp` checkpoint binding fail-closed validation), stepper fencing and atomicity, pre-reserved `SessionV3` event/ring buffers, unified replay planning, immutable hot-reload, save-before-record semantics, Layer-B visual physics body isolation with contact/metadata restoration on same-topology rollback, and exact `reify play --resume-save` tick accounting.
+- **Verification & CLI Contracts (`ae_verify`, `ae_consensus`, `ae_continuum`)**: Hardened `reify diff` snapshot capture and zero-step `render_tick` handling, `reify fork-patch`, `reify obligations` hash pinning and separated `state_bytes` channel, rollback step/base-tick soundness, continuum hash purity, zero-font macOS Metal `reify inspect`, and fail-closed CLI error handling across modules.
+
+### Animation Rig Bridge (`ae_anim`, `ae_geo`)
+- **Single Deterministic Rig Bridge (`ae::anim::rig_bridge`)**: Added stateless, zero-heap-allocation algebraic bridge connecting `GltfAnimPlayer` <-> `Pose64` <-> `ae/rig_pose_v1.h` (`AeRigDualQuatV1`/`AeRigFrameDescV1`), aligned `64`-bone skinning and `64`-morph caps across CPU/GPU pipelines, guarded non-finite keyframe times, aligned root `unitScale`, and enforced fail-closed validation for non-uniform scale, shear, reflection, and limit overflows.
+
+### GPU Asset Lifecycle, VFX Sidecar ABI & Metal 3-Pass VFX Parity (`ae_gfx`, `ae_vfx`, `ae_core`)
+- **Generational GPU Asset Lifecycle (`ae_gfx`)**: Added 32-bit generational GPU asset handles, 3-frame deferred GPU resource reclaim with refcounted cloned skinned/morph GPU leases, copy-on-write mesh updates, atomic UI texture replacement, and staged strict velocity cuts.
+- **Pure C23 VFX Batch Sidecar (`ae/vfx_batch_v1.h`)**: Added independent zero-padding C23/C++23 sidecar contract (`ae_vfx_batch_v1_entry`, 64 B particle / 64 B ribbon vertex / 192 B decal structs) with zero changes to frozen `ae/abi_v3.h`.
+- **Apple Metal 3-Pass `VfxMetalRenderer`**: Implemented native Apple Silicon Metal 3-pass VFX rendering (billboards, Catmull-Rom ribbons, Reversed-Z decals) achieving structural parity with the Linux Vulkan VFX pipeline.
+
+### CI & Engineering Guardrails
+- **Mechanical PR Size & Monolith-Growth Cap (`scripts/check_pr_size_cap.py`)**: Enforced merge-base core net LOC (`<= 1000`) and monolith-file growth (`<= 300` net lines for files `> 150 KiB`) caps in CI `lint`, alongside 2-tier `gate/merge` verification and the 6-case twin-mutant verifier suite.
+
 ## v0.3.0 (2026-12-30)
 
 Built Exclusively for AI Agents — Frozen C ABI v3 (`0x2aef63a7477ad85e`, 0 bytes changed vs `v0.2.0`).

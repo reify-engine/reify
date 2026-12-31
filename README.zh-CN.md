@@ -35,13 +35,13 @@
 
 ## 概念 — 一端是 208 字节，另一端是原生窗口
 
-这次倒转就是 Reify **`v0.3.0`** 的全部前提。我们拆掉了全部创作窗口、Gizmo 与属性面板（`0%` 人类 GUI），也不往引擎内塞任何 LLM、提示词路由或智能体框架（`0%` 内置 AI）。留下来的是一道干净的机械边界：上游，任何编程智能体通过冻结的 `208-byte` C ABI（`ae/abi_v3.h`，布局哈希 `0x2aef63a7477ad85e`，外加可选零填充旁路契约 `ae/cut_desc_v1.h` 与 `ae/rig_pose_v1.h`）、**`29` 条命令的 `reify` CLI** 与 **`18` 个按需链接 CMake 模块**驱动一切；下游，人类玩家只面对 `Vulkan`（Linux）或 `Metal`（macOS Apple Silicon）原生系统窗口与 `48 kHz` 音频。
+这次倒转就是 Reify **`v0.3.2`** 的全部前提。我们拆掉了全部创作窗口、Gizmo 与属性面板（`0%` 人类 GUI），也不往引擎内塞任何 LLM、提示词路由或智能体框架（`0%` 内置 AI）。留下来的是一道干净的机械边界：上游，任何编程智能体通过冻结的 `208-byte` C ABI（`ae/abi_v3.h`，布局哈希 `0x2aef63a7477ad85e`，外加可选零填充旁路契约 `ae/cut_desc_v1.h` 与 `ae/rig_pose_v1.h`）、**`29` 条命令的 `reify` CLI** 与 **`18` 个按需链接 CMake 模块**驱动一切；下游，人类玩家只面对 `Vulkan`（Linux）或 `Metal`（macOS Apple Silicon）原生系统窗口与 `48 kHz` 音频。
 
 ```text
              AI Agent  (any model · C23 / C++23 / Rust / Zig)
                                     ▼  208-byte C ABI v3 · 29 CLI Commands · JSON Schemas
   ┌─────────────────────────────────┴───────────────────────────────────────┐
-  │  Reify v0.3.0 C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit)  │
+  │  Reify v0.3.2 C++23 Core  (0% Authoring GUI · 0% Embedded LLM · 0-bit)  │
   │  15 Core Modules + 3 Standalone/Experimental Modules · sandboxed `gate` │
   └─────────────────────────────────┬───────────────────────────────────────┘
                                     ▼  Vulkan 1.3/1.4 (Linux) · Metal (macOS) · 48 kHz Audio
@@ -79,14 +79,14 @@ reify why-invisible --game "$GAME" --target entity:513 --tier T3 --tick 122 --as
 
 ### 4. 资产可选 & 100% SDK 通用性（`0` 个内置区域字体）
 
-- **自带资产或零字节开局皆可**：可通过 `reify.scene_manifest/1` 加载 `GLB` 角色（8 骨骼蒙皮、64 变形目标、逐实例 `ae/rig_pose_v1.h` 姿态）、`KTX2`/`PNG` 纹理与任意 UTF-8 `.ttf` 字体；也可仅凭 C++ 参数合成网格（`ae::geo::op`）、`256-byte` 程序化 PBR 表面（`ae::surf`）、无片段步态（`ae::motion`、`ae::anim::kinematics`）、独立确定性 `48 kHz` 模态/FDN 室内声学 DSP（`ae::acoustics` — `v0.3.0` 不内置外部 WAV/OGG/MP3 文件解码器）与 `100,000` 确定性粒子（`ae::vfx`）。
+- **自带资产或零字节开局皆可**：可通过 `reify.scene_manifest/1` 加载 `GLB` 角色（8 骨骼蒙皮、64 变形目标、逐实例 `ae/rig_pose_v1.h` 姿态）、`KTX2`/`PNG` 纹理与任意 UTF-8 `.ttf` 字体；也可仅凭 C++ 参数合成网格（`ae::geo::op`）、`256-byte` 程序化 PBR 表面（`ae::surf`）、无片段步态（`ae::motion`、`ae::anim::kinematics`）、独立确定性 `48 kHz` 模态/FDN 室内声学 DSP（`ae::acoustics` — `v0.3.2` 不内置外部 WAV/OGG/MP3 文件解码器）与 `100,000` 确定性粒子（`ae::vfx`）。
 - **100% SDK 通用性**：预编译 SDK 安装包内置 **`0` 个区域性 `.ttf` 字体**（`NanumGothic.ttf` 仅作为仓库内部测试夹具，不包含在发布版 SDK 中）。`ae::ui::FontAtlas` 自带零文件内置 ASCII 回退，游戏可通过 `--font <path.ttf>`、`scene_manifest.json`（`font.path`）或 `$REIFY_FONT_PATH` 传入任意 UTF-8 字体。
 
 ---
 
 ## 为什么拿掉商业包装壳 — 以及为什么单靠裸写代码还不够
 
-**非对称难度 — 刻意省略商业便利层与商店向导的原因。** 传统 `30 GB` 引擎的大半体积都是服务人类眼手的认知义肢：属性停靠栏、可视化状态图、`.meta` 资产数据库与一键上架打包向导。对 AI 编程智能体而言，手写一份精简打包脚本、`CMakeLists.txt` 或 JSON 清单是天然流畅的纯文本操作；反过来，去点黑盒 GUI 弹窗或清理损坏的 `.meta` 缓存只会让它寸步难行。Reify 出于设计原则永久移除人类便利封装层以守住内核纯净，同时也坦诚区分“永久不做的封装”与“尚未实现的底层后端”（如原生 Windows `DX12` 或移动端 RHI），后者透明登记在 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)，绝不拿理念当借口。
+**非对称难度 — 刻意省略商业便利层与商店向导的原因。** 传统 `30 GB` 引擎的大半体积都是服务人类眼手的认知义肢：属性停靠栏、可视化状态图、`.meta` 资产数据库与一键上架打包向导。对 AI 编程智能体而言，手写一份精简打包脚本、`CMakeLists.txt` 或 JSON 清单是天然流畅的纯文本操作；反过来，去点黑盒 GUI 弹窗或清理损坏的 `.meta` 缓存只会让它寸步难行。Reify 出于设计原则永久移除人类便利封装层以守住内核纯净，同时也坦诚区分“永久不做的封装”与“尚未实现的底层后端”（如原生 Windows `DX12` 或移动端 RHI），后者透明登记在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)，绝不拿理念当借口。
 
 **`SQLite` / `LLVM` 原则 — 哪怕模型越来越强，依然胜过裸写 C++/SDL 的原因。** 强代码模型当然能从零搓出单文件原型，就像程序员*也能*不用 `SQLite` 而手写文件 I/O。裸写游戏代码真正溃败的地方在于**跨多轮会话的持续演进**，绕不开四道刚性物理边界：
 
@@ -113,7 +113,7 @@ reify why-invisible --game "$GAME" --target entity:513 --tier T3 --tick 122 --as
 
 ## 30 秒上手体验
 
-在 macOS（Apple Silicon）或 Linux（`x86_64`）上安装预编译 CLI 与可重定位 SDK，或直接在 **[reify-engine.dev/play/](https://reify-engine.dev/play/)** 零安装运行 **`107 KB` C++23 `WASM32` 确定性多元宇宙**：
+在 macOS（Apple Silicon）或 Linux（`x86_64`）上安装预编译 CLI 与可重定位 SDK，或直接在 **[reify-engine.dev/play/](https://reify-engine.dev/play/)** 零安装运行 **`149 KB`（gzip `47 KB`）C++23 `WASM32` 确定性多元宇宙**：
 
 ```sh
 # Homebrew（macOS Apple Silicon 与 Linux x86_64）
@@ -137,7 +137,7 @@ python3 ./my_game/verify.py
 <summary>更习惯从源码编译？（C++23, CMake 3.24+, Ninja）</summary>
 
 ```sh
-git clone --branch v0.3.0 https://github.com/reify-engine/reify.git && cd reify
+git clone --branch v0.3.2 https://github.com/reify-engine/reify.git && cd reify
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DAE_ENABLED_MODULES='core;sim;physics;gfx;geo;anim;scene;audio;audio_device;world;verify;ui;platform;session;vfx;jit;continuum;consensus' \
   -DAE_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$HOME/.reify"
@@ -155,37 +155,37 @@ export PATH="$HOME/.reify/bin:$PATH"
 
 ## 实测证据与适用边界
 
-Reify 当前为 **`v0.3.0`** — 所有实测数字均附带硬件、负载与样本量，未测量领域均在 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) 透明披露：
+Reify 当前为 **`v0.3.2`** — 所有实测数字均附带硬件、负载与样本量，未测量领域均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 透明披露：
 
-### 智能体工程闭环：传统方式 vs. Reify `v0.3.0`（实测）
+### 智能体工程闭环：传统方式 vs. Reify `v0.3.2`（实测）
 
-| 阶段 | 传统 GUI / 裸写代码闭环 | Reify v0.3.0 机械闭环（实测） |
+| 阶段 | 传统 GUI / 裸写代码闭环 | Reify v0.3.2 机械闭环（实测） |
 |---|---|---|
 | **场景与缺陷观测** | 盯着 `2D` PNG 截图猜测或临时插 `printf` 重编译 | `reify inspect` 与 `why-invisible` 读取真实 GPU `rgba8`/`depth`/`object_id`/`shadow` 通道（Linux Vulkan 与 macOS Metal；关闭时 `0 B / 0 ms`） |
 | **多轮会话回归防线** | 随轮次衰减的提示词提醒或同改测试 | 隔离 `ae_plugin_worker` 沙箱 + `reify gate`（`receipt.sha256`）+ 最小反例缩减（`rc=1` fail-closed） |
 | **状态分叉与回放** | `O(N)` 序列化开销及跨 CPU `libm` 浮点飘移 | `1.89 µs` CoW 分叉、`3.40M ticks/s` 无头 CPU（AMD EPYC 9B45，`32 MiB`）、`4 路 0 比特` `Linux x86_64 Clang18/GCC13/ASan == Apple M4 Max ARM64`、`0` 次 `libm` |
 | **实时 GPU 帧时钟** | 混用离线吞吐与实时渲染指标 | 与仿真时钟严格分离：`1080p` 离屏 Vulkan GPU `p50 1.271 ms`（RTX PRO 6000）；Apple M4 Max 实时 Metal `CAMetalLayer` `600/600` 帧（`0` 丢帧、`0` NaN/Inf） |
-| **体积与智能体接入** | `30+ GB` 编辑器安装与手动 GUI 建项 | 按需链接 `core`（`0` 外部依赖）、`brew install`、`107 KB` WASM 演示（`/play/`）、`llms-full.txt` 与 `29` 工具 `MCP` stdio 适配器 |
+| **体积与智能体接入** | `30+ GB` 编辑器安装与手动 GUI 建项 | 按需链接 `core`（`0` 外部依赖）、`brew install`、`149 KB`（gzip `47 KB`）WASM 演示（`/play/`）、`llms-full.txt` 与 `29` 工具 `MCP` stdio 适配器 |
 
 ### 坦诚适用性矩阵
 
-| 维度 | 当前强适配场景 (v0.3.0) | （尚）非合适工具的场景 |
+| 维度 | 当前强适配场景 (v0.3.2) | （尚）非合适工具的场景 |
 |---|---|---|
 | **创作工作流** | 基于 `29` 条 CLI / `MCP` 的自主 AI 游戏构建、多轮迭代、模糊测试与 CI 门禁 | 人类可视化关卡、材质或时间轴 GUI 编辑（设计上永久保持 `0%` 创作 GUI） |
-| **目标平台** | macOS Apple Silicon（原生 `Metal` WSI + `ASIMD` JIT）与 Linux `x86_64`（离屏 `Vulkan 1.3/1.4` + `AVX2` JIT） | 原生 Windows（`MSVC`/`DX12`）、移动端（`iOS`/`Android`）、主机、Linux 桌面 X11/Wayland WSI（[`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md)） |
+| **目标平台** | macOS Apple Silicon（原生 `Metal` WSI + `ASIMD` JIT）与 Linux `x86_64`（离屏 `Vulkan 1.3/1.4` + `AVX2` JIT） | 原生 Windows（`MSVC`/`DX12`）、移动端（`iOS`/`Android`）、主机、Linux 桌面 X11/Wayland WSI（[`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md)） |
 | **仿真与状态** | 确定性回放、`ae::consensus` 内存回滚与 `64-byte` 会话锚点、`explore` 证明、`208-byte` `C23/C++23/Rust/Zig` 插件 | 开箱即用的 OS 网络套接字，或任意有损逻辑的零字节逆转（`ae::sim::chrono` 严格限定于模 `Z / 2^64 Z`） |
 | **资产与音频** | 程序化合成（`ae::geo::op`、`ae::surf`、`ae::acoustics` `48 kHz` DSP）或 `scene_manifest` 加载 `GLB`/`KTX2`/`PNG`/UTF-8 `.ttf` | 内置 `WAV`/`OGG`/`MP3` 文件解码器、内置区域字体（`0` 个随包分发）或审美/趣味打分（`"visual_quality": "not_measured"`） |
 
 - **已验证 Linux `x86_64` 矩阵**：`GCP g4-standard-48`（AMD EPYC 9B45 48 vCPU、NVIDIA RTX PRO 6000 Blackwell 96 GiB VRAM、Ubuntu 24.04、离屏无头 Vulkan 1.4、全部 18 模块）— `Clang 18.1.3 Release`（`117.77 s`）、`GCC 13.3.0 Release`（`118.42 s`）与 `Clang 18.1.3 ASan+UBSan`（`282.71 s`，引擎泄漏 `0`，UB `0`）均 **`74/74` CTest 通过**；`1080p` Vulkan GPU `p50 1.271 ms`（CPU 提交 `p50 0.157 ms`）。
 - **已验证 macOS `ARM64` 矩阵**：Apple M4 Max（`16` 核 `ARM64`、macOS `26.6.2`、`AppleClang 21.0.0 Release`、全部 18 模块）— 原生 Metal `play`、`inspect`（4 个 GPU 通道）、`why-invisible`、`vision-sheet`；实时 `CAMetalLayer` WSI `600/600` 帧（`0` 丢帧、`0` NaN/Inf）；`ae_v03_playable_example_sdk_test` `24/24` 通过；与 Linux `x86_64` 4 路 0 比特跨 ISA 哈希 `19/19` 一致。
-- **两块表绝不混看**：离线无头仿真吞吐（`3.40M ticks/s`）与实时 GPU 渲染耗时（`1.271 ms` GPU `p50`）处于不同时钟；所有未测量硬件、室内声学与跨模型生产力范围均在 [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) 披露。
+- **两块表绝不混看**：离线无头仿真吞吐（`3.40M ticks/s`）与实时 GPU 渲染耗时（`1.271 ms` GPU `p50`）处于不同时钟；所有未测量硬件、室内声学与跨模型生产力范围均在 [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) 披露。
 
 ---
 
 ## 链接与开源许可
 
 - **官网与演示** — [reify-engine.dev](https://reify-engine.dev) · [在线 Web 演示 (`/play/`)](https://reify-engine.dev/play/) · [文档与 CLI 参考](https://reify-engine.dev/docs/) · [`llms.txt`](https://reify-engine.dev/llms.txt) · [`llms-full.txt`](https://reify-engine.dev/llms-full.txt)
-- **规约与智能体适配器** — [`adapters/mcp/reify_mcp_server.py`](adapters/mcp/reify_mcp_server.py) · [`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill) · [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.0.md`](docs/UNMEASURED_v0.3.0.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md)
+- **规约与智能体适配器** — [`adapters/mcp/reify_mcp_server.py`](adapters/mcp/reify_mcp_server.py) · [`reify-agent-skill`](https://github.com/reify-engine/reify-agent-skill) · [`docs/REIFY_SDK.md`](docs/REIFY_SDK.md) · [`docs/UNMEASURED_v0.3.2.md`](docs/UNMEASURED_v0.3.2.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`GOVERNANCE.md`](GOVERNANCE.md)
 - **社区交流** — [GitHub Discussions](https://github.com/reify-engine/reify/discussions) · [Issues](https://github.com/reify-engine/reify/issues) · [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · [X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)
 
 由 **[Moonsun Kim (@moonsunkim)](https://github.com/moonsunkim)** 创建 · **[X (@moonsunkim_1234)](https://x.com/moonsunkim_1234)** — 采用 **[Apache-2.0](LICENSE-APACHE)** 或 **[MIT](LICENSE-MIT)** 双重开源许可。

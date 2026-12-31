@@ -1,7 +1,7 @@
-# Third-Party Notices & Provenance (`Reify v0.3.0`)
+# Third-Party Notices & Provenance (`Reify v0.3.2`)
 
 Reify is dual-licensed under `Apache-2.0 OR MIT` (see `COPYRIGHT`, `LICENSE-APACHE`, and `LICENSE-MIT`).
-This document lists every third-party software library, vendored header, repository test fixture, and external system/build dependency used by Reify v0.3.0, verified against `PROVENANCE.tsv` and `cmake/ae_third_party.cmake`.
+This document lists every third-party software library, vendored header, repository test fixture, and external system/build dependency used by Reify v0.3.2, verified against `PROVENANCE.tsv` and `cmake/ae_third_party.cmake`.
 
 ---
 
@@ -324,7 +324,7 @@ SOFTWARE.
 ```
 
 ### 3.11 Naver Nanum Gothic — `NanumGothic.ttf` (SIL Open Font License 1.1, Repository Test Fixture Only)
-**Distribution Note (`v0.3.0`)**: `engine/assets/fonts/NanumGothic.ttf` is **NOT bundled or installed in prebuilt SDK releases** (used strictly as an internal repository test fixture). The repository fixture embeds the following notice in its name table:
+**Distribution Note (`v0.3.2`)**: `engine/assets/fonts/NanumGothic.ttf` is **NOT bundled or installed in prebuilt SDK releases** (used strictly as an internal repository test fixture). The repository fixture embeds the following notice in its name table:
 
 Copyright © 2011 NHN Corporation. All rights reserved. Font designed by Sandoll Communications Inc.
 

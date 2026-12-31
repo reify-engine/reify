@@ -99,7 +99,7 @@
       "const": "rt_gfx"
     },
     "version": {
-      "const": "0.3.0"
+      "const": "0.3.2"
     }
   },
   "title": "Reify v1.0 Zero-Bloat Selective Module Registry",
