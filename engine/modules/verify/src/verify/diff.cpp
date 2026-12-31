@@ -1225,6 +1225,8 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
             uint32_t                   ticks_executed = 0u;
             bool                       paused = false;
             std::vector<AeCommandResultV3> trailing_cmds;
+            bool                       snapshot_frame_captured = false;
+            DrawCmdSnapshot            snapshot_draw_snap{};
             CapturedFrameCommandsV3    snapshot_frame{};
             RigPoseSnapshot            snapshot_rig_snap{};
             std::vector<uint8_t>       snapshot_state_bytes;
@@ -1370,29 +1372,6 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
                 try {
                     const ProbedRigSidecar b_rig = probeRigSidecar(plugin);
-                    if (win_ticks == 0u && (opts.capture_render_frames || opts.compare_draw_cmds)) {
-                        if (opts.capture_render_frames && api->build_frame) {
-                            DiffFrameCollector col;
-                            col.retain_commands = true;
-                            AeFrameRecorderV3 rec = col.makeRecorder();
-                            const int bfrc = plugin.buildFrameV3(state.data(), prev.data(), 1.0, &rec, &col);
-                            if (bfrc != AE_V3_OK) {
-                                throw std::runtime_error("fork-diff build_frame failed at snapshot tick (rc=" +
-                                                         std::to_string(bfrc) + ")");
-                            }
-                            (void)col.finalize();
-                            out.snapshot_frame = std::move(col.frame);
-                            out.snapshot_state_bytes.assign(
-                                static_cast<const uint8_t*>(state.data()),
-                                static_cast<const uint8_t*>(state.data()) + plugin.stateBytes());
-                            out.snapshot_prev_state_bytes.assign(
-                                static_cast<const uint8_t*>(prev.data()),
-                                static_cast<const uint8_t*>(prev.data()) + plugin.stateBytes());
-                        }
-                        if (b_rig.present) {
-                            out.snapshot_rig_snap = captureRigPoseSnapshot(b_rig, state.data(), prev.data(), 1.0);
-                        }
-                    }
                     if (finished) {
                         checkNoInputsAfterFinish(0u, start_tick);
                     }
@@ -1545,9 +1524,41 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
                     }
 
                     // Trailing boundary host controls and paused commands at tick == start_tick + win_ticks
-                    if (!finished && !out.paused && has_t && !b_trailing.empty()) {
+                    // Gate on out.ticks_executed == win_ticks (matching CanonicalTapeStepperV3::applyTrailingBoundary):
+                    // runs for win_ticks == 0 even when starting paused at 0/1, and skips when win_ticks > 0 pauses early.
+                    if (!finished && out.ticks_executed == win_ticks && has_t && !b_trailing.empty()) {
                         for (const auto& ev : b_trailing) {
                             dispatchPausedOrControl(ev, out.trailing_cmds, nullptr);
+                        }
+                    }
+
+                    // Capture snapshot-tick frame / draw commands / rig pose whenever 0 ticks executed
+                    // (win_ticks == 0, AE_EXEC_FINISHED snapshot, or immediate 0/1 pause), after any tick-0
+                    // trailing boundary paused commands so captured frames reflect the final snapshot state.
+                    if (out.ticks_executed == 0u && (opts.capture_render_frames || opts.compare_draw_cmds)) {
+                        if (api->build_frame) {
+                            DiffFrameCollector col;
+                            col.retain_commands = true;
+                            AeFrameRecorderV3 rec = col.makeRecorder();
+                            const int bfrc = plugin.buildFrameV3(state.data(), prev.data(), 1.0, &rec, &col);
+                            if (bfrc != AE_V3_OK) {
+                                throw std::runtime_error("fork-diff build_frame failed at snapshot tick (rc=" +
+                                                         std::to_string(bfrc) + ")");
+                            }
+                            out.snapshot_draw_snap      = col.finalize();
+                            out.snapshot_frame          = std::move(col.frame);
+                            out.snapshot_frame_captured = true;
+                            if (opts.capture_render_frames) {
+                                out.snapshot_state_bytes.assign(
+                                    static_cast<const uint8_t*>(state.data()),
+                                    static_cast<const uint8_t*>(state.data()) + plugin.stateBytes());
+                                out.snapshot_prev_state_bytes.assign(
+                                    static_cast<const uint8_t*>(prev.data()),
+                                    static_cast<const uint8_t*>(prev.data()) + plugin.stateBytes());
+                            }
+                        }
+                        if (b_rig.present) {
+                            out.snapshot_rig_snap = captureRigPoseSnapshot(b_rig, state.data(), prev.data(), 1.0);
                         }
                     }
                 } catch (...) {
@@ -1761,7 +1772,21 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
         compareCommandVectorsAtTick(start_tick + win_ticks, out_a.trailing_cmds, out_b.trailing_cmds);
 
-        if (res.ticks_executed == 0u && (rig_a.present || rig_b.present) && !res.rig_pose_diff.has_diff &&
+        if (out_a.ticks_executed == 0u && out_b.ticks_executed == 0u &&
+            opts.compare_draw_cmds && !res.draw_cmd_diff.has_diff &&
+            (out_a.snapshot_frame_captured || out_b.snapshot_frame_captured) &&
+            (out_a.snapshot_frame_captured != out_b.snapshot_frame_captured ||
+             !drawSnapshotsEqual(out_a.snapshot_draw_snap, out_b.snapshot_draw_snap))) {
+            res.draw_cmd_diff.has_diff = true;
+            res.draw_cmd_diff.tick     = start_tick;
+            res.draw_cmd_diff.before   = out_a.snapshot_draw_snap;
+            res.draw_cmd_diff.after    = out_b.snapshot_draw_snap;
+            analyzeDrawCmdDiff(out_a.snapshot_frame, out_b.snapshot_frame, res.draw_cmd_diff);
+            recordChannelAtTick(start_tick, "draw_cmds");
+        }
+
+        if (out_a.ticks_executed == 0u && out_b.ticks_executed == 0u &&
+            (rig_a.present || rig_b.present) && !res.rig_pose_diff.has_diff &&
             !rigPoseSnapshotsEqual(out_a.snapshot_rig_snap, out_b.snapshot_rig_snap)) {
             res.rig_pose_diff.has_diff = true;
             res.rig_pose_diff.tick     = start_tick;
@@ -1771,14 +1796,16 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         }
 
         if (opts.capture_render_frames && res.ticks_executed == 0u) {
-            res.effective_render_tick      = start_tick;
-            res.has_captured_render_frames = true;
-            res.before_render_frame        = std::move(out_a.snapshot_frame);
-            res.after_render_frame         = std::move(out_b.snapshot_frame);
-            res.before_render_state        = std::move(out_a.snapshot_state_bytes);
-            res.before_render_prev_state   = std::move(out_a.snapshot_prev_state_bytes);
-            res.after_render_state         = std::move(out_b.snapshot_state_bytes);
-            res.after_render_prev_state    = std::move(out_b.snapshot_prev_state_bytes);
+            if (out_a.snapshot_frame_captured && out_b.snapshot_frame_captured) {
+                res.effective_render_tick      = start_tick;
+                res.has_captured_render_frames = true;
+                res.before_render_frame        = std::move(out_a.snapshot_frame);
+                res.after_render_frame         = std::move(out_b.snapshot_frame);
+                res.before_render_state        = std::move(out_a.snapshot_state_bytes);
+                res.before_render_prev_state   = std::move(out_a.snapshot_prev_state_bytes);
+                res.after_render_state         = std::move(out_b.snapshot_state_bytes);
+                res.after_render_prev_state    = std::move(out_b.snapshot_prev_state_bytes);
+            }
         } else if (opts.capture_render_frames && res.ticks_executed > 0u) {
             const uint32_t exec_w = res.ticks_executed;
             uint32_t pick_w = exec_w - 1u;
@@ -1907,12 +1934,21 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
         res.initial_state_hash_before = stepper_a.finalStateHash();
         res.initial_state_hash_after  = stepper_b.finalStateHash();
-        if (res.initial_state_hash_before != res.initial_state_hash_after) {
+        const uint64_t init_raw_a     = stepper_a.initialRawSaveHash();
+        const uint64_t init_raw_b     = stepper_b.initialRawSaveHash();
+        const bool init_hash_diff     = (res.initial_state_hash_before != res.initial_state_hash_after);
+        const bool init_raw_diff      = (init_raw_a != init_raw_b);
+        if (init_hash_diff || init_raw_diff) {
             res.state_hash_diverged  = true;
             res.state_hash_diff_tick = 0ULL;
             res.before_first_summary = stepper_a.lastSummary();
             res.after_first_summary  = stepper_b.lastSummary();
-            recordChannelAtTick(0ULL, "state_hash");
+            if (!init_hash_diff && init_raw_diff) {
+                res.before_first_summary.state_hash_64 = init_raw_a;
+                res.after_first_summary.state_hash_64  = init_raw_b;
+            }
+            if (init_hash_diff) recordChannelAtTick(0ULL, "state_hash");
+            if (init_raw_diff) recordChannelAtTick(0ULL, "state_bytes");
         }
 
         for (uint32_t t = 0; t < ticks; ++t) {

@@ -2045,6 +2045,68 @@ void testSessionFencingQueueReloadAndPlanner(const char* argv0) {
         const auto relRes = replayBytes(save3Enc, tailEnc, relOpts);
         EXPECT(relRes.ok && relRes.final_tick == 9u && relRes.final_state_hash == refHash9);
 
+        // LSS2 format_version == 3 with flags == 0 MUST fail closed with UnsupportedFormat
+        {
+            std::vector<uint8_t> v3Zero = save3Enc;
+            EXPECT(v3Zero.size() >= ae::core::kSaveLss2Header + 8u);
+            // Overwrite format_version [4..8) from 2 -> 3
+            v3Zero[4] = 3u; v3Zero[5] = 0u; v3Zero[6] = 0u; v3Zero[7] = 0u;
+            // Recompute header XXH3 checksum over header[0..88) + identity section
+            const uint32_t idLen = static_cast<uint32_t>(v3Zero[96]) |
+                                   (static_cast<uint32_t>(v3Zero[97]) << 8u) |
+                                   (static_cast<uint32_t>(v3Zero[98]) << 16u) |
+                                   (static_cast<uint32_t>(v3Zero[99]) << 24u);
+            const size_t idSecLen = 4u + static_cast<size_t>(idLen) + 4u;
+            std::vector<uint8_t> hdrChk;
+            hdrChk.insert(hdrChk.end(), v3Zero.begin(), v3Zero.begin() + 88);
+            hdrChk.insert(hdrChk.end(),
+                          v3Zero.begin() + static_cast<std::ptrdiff_t>(ae::core::kSaveLss2Header),
+                          v3Zero.begin() + static_cast<std::ptrdiff_t>(ae::core::kSaveLss2Header + idSecLen));
+            const uint64_t newHdrHash = ae::core::xxh3_64(hdrChk.data(), hdrChk.size(), ae::core::kSaveLss2HeaderSeed);
+            for (int b = 0; b < 8; ++b) {
+                v3Zero[88 + b] = static_cast<uint8_t>((newHdrHash >> (b * 8)) & 0xFFu);
+            }
+            const auto parsedV3Zero = ae::core::parseSaveContainer(v3Zero.data(), v3Zero.size(), "v3_zero_flags");
+            EXPECT(parsedV3Zero.error == ae::core::SaveParseError::UnsupportedFormat);
+        }
+
+        // capture_recorded_tail baseTick > UINT32_MAX MUST fail BEFORE mutating liveStepper
+        {
+            StepperV3 seedSt(ftPlug, 303ULL);
+            SaveV3 highSave = seedSt.save();
+            const uint64_t hugeTick = (1ULL << 32);
+            highSave.tick = hugeTick;
+            EXPECT(highSave.payload.size() == sizeof(FenceTestState));
+            FenceTestState fts{};
+            std::memcpy(&fts, highSave.payload.data(), sizeof(fts));
+            fts.tick = hugeTick;
+            std::memcpy(highSave.payload.data(), &fts, sizeof(fts));
+            highSave.state_hash_64 = ae::core::xxh3_64(&fts, sizeof(fts), 0ULL);
+            const auto highEnc = highSave.encode();
+
+            TapeV3 emptyRel{};
+            std::memcpy(emptyRel.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+            emptyRel.header.version     = AE_INPUT_TAPE_V3_VERSION;
+            emptyRel.header.tick_hz     = ftPlug->tickHz();
+            emptyRel.header.seed        = 303ULL;
+            emptyRel.header.layout_hash = ae_abi_v3_compute_layout_hash();
+            emptyRel.header.tick_count  = 0u;
+            emptyRel.header._pad0       = 0u;
+            emptyRel.header.speed_num   = 1u;
+            emptyRel.header.speed_den   = 1u;
+            std::snprintf(emptyRel.header.game_id, sizeof(emptyRel.header.game_id), "fence_planner_test");
+            const auto emptyRelEnc = encodeTape(emptyRel, "empty_rel_huge_base.aei3");
+
+            StepperV3 liveUntouched(ftPlug, 303ULL);
+            EXPECT(liveUntouched.lastCommitted().tick == 0u);
+            SaveWalReplayOptions capOpts{};
+            capOpts.tick_mode             = WalTickMode::Relative;
+            capOpts.capture_recorded_tail = true;
+            const auto capRes = replayBytes(highEnc, emptyRelEnc, capOpts, &liveUntouched);
+            EXPECT(!capRes.ok && capRes.error_code == "TAPE_DAMAGED");
+            EXPECT(liveUntouched.lastCommitted().tick == 0u);
+        }
+
         // Absolute mode MUST fail closed with TAPE_BASE_TICK_MISMATCH
         SaveWalReplayOptions absOpts{};
         absOpts.tick_mode = WalTickMode::Absolute;

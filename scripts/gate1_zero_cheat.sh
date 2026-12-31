@@ -116,21 +116,40 @@ LIBM_FUNC_SET = set(ALL_LIBM_FUNCS)
 
 FORBIDDEN_LIBM_CALL_RE = re.compile(
     r'(?:'
-    r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
-    r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
-    r'|(?<!->)(?<![.\w])::\s*'
-    r'|(?<!->)(?<![.\w])(?<!::)'
+    r'(?<![.\w])::\s*std\s*::\s*'
+    r'|(?<![.\w])(?<!::)std\s*::\s*'
+    r'|(?<![.\w])::\s*'
+    r'|(?<![.\w])(?<!::)'
     r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b(?:\s*\))*\s*\(',
     re.MULTILINE,
 )
 FORBIDDEN_LIBM_REF_RE = re.compile(
     r'(?:'
-    r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
-    r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
-    r'|(?<!->)(?<![.\w])::\s*'
+    r'(?<![.\w])::\s*std\s*::\s*'
+    r'|(?<![.\w])(?<!::)std\s*::\s*'
+    r'|(?<![.\w])::\s*'
     r')(?:' + '|'.join(ALL_LIBM_FUNCS) + r')\b',
     re.MULTILINE,
 )
+
+def is_member_access_prefix(src: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and src[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if src[i] == '.':
+        return True
+    if src[i] == '>':
+        # Odd count of contiguous '-' before '>' (`->`) is member access;
+        # 0 (`a>`) or even (`n-->`) is comparison operator `>`.
+        j = i - 1
+        dashes = 0
+        while j >= 0 and src[j] == '-':
+            dashes += 1
+            j -= 1
+        return (dashes % 2) == 1
+    return False
 
 ZONE_A_MODULES = [
     "core", "sim", "physics", "anim", "audio", "scene", "ui", "geo",
@@ -155,8 +174,7 @@ for root in zone_a_src_roots:
             seen_libm_pos = set()
             for rx in (FORBIDDEN_LIBM_CALL_RE, FORBIDDEN_LIBM_REF_RE):
                 for m in rx.finditer(cleaned):
-                    prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
-                    if prefix.endswith('.') or prefix.endswith('->'):
+                    if is_member_access_prefix(cleaned, m.start()):
                         continue
                     lineno = cleaned.count('\n', 0, m.start()) + 1
                     pos_key = (lineno, m.start())

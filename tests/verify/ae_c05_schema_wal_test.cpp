@@ -19,6 +19,7 @@
 #include "ae/abi_v3.h"
 #include "ae/core/hash.hpp"
 #include "ae/core/save_format.hpp"
+#include "ae/diff.hpp"
 #include "ae/json.hpp"
 #include "ae/session/session.hpp"
 #include "ae/sha256.hpp"
@@ -1758,6 +1759,311 @@ int main(int argc, char** argv) {
                                 pDiffFinInput.out.find("INPUT_AFTER_FINISH") != std::string::npos,
                             "[5e-ix] reify diff --snapshot with post-finish tape input must fail with INPUT_AFTER_FINISH: " +
                                 pDiffFinInput.out);
+
+                    // (5e-x) Snapshot `--ticks 0` + `0/1` paused start MUST still run tick-0 trailing boundary
+                    //        `kTapeFlagWhilePaused` commands (matching CanonicalTapeStepperV3::applyTrailingBoundary).
+                    {
+                        const fs::path snap0Path = finDir / "snap_tick0.lss2";
+                        {
+                            ae::session::StepperV3 st0(plugin, 77ULL);
+                            st0.save().write(snap0Path.string());
+                        }
+                        const fs::path tap0A = finDir / "zero_paused_a.aei3";
+                        const fs::path tap0B = finDir / "zero_paused_b.aei3";
+                        {
+                            ae::session::TapeV3 t{};
+                            std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                            t.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                            t.header.tick_hz     = plugin->tickHz();
+                            t.header.seed        = 77ULL;
+                            t.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                            t.header.tick_count  = 0u;
+                            t.header.speed_num   = 0u;
+                            t.header.speed_den   = 1u;
+                            std::snprintf(t.header.game_id, sizeof(t.header.game_id), "%.*s",
+                                          static_cast<int>(sizeof(t.header.game_id) - 1), plugin->spec().game_id);
+                            t.write(tap0B.string());
+
+                            AeInputEventV3 pev{};
+                            pev.tick       = 0u;
+                            pev.command_id = 401u;
+                            pev.source     = 1u;
+                            pev.action     = 1u;
+                            pev.v[0]       = 7;
+                            pev.flags      = ae::core::kTapeFlagWhilePaused;
+                            t.events.push_back(pev);
+                            t.header.event_count = 1u;
+                            t.write(tap0A.string());
+                        }
+                        auto pZeroDiff = runCmd({reifyBin, "diff", "--game", gameFullSo,
+                                                 "--snapshot", snap0Path.string(), "--ticks", "0",
+                                                 "--tape-a", tap0A.string(), "--tape-b", tap0B.string(),
+                                                 "--fail-on-diff"});
+                        require(pZeroDiff.rc == 1,
+                                "[5e-x] diff --snapshot --ticks 0 with paused tick-0 trailing command must exit 1: " +
+                                    pZeroDiff.out);
+                        Json jZeroDiff = parseFirstJsonObject(pZeroDiff.out, "[5e-x-zero-diff]");
+                        require(!jZeroDiff.at("identical").asBool() &&
+                                    jZeroDiff.at("ticks_executed").asU64() == 0u,
+                                "[5e-x] diff --snapshot --ticks 0 must report identical=false, ticks_executed=0: " +
+                                    pZeroDiff.out);
+                    }
+
+                    // (5e-xi) Zero-step AE_EXEC_FINISHED snapshot with fork_window_ticks > 0 MUST actually capture
+                    //         build_frame output (non-empty camera/instances) and detect build_frame divergence.
+                    {
+                        DiffOptions dopt{};
+                        dopt.before_plugin_path    = gameFullSo;
+                        dopt.after_plugin_path     = gameFullSo;
+                        dopt.snapshot_path         = finSnapPath.string();
+                        dopt.fork_window_ticks     = 5u;
+                        dopt.seed                  = 77ULL;
+                        dopt.has_explicit_seed     = true;
+                        dopt.capture_render_frames = true;
+                        dopt.compare_draw_cmds     = true;
+                        const DiffResult dr = runCausalDiffFromPaths(dopt);
+                        require(dr.identical && dr.ticks_executed == 0u &&
+                                    dr.has_captured_render_frames &&
+                                    dr.before_render_frame.has_camera &&
+                                    !dr.before_render_frame.instances.empty() &&
+                                    !dr.after_render_frame.instances.empty(),
+                                "[5e-xi] finished snapshot runCausalDiff must capture real non-empty render frames");
+
+                        // Two tiny plugins with identical finished state differing ONLY in build_frame
+                        const std::string coreInc = (repoRoot / "engine" / "modules" / "core" / "include").string();
+                        auto writeMiniDrawPlugin = [&](const fs::path& cppPath, const fs::path& soPath, int rectX) {
+                            std::ofstream ofs(cppPath);
+                            ofs << "#include \"ae/abi_v3.h\"\n"
+                                << "#include <cstring>\n"
+                                << "#include <cstdio>\n"
+                                << "namespace {\n"
+                                << "struct alignas(64) MiniDrawState { uint64_t tick; uint32_t finished; uint32_t pad; };\n"
+                                << "void getSpec(AeGameSpecV3* s) {\n"
+                                << "  std::memset(s, 0, sizeof(*s));\n"
+                                << "  s->abi_version = AE_ABI_VERSION_3; s->struct_size = sizeof(AeGameSpecV3);\n"
+                                << "  s->layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                                << "  s->state_bytes = sizeof(MiniDrawState); s->state_align = alignof(MiniDrawState);\n"
+                                << "  s->render_width = 640u; s->render_height = 480u;\n"
+                                << "  s->hash_algorithm = AE_HASH_ALGO_XXH3_64; s->endianness = AE_ENDIAN_LITTLE;\n"
+                                << "  s->coords = ae_coord_contract_default();\n"
+                                << "  std::snprintf(s->game_id, sizeof(s->game_id), \"mini_fin_draw\");\n"
+                                << "  std::snprintf(s->version, sizeof(s->version), \"1.0.0\");\n"
+                                << "  s->clock = ae_clock_init_60hz_48khz(0ULL);\n"
+                                << "  s->state_schema_version = 1u; s->max_entities = 4u; s->max_events_per_tick = 4u;\n"
+                                << "}\n"
+                                << "int createV3(uint64_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* st) {\n"
+                                << "  std::memset(st, 0, sizeof(MiniDrawState)); return AE_V3_OK;\n"
+                                << "}\n"
+                                << "void destroyV3(void*) {}\n"
+                                << "int stepV3(void* vp, const AeInputEventV3*, uint32_t, const uint8_t*, uint32_t,\n"
+                                << "           const AeHostSpeedV3* spd, AeStepSummaryV3* sum, AeCommandResultV3*, uint32_t* cnt) {\n"
+                                << "  auto* s = static_cast<MiniDrawState*>(vp);\n"
+                                << "  s->tick += 1u; s->finished = 1u;\n"
+                                << "  if (cnt) *cnt = 0u;\n"
+                                << "  if (sum) {\n"
+                                << "    std::memset(sum, 0, sizeof(*sum));\n"
+                                << "    sum->tick = s->tick; sum->state_hash_64 = 0x11223344ULL + s->tick;\n"
+                                << "    sum->state_schema_version = 1u; sum->exec_state = AE_EXEC_FINISHED;\n"
+                                << "    sum->speed_num = spd ? spd->speed_num : 1u; sum->speed_den = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
+                                << "  }\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int buildFrame(const void*, const void*, double, const AeFrameRecorderV3* rec, void* ctx) {\n"
+                                << "  if (!rec) return AE_V3_OK;\n"
+                                << "  if (rec->set_camera) {\n"
+                                << "    AeFrameCameraV3 cam{}; cam.fov_y_deg = 60.0f; cam.z_near = 0.1f; cam.z_far = 100.0f;\n"
+                                << "    cam.position[2] = 5.0f; cam.up[1] = 1.0f; cam.width = 640u; cam.height = 480u; cam.aspect = 1.333333f; cam.exposure = 1.0f;\n"
+                                << "    rec->set_camera(ctx, &cam);\n"
+                                << "  }\n"
+                                << "  if (rec->push_2d_rect) {\n"
+                                << "    AeFrame2DRectV3 r{}; r.x = static_cast<float>(" << rectX << "); r.y = 10.0f; r.w = 20.0f; r.h = 20.0f;\n"
+                                << "    r.fill_rgba8 = 0xFF0000FFu; rec->push_2d_rect(ctx, &r);\n"
+                                << "  }\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int extractEnt(const void* vp, AeEntityObsHeader* h, AeEntityObsRecord*, uint32_t cap) {\n"
+                                << "  const auto* s = static_cast<const MiniDrawState*>(vp);\n"
+                                << "  std::memset(h, 0, sizeof(*h));\n"
+                                << "  h->magic = AE_ENTITY_OBS_MAGIC; h->version = AE_ENTITY_OBS_VERSION;\n"
+                                << "  h->record_stride = sizeof(AeEntityObsRecord); h->entity_capacity = cap;\n"
+                                << "  h->tick = s->tick; h->state_hash_64 = 0x11223344ULL + s->tick;\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int saveSt(const void* vp, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
+                                << "  *outLen = sizeof(MiniDrawState);\n"
+                                << "  if (!dst || cap < sizeof(MiniDrawState)) return AE_V3_ERR_BUFFER_TOO_SMALL;\n"
+                                << "  std::memcpy(dst, vp, sizeof(MiniDrawState)); return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int loadSt(void* vp, const uint8_t* src, uint32_t len) {\n"
+                                << "  if (len != sizeof(MiniDrawState)) return AE_V3_ERR_CORRUPT_STATE;\n"
+                                << "  std::memcpy(vp, src, sizeof(MiniDrawState)); return AE_V3_OK;\n"
+                                << "}\n"
+                                << "const char* outcomeName(uint32_t) { return \"FINISHED\"; }\n"
+                                << "} // namespace\n"
+                                << "extern \"C\" const AeGameV3* ae_game_v3_entry(void) {\n"
+                                << "  static AeGameV3 g{};\n"
+                                << "  g.abi_version = AE_ABI_VERSION_3; g.struct_size = sizeof(AeGameV3);\n"
+                                << "  g.layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                                << "  g.state_bytes = sizeof(MiniDrawState); g.state_align = alignof(MiniDrawState);\n"
+                                << "  g.state_schema_version = 1u; g.max_entities = 4u; g.max_events_per_tick = 4u; g.l3_cell_count = 1u;\n"
+                                << "  g.get_spec = getSpec; g.create_v3 = createV3; g.destroy = destroyV3;\n"
+                                << "  g.step_v3 = stepV3; g.build_frame = buildFrame; g.extract_entities = extractEnt;\n"
+                                << "  g.save_state = saveSt; g.load_state = loadSt; g.get_outcome_name = outcomeName;\n"
+                                << "  return &g;\n"
+                                << "}\n";
+                            ofs.close();
+                            auto cc = runCmd({cxxCompiler, "-shared", "-fPIC", "-std=c++23", "-O2",
+                                              "-I" + coreInc, cppPath.string(), "-o", soPath.string()});
+                            require(cc.rc == 0 && fs::exists(soPath),
+                                    "[5e-xi] compiling mini_fin_draw plugin failed: " + cc.out);
+                        };
+                        const fs::path finDrawASo = finDir / "libmini_fin_draw_a.so";
+                        const fs::path finDrawBSo = finDir / "libmini_fin_draw_b.so";
+                        writeMiniDrawPlugin(finDir / "mini_fin_draw_a.cpp", finDrawASo, 10);
+                        writeMiniDrawPlugin(finDir / "mini_fin_draw_b.cpp", finDrawBSo, 99);
+
+                        const fs::path finDrawSnap = finDir / "mini_fin_draw.lss2";
+                        {
+                            auto pMini = ae::session::PluginV3::load(finDrawASo.string());
+                            ae::session::StepperV3 stMini(pMini, 11ULL);
+                            const auto c = stMini.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                            require(c.summary.exec_state == AE_EXEC_FINISHED,
+                                    "[5e-xi] mini_fin_draw must finish at tick 1");
+                            stMini.save().write(finDrawSnap.string());
+                        }
+                        DiffOptions dfp{};
+                        dfp.before_plugin_path    = finDrawASo.string();
+                        dfp.after_plugin_path     = finDrawBSo.string();
+                        dfp.snapshot_path         = finDrawSnap.string();
+                        dfp.fork_window_ticks     = 5u;
+                        dfp.seed                  = 11ULL;
+                        dfp.has_explicit_seed     = true;
+                        dfp.capture_render_frames = true;
+                        dfp.compare_draw_cmds     = true;
+                        const DiffResult drDraw = runCausalDiffFromPaths(dfp);
+                        require(!drDraw.identical && drDraw.ticks_executed == 0u &&
+                                    drDraw.draw_cmd_diff.has_diff && drDraw.has_captured_render_frames,
+                                "[5e-xi] finished snapshot diff must detect build_frame divergence with captured frames");
+
+                        auto pFpFin = runCmd({reifyBin, "fork-patch",
+                                              "--before", finDrawASo.string(),
+                                              "--after", finDrawBSo.string(),
+                                              "--snapshot", finDrawSnap.string(),
+                                              "--window", "5", "--no-gpu", "--fail-on-diff"});
+                        require(pFpFin.rc == 1,
+                                "[5e-xi] fork-patch --snapshot on finished save with differing build_frame must exit 1: " +
+                                    pFpFin.out);
+                    }
+
+                    // (5e-xii) Tick-0 raw serialized-bytes divergence MUST still be caught in tape-mode diff
+                    //          even when extract_entities returns identical non-zero state_hash_64 and tick 1 converges.
+                    {
+                        const std::string coreInc = (repoRoot / "engine" / "modules" / "core" / "include").string();
+                        auto writeRaw0Plugin = [&](const fs::path& cppPath, const fs::path& soPath, uint8_t initByte) {
+                            std::ofstream ofs(cppPath);
+                            ofs << "#include \"ae/abi_v3.h\"\n"
+                                << "#include <cstring>\n"
+                                << "#include <cstdio>\n"
+                                << "namespace {\n"
+                                << "struct alignas(64) Raw0State { uint64_t tick; uint8_t val; uint8_t pad[55]; };\n"
+                                << "void getSpec(AeGameSpecV3* s) {\n"
+                                << "  std::memset(s, 0, sizeof(*s));\n"
+                                << "  s->abi_version = AE_ABI_VERSION_3; s->struct_size = sizeof(AeGameSpecV3);\n"
+                                << "  s->layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                                << "  s->state_bytes = sizeof(Raw0State); s->state_align = alignof(Raw0State);\n"
+                                << "  s->render_width = 640u; s->render_height = 480u;\n"
+                                << "  s->hash_algorithm = AE_HASH_ALGO_XXH3_64; s->endianness = AE_ENDIAN_LITTLE;\n"
+                                << "  s->coords = ae_coord_contract_default();\n"
+                                << "  std::snprintf(s->game_id, sizeof(s->game_id), \"mini_raw0_diff\");\n"
+                                << "  std::snprintf(s->version, sizeof(s->version), \"1.0.0\");\n"
+                                << "  s->clock = ae_clock_init_60hz_48khz(0ULL);\n"
+                                << "  s->state_schema_version = 1u; s->max_entities = 4u; s->max_events_per_tick = 4u;\n"
+                                << "}\n"
+                                << "int createV3(uint64_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t, void* st) {\n"
+                                << "  std::memset(st, 0, sizeof(Raw0State));\n"
+                                << "  static_cast<Raw0State*>(st)->val = " << static_cast<unsigned>(initByte) << "u;\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "void destroyV3(void*) {}\n"
+                                << "int stepV3(void* vp, const AeInputEventV3*, uint32_t, const uint8_t*, uint32_t,\n"
+                                << "           const AeHostSpeedV3* spd, AeStepSummaryV3* sum, AeCommandResultV3*, uint32_t* cnt) {\n"
+                                << "  auto* s = static_cast<Raw0State*>(vp);\n"
+                                << "  s->tick += 1u; s->val = 0u;\n"
+                                << "  if (cnt) *cnt = 0u;\n"
+                                << "  if (sum) {\n"
+                                << "    std::memset(sum, 0, sizeof(*sum));\n"
+                                << "    sum->tick = s->tick; sum->state_hash_64 = 1ULL;\n"
+                                << "    sum->state_schema_version = 1u; sum->exec_state = AE_EXEC_RUNNING;\n"
+                                << "    sum->speed_num = spd ? spd->speed_num : 1u; sum->speed_den = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
+                                << "  }\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int extractEnt(const void* vp, AeEntityObsHeader* h, AeEntityObsRecord*, uint32_t cap) {\n"
+                                << "  const auto* s = static_cast<const Raw0State*>(vp);\n"
+                                << "  std::memset(h, 0, sizeof(*h));\n"
+                                << "  h->magic = AE_ENTITY_OBS_MAGIC; h->version = AE_ENTITY_OBS_VERSION;\n"
+                                << "  h->record_stride = sizeof(AeEntityObsRecord); h->entity_capacity = cap;\n"
+                                << "  h->tick = s->tick; h->state_hash_64 = 1ULL;\n"
+                                << "  return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int saveSt(const void* vp, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
+                                << "  *outLen = sizeof(Raw0State);\n"
+                                << "  if (!dst || cap < sizeof(Raw0State)) return AE_V3_ERR_BUFFER_TOO_SMALL;\n"
+                                << "  std::memcpy(dst, vp, sizeof(Raw0State)); return AE_V3_OK;\n"
+                                << "}\n"
+                                << "int loadSt(void* vp, const uint8_t* src, uint32_t len) {\n"
+                                << "  if (len != sizeof(Raw0State)) return AE_V3_ERR_CORRUPT_STATE;\n"
+                                << "  std::memcpy(vp, src, sizeof(Raw0State)); return AE_V3_OK;\n"
+                                << "}\n"
+                                << "const char* outcomeName(uint32_t) { return \"NONE\"; }\n"
+                                << "} // namespace\n"
+                                << "extern \"C\" const AeGameV3* ae_game_v3_entry(void) {\n"
+                                << "  static AeGameV3 g{};\n"
+                                << "  g.abi_version = AE_ABI_VERSION_3; g.struct_size = sizeof(AeGameV3);\n"
+                                << "  g.layout_hash = ae_abi_v3_compute_layout_hash();\n"
+                                << "  g.state_bytes = sizeof(Raw0State); g.state_align = alignof(Raw0State);\n"
+                                << "  g.state_schema_version = 1u; g.max_entities = 4u; g.max_events_per_tick = 4u; g.l3_cell_count = 1u;\n"
+                                << "  g.get_spec = getSpec; g.create_v3 = createV3; g.destroy = destroyV3;\n"
+                                << "  g.step_v3 = stepV3; g.extract_entities = extractEnt;\n"
+                                << "  g.save_state = saveSt; g.load_state = loadSt; g.get_outcome_name = outcomeName;\n"
+                                << "  return &g;\n"
+                                << "}\n";
+                            ofs.close();
+                            auto cc = runCmd({cxxCompiler, "-shared", "-fPIC", "-std=c++23", "-O2",
+                                              "-I" + coreInc, cppPath.string(), "-o", soPath.string()});
+                            require(cc.rc == 0 && fs::exists(soPath),
+                                    "[5e-xii] compiling mini_raw0_diff plugin failed: " + cc.out);
+                        };
+                        const fs::path raw0ASo = finDir / "libmini_raw0_a.so";
+                        const fs::path raw0BSo = finDir / "libmini_raw0_b.so";
+                        writeRaw0Plugin(finDir / "mini_raw0_a.cpp", raw0ASo, 0u);
+                        writeRaw0Plugin(finDir / "mini_raw0_b.cpp", raw0BSo, 1u);
+
+                        const fs::path raw0Tap = finDir / "raw0_1tick.aei3";
+                        {
+                            ae::session::TapeV3 t{};
+                            std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
+                            t.header.version     = AE_INPUT_TAPE_V3_VERSION;
+                            t.header.tick_hz     = 60u;
+                            t.header.seed        = 13ULL;
+                            t.header.layout_hash = ae_abi_v3_compute_layout_hash();
+                            t.header.tick_count  = 1u;
+                            t.header.speed_num   = 1u;
+                            t.header.speed_den   = 1u;
+                            std::snprintf(t.header.game_id, sizeof(t.header.game_id), "mini_raw0_diff");
+                            t.write(raw0Tap.string());
+                        }
+                        DiffOptions draw0{};
+                        draw0.before_plugin_path = raw0ASo.string();
+                        draw0.after_plugin_path  = raw0BSo.string();
+                        draw0.tape_path          = raw0Tap.string();
+                        draw0.ticks              = 1u;
+                        draw0.has_explicit_ticks = true;
+                        const DiffResult drRaw0 = runCausalDiffFromPaths(draw0);
+                        require(!drRaw0.identical && drRaw0.state_hash_diverged &&
+                                    drRaw0.state_hash_diff_tick == 0u,
+                                "[5e-xii] tape-mode diff MUST detect tick-0 raw save_state divergence despite identical extract_entities hash");
+                    }
                 }
             }
         }

@@ -1324,6 +1324,35 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
                         " unconsumed paused command(s) that cannot be represented in a standalone LSS2 save; "
                         "provide liveStepper or enable allow_unconsumed_paused_queue to capture HostCheckpointV3");
     }
+    std::optional<TapeV3> recordedTail;
+    if (opts.capture_recorded_tail) {
+        if (baseTick > std::numeric_limits<uint32_t>::max()) {
+            return fail("TAPE_DAMAGED",
+                        "Base tick " + std::to_string(baseTick) +
+                            " exceeds AEI3 uint32 base-tick wire limit");
+        }
+        if (executed > std::numeric_limits<uint32_t>::max()) {
+            return fail("TAPE_DAMAGED",
+                        "Executed tick count " + std::to_string(executed) +
+                            " exceeds AEI3 uint32 tick_count wire limit");
+        }
+        if (recordedTailEvents.size() > std::numeric_limits<uint32_t>::max() ||
+            recordedTailPayload.size() > std::numeric_limits<uint32_t>::max()) {
+            return fail("TAPE_DAMAGED",
+                        "Recorded tail events or payload exceeds AEI3 uint32 wire limit");
+        }
+        TapeV3 tail{};
+        tail.header               = walTape.header;
+        tail.header._pad0         = static_cast<uint32_t>(baseTick);
+        tail.header.tick_count    = static_cast<uint32_t>(executed);
+        tail.header.speed_num     = initialTailSpeed.speed_num;
+        tail.header.speed_den     = initialTailSpeed.speed_den ? initialTailSpeed.speed_den : 1u;
+        tail.header.event_count   = static_cast<uint32_t>(recordedTailEvents.size());
+        tail.header.payload_bytes = static_cast<uint32_t>(recordedTailPayload.size());
+        tail.events               = std::move(recordedTailEvents);
+        tail.payload_bytes        = std::move(recordedTailPayload);
+        recordedTail              = std::move(tail);
+    }
     if (liveStepper != nullptr) {
         const SaveLoadResult commitRes = liveStepper->loadHostCheckpointAtomic(finalCp, opts.save_opts);
         if (!commitRes.ok) {
@@ -1358,24 +1387,8 @@ SaveWalReplayResult replaySaveWithWalBytesV3(std::shared_ptr<PluginV3> plugin,
     out.pending_paused_count   = finalCp.pending_paused.size();
     out.pending_paused         = std::move(finalCp.pending_paused);
     out.final_save             = std::move(finalCp.save);
-    if (opts.capture_recorded_tail) {
-        if (baseTick > std::numeric_limits<uint32_t>::max()) {
-            return fail("TAPE_DAMAGED",
-                        "Base tick " + std::to_string(baseTick) +
-                            " exceeds AEI3 uint32 base-tick wire limit");
-        }
-        TapeV3 tail{};
-        tail.header               = walTape.header;
-        tail.header._pad0         = static_cast<uint32_t>(baseTick);
-        tail.header.tick_count    = static_cast<uint32_t>(
-            std::min<uint64_t>(executed, std::numeric_limits<uint32_t>::max()));
-        tail.header.speed_num     = initialTailSpeed.speed_num;
-        tail.header.speed_den     = initialTailSpeed.speed_den ? initialTailSpeed.speed_den : 1u;
-        tail.header.event_count   = static_cast<uint32_t>(recordedTailEvents.size());
-        tail.header.payload_bytes = static_cast<uint32_t>(recordedTailPayload.size());
-        tail.events               = std::move(recordedTailEvents);
-        tail.payload_bytes        = std::move(recordedTailPayload);
-        out.recorded_tail_tape    = std::move(tail);
+    if (recordedTail.has_value()) {
+        out.recorded_tail_tape = std::move(*recordedTail);
     }
     return out;
 }

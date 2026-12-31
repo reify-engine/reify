@@ -133,14 +133,14 @@ def make_call_regex(funcs):
     alt = '|'.join(funcs)
     # Match qualified (`std::fn`, `::std::fn`, global `::fn`) and unqualified (`fn`) calls,
     # including after single-colon ternary/label tokens (`x>0?x:std::sqrt(-x)`, `x>0?x:sqrt(-x)`)
-    # and parenthesized callees (`(std::sqrt)(x)`), while excluding member access (`.` / `->`),
-    # scoped non-std helpers (`Fixed32_32::sqrt`), and `_sqrt` suffixes (`det_sqrt`).
+    # and parenthesized callees (`(std::sqrt)(x)`), while excluding member access (`.` / `->` via
+    # `is_member_access_prefix`), scoped non-std helpers (`Fixed32_32::sqrt`), and `_sqrt` suffixes.
     return re.compile(
         r'(?:'
-        r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
-        r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
-        r'|(?<!->)(?<![.\w])::\s*'
-        r'|(?<!->)(?<![.\w])(?<!::)'
+        r'(?<![.\w])::\s*std\s*::\s*'
+        r'|(?<![.\w])(?<!::)std\s*::\s*'
+        r'|(?<![.\w])::\s*'
+        r'|(?<![.\w])(?<!::)'
         r')(?:' + alt + r')\b(?:\s*\))*\s*\(',
         re.MULTILINE,
     )
@@ -149,12 +149,31 @@ def make_qualified_ref_regex(funcs):
     alt = '|'.join(funcs)
     return re.compile(
         r'(?:'
-        r'(?<!->)(?<![.\w])::\s*std\s*::\s*'
-        r'|(?<!->)(?<![.\w])(?<!::)std\s*::\s*'
-        r'|(?<!->)(?<![.\w])::\s*'
+        r'(?<![.\w])::\s*std\s*::\s*'
+        r'|(?<![.\w])(?<!::)std\s*::\s*'
+        r'|(?<![.\w])::\s*'
         r')(?:' + alt + r')\b',
         re.MULTILINE,
     )
+
+def is_member_access_prefix(src: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and src[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if src[i] == '.':
+        return True
+    if src[i] == '>':
+        # Count contiguous '-' immediately preceding '>'.
+        # Odd count (`->`) is member access; 0 (`a>`) or even (`n-->`) is comparison `>`.
+        j = i - 1
+        dashes = 0
+        while j >= 0 and src[j] == '-':
+            dashes += 1
+            j -= 1
+        return (dashes % 2) == 1
+    return False
 
 FORBIDDEN_TRANS = make_call_regex(TRANS_FUNCS)
 FORBIDDEN_TRANS_REF = make_qualified_ref_regex(TRANS_FUNCS)
@@ -225,9 +244,9 @@ def scan_files(files, call_regex, ref_regex, label):
         seen_positions = set()
         for regex, is_ref in ((call_regex, False), (ref_regex, True)):
             for m in regex.finditer(cleaned):
-                # Reject member calls like `obj->sqrt(` or `obj.sqrt(` across whitespace.
-                prefix = cleaned[max(0, m.start() - 8):m.start()].rstrip()
-                if prefix.endswith('.') or prefix.endswith('->'):
+                # Reject member calls like `obj->sqrt(` or `obj.sqrt(` across whitespace,
+                # while keeping comparison operators like `a>std::sqrt(b)` and `n-->std::sin(x)`.
+                if is_member_access_prefix(cleaned, m.start()):
                     continue
                 tok = ' '.join(m.group(0).split())
                 # Reject unqualified method/function declarations like `Fixed32_32 sqrt(Fixed32_32 v)`.
