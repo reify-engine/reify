@@ -1881,7 +1881,262 @@ void testRigBridgeAlgebraAndParity(DetSha256& outRigSha, DetSha256& outAllSha) {
               "wrapTimeDeterministic must return 0.0f on NaN/Inf time or duration");
     }
 
-    std::printf("[V014_ANIM][PASS] Test 6c-g RigBridge Fail-Closed Caps (65 bones/65 morphs), Non-Uniform Scale, 720-deg Antipodal (0 flips), Top-K, Boundary Hardening\n");
+    // 6h. Regression: GltfAnimPlayer NaN/non-monotonic keyframe times must not OOB-read or poison morphWeights
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        ae::geo::ImportedGltfAsset nanAsset{};
+        nanAsset.ok        = true;
+        nanAsset.unitScale = 1.0f;
+
+        ae::geo::ImportedNode n0{};
+        n0.nodeIndex        = 0;
+        n0.parentIndex      = -1;
+        n0.name             = "root_morph";
+        n0.localTranslation = {0.0f, 0.0f, 0.0f};
+        n0.localRotation    = {0.0f, 0.0f, 0.0f, 1.0f};
+        n0.localScale       = {1.0f, 1.0f, 1.0f};
+        n0.localMatrix      = ae::geo::Mat4::identity();
+        n0.worldMatrix      = ae::geo::Mat4::identity();
+        n0.skinIndex        = 0;
+        n0.meshIndex        = 0;
+        nanAsset.nodes.push_back(n0);
+
+        ae::geo::ImportedMesh mesh{};
+        mesh.defaultMorphWeights = {0.25f, 0.50f, 0.75f, 0.125f};
+        nanAsset.meshes.push_back(mesh);
+
+        ae::geo::ImportedSkin skin{};
+        skin.skinIndex = 0;
+        skin.jointNodeIndices = {0};
+        skin.inverseBindMatrices = {ae::geo::Mat4::identity()};
+        nanAsset.skins.push_back(skin);
+
+        ae::geo::ImportedAnimClip clip{};
+        clip.name        = "nan_weights_repro";
+        clip.durationSec = 2.0f;
+
+        ae::geo::ImportedAnimChannel trsCh{};
+        trsCh.targetNode    = 0;
+        trsCh.path          = ae::geo::AnimPath::Translation;
+        trsCh.interpolation = ae::geo::AnimInterpolation::Linear;
+        trsCh.components    = 3u;
+        trsCh.times         = {0.0f, 2.0f};
+        trsCh.values        = {0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f};
+        clip.channels.push_back(trsCh);
+
+        ae::geo::ImportedAnimChannel wCh{};
+        wCh.targetNode    = 0;
+        wCh.path          = ae::geo::AnimPath::Weights;
+        wCh.interpolation = ae::geo::AnimInterpolation::Linear;
+        wCh.components    = 4u;
+        wCh.times         = {0.0f, qnan};
+        wCh.values        = {0.1f, 0.2f, 0.3f, 0.4f,  0.5f, 0.6f, 0.7f, 0.8f};
+        clip.channels.push_back(wCh);
+        nanAsset.animations.push_back(clip);
+
+        ae::geo::GltfAnimPlayer player;
+        ae::geo::GltfAnimError err{};
+        check(player.bind(nanAsset, 0, &err), "GltfAnimPlayer::bind must succeed on valid-cap NaN-keyframe repro asset");
+        const ae::geo::AnimSamplePose p1 = player.sample(0, 1.0f, true);
+        const ae::geo::AnimSamplePose p2 = player.sample(0, 1.0f, true);
+        check(p1.valid && p2.valid && p1.poseHashXxh3 == p2.poseHashXxh3,
+              "GltfAnimPlayer::sample on NaN Weights keyframe must be deterministic with 0 OOB reads");
+        check(p1.morphWeightCount == 4u, "morphWeightCount must preserve 4 default weights");
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            check(isFiniteF32(p1.morphWeights[m]) && p1.morphWeights[m] == mesh.defaultMorphWeights[m],
+                  "NaN Weights channel must fail closed and leave default finite morph weights intact");
+        }
+
+        // 6i. Regression: sampleGltfClipFixedPhaseToPose64 NaN keyframe times (Weights & TRS) must fail closed with ErrNonFiniteInput
+        RigBindMapping nanMap{};
+        const RigBridgeDiagnostics bm = buildRigBindMapping(nanAsset, 0, NonUniformScalePolicy::RejectStrict, nanMap);
+        check(bm.ok(), "buildRigBindMapping must succeed on NaN-keyframe repro asset");
+
+        ae::motion::Pose64 guardPose{};
+        guardPose.count = 3u;
+        guardPose.local[0].t = {9.0f, 8.0f, 7.0f};
+        RigMorphFrame64 guardMorph{};
+        guardMorph.count = 5u;
+        guardMorph.weights[0] = 0.42f;
+
+        const RigBridgeDiagnostics wNanDiag = sampleGltfClipFixedPhaseToPose64(
+            nanAsset, nanMap, 0, 0x80000000u, true, NonUniformScalePolicy::RejectStrict, guardPose, guardMorph);
+        check(wNanDiag.status == RigBridgeStatus::ErrNonFiniteInput &&
+                  guardPose.count == 3u && guardPose.local[0].t.x == 9.0f &&
+                  guardMorph.count == 5u && guardMorph.weights[0] == 0.42f,
+              "sampleGltfClipFixedPhaseToPose64 must return ErrNonFiniteInput on NaN Weights keyframe without OOB or touching outputs");
+
+        // Also verify NaN keyframe time in a LINEAR TRS channel fails closed with ErrNonFiniteInput
+        ae::geo::ImportedGltfAsset nanTrsAsset = nanAsset;
+        nanTrsAsset.animations[0].channels[1].times = {0.0f, 2.0f}; // make Weights valid
+        nanTrsAsset.animations[0].channels[0].times = {0.0f, qnan}; // make TRS NaN
+        const RigBridgeDiagnostics tNanDiag = sampleGltfClipFixedPhaseToPose64(
+            nanTrsAsset, nanMap, 0, 0x80000000u, true, NonUniformScalePolicy::RejectStrict, guardPose, guardMorph);
+        check(tNanDiag.status == RigBridgeStatus::ErrNonFiniteInput &&
+                  guardPose.count == 3u && guardMorph.count == 5u,
+              "sampleGltfClipFixedPhaseToPose64 must return ErrNonFiniteInput on NaN TRS keyframe without OOB or touching outputs");
+
+        // Also verify non-monotonic keyframe times fail closed
+        ae::geo::ImportedGltfAsset nonMonoAsset = nanAsset;
+        nonMonoAsset.animations[0].channels[1].times = {1.5f, 0.5f};
+        const RigBridgeDiagnostics nmDiag = sampleGltfClipFixedPhaseToPose64(
+            nonMonoAsset, nanMap, 0, 0x80000000u, true, NonUniformScalePolicy::RejectStrict, guardPose, guardMorph);
+        check(nmDiag.status == RigBridgeStatus::ErrNonFiniteInput &&
+                  guardPose.count == 3u && guardMorph.count == 5u,
+              "sampleGltfClipFixedPhaseToPose64 must fail closed on non-monotonic keyframe times");
+    }
+
+    // 6j. Regression: asset.unitScale parity between buildRigBindMapping and sampleGltfClipFixedPhaseToPose64
+    {
+        auto makeUnitScaleAsset = [](float uScale, uint32_t jointCount) {
+            ae::geo::ImportedGltfAsset a{};
+            a.ok        = true;
+            a.unitScale = uScale;
+
+            const ae::geo::Mat4 sMat = ae::geo::Mat4::fromTRS(
+                {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {uScale, uScale, uScale});
+
+            ae::geo::ImportedNode root{};
+            root.nodeIndex        = 0;
+            root.parentIndex      = -1;
+            root.name             = "root";
+            root.localTranslation = {0.5f, 1.25f, -0.75f};
+            root.localRotation    = {0.0f, 0.0f, 0.0f, 1.0f};
+            root.localScale       = {1.0f, 1.0f, 1.0f};
+            root.localMatrix      = ae::geo::Mat4::fromTRS(root.localTranslation, root.localRotation, root.localScale);
+            root.worldMatrix      = sMat * root.localMatrix;
+            root.skinIndex        = 0;
+            a.nodes.push_back(root);
+
+            ae::geo::ImportedSkin skin{};
+            skin.skinIndex = 0;
+            skin.jointNodeIndices.push_back(0);
+            // Pure glTF IBM = inv(G_raw_0) so skinMat = (S * G_raw) * IBM scales uniformly by unitScale
+            skin.inverseBindMatrices.push_back(ae::geo::Mat4::fromTRS(
+                {-root.localTranslation.x, -root.localTranslation.y, -root.localTranslation.z},
+                {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}));
+
+            if (jointCount >= 2u) {
+                ae::geo::ImportedNode child{};
+                child.nodeIndex        = 1;
+                child.parentIndex      = 0;
+                child.name             = "child";
+                child.localTranslation = {0.0f, 0.8f, 0.2f};
+                child.localRotation    = {0.0f, 0.0f, 0.0f, 1.0f};
+                child.localScale       = {1.0f, 1.0f, 1.0f};
+                child.localMatrix      = ae::geo::Mat4::fromTRS(child.localTranslation, child.localRotation, child.localScale);
+                child.worldMatrix      = a.nodes[0].worldMatrix * child.localMatrix;
+                a.nodes[0].children.push_back(1);
+                a.nodes.push_back(child);
+
+                skin.jointNodeIndices.push_back(1);
+                skin.inverseBindMatrices.push_back(ae::geo::Mat4::fromTRS(
+                    {-(root.localTranslation.x + child.localTranslation.x),
+                     -(root.localTranslation.y + child.localTranslation.y),
+                     -(root.localTranslation.z + child.localTranslation.z)},
+                    {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}));
+            }
+            a.skins.push_back(skin);
+
+            ae::geo::ImportedAnimClip clip{};
+            clip.name        = "root_shift";
+            clip.durationSec = 1.0f;
+            ae::geo::ImportedAnimChannel rootT{};
+            rootT.targetNode    = 0;
+            rootT.path          = ae::geo::AnimPath::Translation;
+            rootT.interpolation = ae::geo::AnimInterpolation::Linear;
+            rootT.components    = 3u;
+            rootT.times         = {0.0f, 1.0f};
+            rootT.values        = {0.5f, 1.25f, -0.75f,  1.5f, 1.25f, -0.75f};
+            clip.channels.push_back(rootT);
+            a.animations.push_back(clip);
+            return a;
+        };
+
+        const float testScales[] = {2.0f, 0.01f};
+        for (float uScale : testScales) {
+            for (uint32_t jc : {1u, 2u}) {
+                const auto uAsset = makeUnitScaleAsset(uScale, jc);
+                RigBindMapping uMap{};
+                const RigBridgeDiagnostics bm = buildRigBindMapping(
+                    uAsset, 0, NonUniformScalePolicy::RejectStrict, uMap);
+                check(bm.ok(), "buildRigBindMapping must succeed for scaled skinned asset");
+
+                ae::motion::Pose64 bindSample{};
+                RigMorphFrame64 bindMorph{};
+                const RigBridgeDiagnostics bs = sampleGltfClipFixedPhaseToPose64(
+                    uAsset, uMap, -1, 0u, false, NonUniformScalePolicy::RejectStrict, bindSample, bindMorph);
+                check(bs.ok() && bindSample.count == jc,
+                      "sampleGltfClipFixedPhaseToPose64(clip_index=-1) must succeed for scaled asset");
+
+                for (uint32_t i = 0u; i < jc; ++i) {
+                    check(std::memcmp(&bindSample.local[i], &uMap.bind_local[i], sizeof(BoneTRS)) == 0,
+                          "sampleGltfClipFixedPhaseToPose64(clip_index=-1) must match mapping.bind_local bit-for-bit");
+                }
+                check(detAbs(bindSample.local[0].s - uScale) < 1e-6f &&
+                          detAbs(bindSample.local[0].t.x - (0.5f * uScale)) < 1e-5f,
+                      "Root bind scale and translation must reflect asset.unitScale");
+                if (jc == 2u) {
+                    check(detAbs(bindSample.local[1].s - 1.0f) < 1e-6f &&
+                              detAbs(bindSample.local[1].t.y - 0.8f) < 1e-5f,
+                          "Child bind transform must NOT be double-scaled by asset.unitScale");
+                }
+
+                // Sampled clip at phase=0.5 (raw root t.x = 1.0 -> scaled root t.x = uScale * 1.0, scale = uScale)
+                ae::motion::Pose64 clipSample{};
+                RigMorphFrame64 clipMorph{};
+                const RigBridgeDiagnostics cs = sampleGltfClipFixedPhaseToPose64(
+                    uAsset, uMap, 0, 0x80000000u, false, NonUniformScalePolicy::RejectStrict, clipSample, clipMorph);
+                check(cs.ok(), "Sampled clip must succeed with asset.unitScale");
+                check(detAbs(clipSample.local[0].s - uScale) < 1e-6f &&
+                          detAbs(clipSample.local[0].t.x - (1.0f * uScale)) < 1e-4f,
+                      "Sampled clip root transform must preserve asset.unitScale without popping");
+
+                // Verify FK skinMat = (S * G) * IBM produces world scale == uScale on both root and child (never uScale^2)
+                std::array<AeRigDualQuatV1, 2> uPal{};
+                ae::motion::WorldPose64 uWp{};
+                std::array<float, kRigBridgeMaxBones> uSkinScales{};
+                const RigBridgeDiagnostics pd = pose64ToDualQuatPalette(
+                    uMap, bindSample, nullptr, uPal.data(), &uWp, &uSkinScales);
+                check(pd.ok(), "pose64ToDualQuatPalette must succeed for unitScale asset");
+                for (uint32_t i = 0u; i < jc; ++i) {
+                    check(detAbs(uWp.scale[i] - uScale) < 1e-5f && detAbs(uSkinScales[i] - uScale) < 1e-5f,
+                          "World and skin scale must equal asset.unitScale on every joint without double-scaling");
+                }
+            }
+        }
+
+        // Invalid unitScale (NaN, Inf, 0, negative) must fail closed with ErrNonFiniteInput
+        const float badScales[] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            0.0f,
+            -2.0f
+        };
+        const auto validRef = makeUnitScaleAsset(2.0f, 1u);
+        RigBindMapping validRefMap{};
+        check(buildRigBindMapping(validRef, 0, NonUniformScalePolicy::RejectStrict, validRefMap).ok(),
+              "Valid unitScale=2 reference mapping must succeed");
+        for (float bs : badScales) {
+            auto badA = validRef;
+            badA.unitScale = bs;
+            RigBindMapping outM{};
+            outM.bone_count = 11u;
+            const RigBridgeDiagnostics d1 = buildRigBindMapping(badA, 0, NonUniformScalePolicy::RejectStrict, outM);
+            check(d1.status == RigBridgeStatus::ErrNonFiniteInput && outM.bone_count == 11u,
+                  "buildRigBindMapping must reject non-finite or non-positive asset.unitScale");
+
+            ae::motion::Pose64 outP{};
+            outP.count = 13u;
+            RigMorphFrame64 outMf{};
+            const RigBridgeDiagnostics d2 = sampleGltfClipFixedPhaseToPose64(
+                badA, validRefMap, -1, 0u, false, NonUniformScalePolicy::RejectStrict, outP, outMf);
+            check(d2.status == RigBridgeStatus::ErrNonFiniteInput && outP.count == 13u,
+                  "sampleGltfClipFixedPhaseToPose64 must reject non-finite or non-positive asset.unitScale");
+        }
+    }
+
+    std::printf("[V014_ANIM][PASS] Test 6c-j RigBridge Fail-Closed Caps (65 bones/65 morphs), Non-Uniform Scale, 720-deg Antipodal (0 flips), Top-K, Boundary & NaN/UnitScale Hardening\n");
 }
 
 } // namespace

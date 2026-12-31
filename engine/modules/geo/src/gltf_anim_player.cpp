@@ -85,17 +85,23 @@ inline Mat4 detMat4Mul(const Mat4& a, const Mat4& b) noexcept {
     return out;
 }
 
-inline void locateKeyframeInterval(const std::vector<float>& times,
-                                   float timeSec,
-                                   size_t& outI0,
-                                   size_t& outI1,
-                                   float& outAlpha,
-                                   float& outDt) noexcept {
+[[nodiscard]] inline bool locateKeyframeInterval(const std::vector<float>& times,
+                                                 float timeSec,
+                                                 size_t& outI0,
+                                                 size_t& outI1,
+                                                 float& outAlpha,
+                                                 float& outDt) noexcept {
     const size_t nK = times.size();
     outI0    = 0u;
     outI1    = 0u;
     outAlpha = 0.0f;
     outDt    = 0.0f;
+
+    if (nK == 0u || !isFiniteF32(timeSec)) return false;
+    for (size_t k = 0u; k < nK; ++k) {
+        if (!isFiniteF32(times[k])) return false;
+        if (k > 0u && times[k] < times[k - 1u]) return false;
+    }
 
     if (nK <= 1u || timeSec <= times.front()) {
         outI0 = outI1 = 0u;
@@ -103,15 +109,20 @@ inline void locateKeyframeInterval(const std::vector<float>& times,
         outI0 = outI1 = nK - 1u;
     } else {
         auto it = std::upper_bound(times.begin(), times.end(), timeSec);
+        if (it == times.end()) return false;
         outI1 = static_cast<size_t>(std::distance(times.begin(), it));
+        if (outI1 >= nK) return false;
         outI0 = (outI1 > 0u) ? (outI1 - 1u) : 0u;
         outDt = times[outI1] - times[outI0];
+        if (!isFiniteF32(outDt)) return false;
         if (outDt > 1e-8f) {
             outAlpha = (timeSec - times[outI0]) / outDt;
+            if (!isFiniteF32(outAlpha)) return false;
             if (outAlpha < 0.0f) outAlpha = 0.0f;
             if (outAlpha > 1.0f) outAlpha = 1.0f;
         }
     }
+    return true;
 }
 
 inline bool sampleWeightsChannelDeterministic(const ImportedAnimChannel& ch,
@@ -127,21 +138,25 @@ inline bool sampleWeightsChannelDeterministic(const ImportedAnimChannel& ch,
 
     size_t i0 = 0u, i1 = 0u;
     float alpha = 0.0f, dt = 0.0f;
-    locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt);
+    if (!locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt)) return false;
 
-    if (ioWeights.size() < C) ioWeights.resize(C, 0.0f);
-
+    float staged[kMaxRigMorphWeights]{};
     if (ch.interpolation == AnimInterpolation::Step || i0 == i1) {
         const size_t valOff = (ch.interpolation == AnimInterpolation::CubicSpline) ? C : 0u;
         const size_t base   = i0 * stride + valOff;
         for (uint32_t k = 0u; k < C; ++k) {
-            ioWeights[k] = canonicalizeZero(ch.values[base + k]);
+            const float v = ch.values[base + k];
+            if (!isFiniteF32(v)) return false;
+            staged[k] = canonicalizeZero(v);
         }
     } else if (ch.interpolation == AnimInterpolation::Linear) {
         const float* v0 = &ch.values[i0 * C];
         const float* v1 = &ch.values[i1 * C];
         for (uint32_t k = 0u; k < C; ++k) {
-            ioWeights[k] = canonicalizeZero(v0[k] + (v1[k] - v0[k]) * alpha);
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(v1[k])) return false;
+            const float outV = v0[k] + (v1[k] - v0[k]) * alpha;
+            if (!isFiniteF32(outV)) return false;
+            staged[k] = canonicalizeZero(outV);
         }
     } else {
         // Exact glTF 2.0 CubicSpline Hermite basis (zero FMA, explicit parenthesization)
@@ -152,6 +167,7 @@ inline bool sampleWeightsChannelDeterministic(const ImportedAnimChannel& ch,
         const float h10 = ((t3 - 2.0f * t2) + t) * dt;
         const float h01 = (-2.0f * t3) + (3.0f * t2);
         const float h11 = (t3 - t2) * dt;
+        if (!isFiniteF32(h00) || !isFiniteF32(h10) || !isFiniteF32(h01) || !isFiniteF32(h11)) return false;
 
         const float* v0 = &ch.values[i0 * stride + C];
         const float* b0 = &ch.values[i0 * stride + 2u * C];
@@ -159,10 +175,19 @@ inline bool sampleWeightsChannelDeterministic(const ImportedAnimChannel& ch,
         const float* v1 = &ch.values[i1 * stride + C];
 
         for (uint32_t k = 0u; k < C; ++k) {
-            const float p0 = h00 * v0[k] + h10 * b0[k];
-            const float p1 = h01 * v1[k] + h11 * a1[k];
-            ioWeights[k] = canonicalizeZero(p0 + p1);
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(b0[k]) ||
+                !isFiniteF32(a1[k]) || !isFiniteF32(v1[k])) return false;
+            const float p0   = h00 * v0[k] + h10 * b0[k];
+            const float p1   = h01 * v1[k] + h11 * a1[k];
+            const float outV = p0 + p1;
+            if (!isFiniteF32(outV)) return false;
+            staged[k] = canonicalizeZero(outV);
         }
+    }
+
+    if (ioWeights.size() < C) ioWeights.resize(C, 0.0f);
+    for (uint32_t k = 0u; k < C; ++k) {
+        ioWeights[k] = staged[k];
     }
     return true;
 }
@@ -182,20 +207,27 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
 
     size_t i0 = 0u, i1 = 0u;
     float alpha = 0.0f, dt = 0.0f;
-    locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt);
+    if (!locateKeyframeInterval(ch.times, timeSec, i0, i1, alpha, dt)) return false;
 
     float res[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     if (ch.interpolation == AnimInterpolation::Step || i0 == i1) {
         const size_t valOff = (ch.interpolation == AnimInterpolation::CubicSpline) ? C : 0u;
         const size_t base = i0 * stride + valOff;
-        for (uint32_t k = 0; k < C; ++k) res[k] = ch.values[base + k];
+        for (uint32_t k = 0; k < C; ++k) {
+            if (!isFiniteF32(ch.values[base + k])) return false;
+            res[k] = ch.values[base + k];
+        }
     } else if (ch.interpolation == AnimInterpolation::Linear) {
         const float* v0 = &ch.values[i0 * C];
         const float* v1 = &ch.values[i1 * C];
+        for (uint32_t k = 0; k < C; ++k) {
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(v1[k])) return false;
+        }
         if (ch.path == AnimPath::Rotation && C == 4u) {
             const Quat q0{v0[0], v0[1], v0[2], v0[3]};
             Quat q1{v1[0], v1[1], v1[2], v1[3]};
             const float d = ((q0.x * q1.x + q0.y * q1.y) + q0.z * q1.z) + q0.w * q1.w;
+            if (!isFiniteF32(d)) return false;
             if (d < 0.0f) {
                 q1 = {-q1.x, -q1.y, -q1.z, -q1.w};
             }
@@ -210,6 +242,7 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
         } else {
             for (uint32_t k = 0; k < C; ++k) {
                 res[k] = v0[k] + (v1[k] - v0[k]) * alpha;
+                if (!isFiniteF32(res[k])) return false;
             }
         }
     } else {
@@ -221,6 +254,7 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
         const float h10 = ((t3 - 2.0f * t2) + t) * dt;
         const float h01 = (-2.0f * t3) + (3.0f * t2);
         const float h11 = (t3 - t2) * dt;
+        if (!isFiniteF32(h00) || !isFiniteF32(h10) || !isFiniteF32(h01) || !isFiniteF32(h11)) return false;
 
         const float* v0 = &ch.values[i0 * stride + C];
         const float* b0 = &ch.values[i0 * stride + 2u * C];
@@ -228,14 +262,21 @@ inline bool sampleChannelDeterministic(const ImportedAnimChannel& ch,
         const float* v1 = &ch.values[i1 * stride + C];
 
         for (uint32_t k = 0; k < C; ++k) {
+            if (!isFiniteF32(v0[k]) || !isFiniteF32(b0[k]) ||
+                !isFiniteF32(a1[k]) || !isFiniteF32(v1[k])) return false;
             const float p0 = h00 * v0[k] + h10 * b0[k];
             const float p1 = h01 * v1[k] + h11 * a1[k];
             res[k] = p0 + p1;
+            if (!isFiniteF32(res[k])) return false;
         }
         if (ch.path == AnimPath::Rotation && C == 4u) {
             const Quat q = detNormalizeQuat({res[0], res[1], res[2], res[3]});
             res[0] = q.x; res[1] = q.y; res[2] = q.z; res[3] = q.w;
         }
+    }
+
+    for (uint32_t k = 0; k < C; ++k) {
+        if (!isFiniteF32(res[k])) return false;
     }
 
     if (ch.path == AnimPath::Translation && C >= 3u) {
@@ -550,7 +591,7 @@ AnimSamplePose GltfAnimPlayer::sample(int clipIndex, float timeSec, bool loop) c
         const uint32_t mc = static_cast<uint32_t>(std::min<size_t>(mw.size(), kMaxRigMorphWeights));
         pose.morphWeightCount = mc;
         for (uint32_t m = 0u; m < mc; ++m) {
-            pose.morphWeights[m] = canonicalizeZero(mw[m]);
+            pose.morphWeights[m] = isFiniteF32(mw[m]) ? canonicalizeZero(mw[m]) : 0.0f;
         }
     }
 
