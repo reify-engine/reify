@@ -210,9 +210,11 @@ struct DiffResult {
     uint64_t    first_divergent_tick     = 0;
     std::vector<std::string> first_divergent_channels;
 
-    // Channel 1: state_hash / step summary
-    bool            state_hash_diverged = false;
+    // Channel 1: state_hash / step summary & raw serialized save_state bytes
+    bool            state_hash_diverged  = false;
     uint64_t        state_hash_diff_tick = 0;
+    bool            state_bytes_diverged  = false;
+    uint64_t        state_bytes_diff_tick = 0;
     AeStepSummaryV3 before_first_summary{};
     AeStepSummaryV3 after_first_summary{};
 

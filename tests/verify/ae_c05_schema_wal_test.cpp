@@ -1955,11 +1955,13 @@ int main(int argc, char** argv) {
                                     pFpFin.out);
                     }
 
-                    // (5e-xii) Tick-0 raw serialized-bytes divergence MUST still be caught in tape-mode diff
-                    //          even when extract_entities returns identical non-zero state_hash_64 and tick 1 converges.
+                    // (5e-xii) Tick-0 raw serialized-bytes divergence MUST be tracked via state_bytes (NOT state_hash)
+                    //          in tape-mode diff when extract_entities returns identical state_hash_64 and tick 1 converges;
+                    //          and fork-patch --window 0 --no-gpu on a build_frame==NULL plugin MUST emit render_tick == fork_from_tick.
                     {
                         const std::string coreInc = (repoRoot / "engine" / "modules" / "core" / "include").string();
-                        auto writeRaw0Plugin = [&](const fs::path& cppPath, const fs::path& soPath, uint8_t initByte) {
+                        auto writeRaw0Plugin = [&](const fs::path& cppPath, const fs::path& soPath,
+                                                   uint8_t initByte, uint64_t step2Hash) {
                             std::ofstream ofs(cppPath);
                             ofs << "#include \"ae/abi_v3.h\"\n"
                                 << "#include <cstring>\n"
@@ -1989,10 +1991,11 @@ int main(int argc, char** argv) {
                                 << "           const AeHostSpeedV3* spd, AeStepSummaryV3* sum, AeCommandResultV3*, uint32_t* cnt) {\n"
                                 << "  auto* s = static_cast<Raw0State*>(vp);\n"
                                 << "  s->tick += 1u; s->val = 0u;\n"
+                                << "  const uint64_t h = (s->tick == 1u) ? 2ULL : " << step2Hash << "ULL;\n"
                                 << "  if (cnt) *cnt = 0u;\n"
                                 << "  if (sum) {\n"
                                 << "    std::memset(sum, 0, sizeof(*sum));\n"
-                                << "    sum->tick = s->tick; sum->state_hash_64 = 1ULL;\n"
+                                << "    sum->tick = s->tick; sum->state_hash_64 = h;\n"
                                 << "    sum->state_schema_version = 1u; sum->exec_state = AE_EXEC_RUNNING;\n"
                                 << "    sum->speed_num = spd ? spd->speed_num : 1u; sum->speed_den = (spd && spd->speed_den) ? spd->speed_den : 1u;\n"
                                 << "  }\n"
@@ -2003,7 +2006,8 @@ int main(int argc, char** argv) {
                                 << "  std::memset(h, 0, sizeof(*h));\n"
                                 << "  h->magic = AE_ENTITY_OBS_MAGIC; h->version = AE_ENTITY_OBS_VERSION;\n"
                                 << "  h->record_stride = sizeof(AeEntityObsRecord); h->entity_capacity = cap;\n"
-                                << "  h->tick = s->tick; h->state_hash_64 = 1ULL;\n"
+                                << "  h->tick = s->tick;\n"
+                                << "  h->state_hash_64 = (s->tick == 0u) ? 1ULL : ((s->tick == 1u) ? 2ULL : " << step2Hash << "ULL);\n"
                                 << "  return AE_V3_OK;\n"
                                 << "}\n"
                                 << "int saveSt(const void* vp, uint8_t* dst, uint32_t cap, uint32_t* outLen) {\n"
@@ -2036,33 +2040,130 @@ int main(int argc, char** argv) {
                         };
                         const fs::path raw0ASo = finDir / "libmini_raw0_a.so";
                         const fs::path raw0BSo = finDir / "libmini_raw0_b.so";
-                        writeRaw0Plugin(finDir / "mini_raw0_a.cpp", raw0ASo, 0u);
-                        writeRaw0Plugin(finDir / "mini_raw0_b.cpp", raw0BSo, 1u);
+                        writeRaw0Plugin(finDir / "mini_raw0_a.cpp", raw0ASo, 0u, 3ULL);
+                        writeRaw0Plugin(finDir / "mini_raw0_b.cpp", raw0BSo, 1u, 4ULL);
 
-                        const fs::path raw0Tap = finDir / "raw0_1tick.aei3";
-                        {
+                        auto hasChannel = [](const Json& j, const std::string& ch) {
+                            const auto& arr = j.at("first_divergent_channels").asArray();
+                            for (const auto& item : arr) {
+                                if (item.asString() == ch) return true;
+                            }
+                            return false;
+                        };
+
+                        auto writeEmptyTape = [&](const fs::path& tapPath, uint32_t tickCount) {
                             ae::session::TapeV3 t{};
                             std::memcpy(t.header.magic, AE_INPUT_TAPE_V3_MAGIC, 8);
                             t.header.version     = AE_INPUT_TAPE_V3_VERSION;
                             t.header.tick_hz     = 60u;
                             t.header.seed        = 13ULL;
                             t.header.layout_hash = ae_abi_v3_compute_layout_hash();
-                            t.header.tick_count  = 1u;
+                            t.header.tick_count  = tickCount;
                             t.header.speed_num   = 1u;
                             t.header.speed_den   = 1u;
                             std::snprintf(t.header.game_id, sizeof(t.header.game_id), "mini_raw0_diff");
-                            t.write(raw0Tap.string());
+                            t.write(tapPath.string());
+                        };
+
+                        // 0-tick and 1-tick convergence: only state_bytes diverges at tick 0 (state_hash_diverged == false).
+                        for (uint32_t nTicks : {0u, 1u}) {
+                            const fs::path tap = finDir / ("raw0_" + std::to_string(nTicks) + "tick.aei3");
+                            writeEmptyTape(tap, nTicks);
+                            DiffOptions draw0{};
+                            draw0.before_plugin_path = raw0ASo.string();
+                            draw0.after_plugin_path  = raw0BSo.string();
+                            draw0.tape_path          = tap.string();
+                            draw0.ticks              = nTicks;
+                            draw0.has_explicit_ticks = true;
+                            const DiffResult drRaw0 = runCausalDiffFromPaths(draw0);
+                            const Json jRaw0 = diffResultToJson(drRaw0);
+                            require(!drRaw0.identical && drRaw0.has_first_divergent_tick &&
+                                        drRaw0.first_divergent_tick == 0u &&
+                                        drRaw0.state_bytes_diverged && drRaw0.state_bytes_diff_tick == 0u &&
+                                        !drRaw0.state_hash_diverged,
+                                    "[5e-xii] tape-mode diff must attribute tick-0 raw mismatch solely to state_bytes");
+                            require(hasChannel(jRaw0, "state_bytes") && !hasChannel(jRaw0, "state_hash") &&
+                                        jRaw0.at("state_hash_diff").isNull(),
+                                    "[5e-xii] JSON first_divergent_channels must contain state_bytes and not state_hash");
                         }
-                        DiffOptions draw0{};
-                        draw0.before_plugin_path = raw0ASo.string();
-                        draw0.after_plugin_path  = raw0BSo.string();
-                        draw0.tape_path          = raw0Tap.string();
-                        draw0.ticks              = 1u;
-                        draw0.has_explicit_ticks = true;
-                        const DiffResult drRaw0 = runCausalDiffFromPaths(draw0);
-                        require(!drRaw0.identical && drRaw0.state_hash_diverged &&
-                                    drRaw0.state_hash_diff_tick == 0u,
-                                "[5e-xii] tape-mode diff MUST detect tick-0 raw save_state divergence despite identical extract_entities hash");
+
+                        // (5e-xiii) 2-tick tape: tick-0 raw bytes differ (equal extract_entities hash 1),
+                        //           step 0 converges (equal bytes and hash 2), step 1 diverges summary hash (3 vs 4).
+                        //           Tick-0 first_divergent_channels MUST contain only state_bytes (not state_hash),
+                        //           while state_hash_diverged == true at state_hash_diff_tick == 1.
+                        {
+                            const fs::path tap2 = finDir / "raw0_2tick.aei3";
+                            writeEmptyTape(tap2, 2u);
+                            DiffOptions draw2{};
+                            draw2.before_plugin_path = raw0ASo.string();
+                            draw2.after_plugin_path  = raw0BSo.string();
+                            draw2.tape_path          = tap2.string();
+                            draw2.ticks              = 2u;
+                            draw2.has_explicit_ticks = true;
+                            const DiffResult dr2 = runCausalDiffFromPaths(draw2);
+                            const Json j2 = diffResultToJson(dr2);
+                            require(!dr2.identical && dr2.has_first_divergent_tick && dr2.first_divergent_tick == 0u &&
+                                        dr2.state_bytes_diverged && dr2.state_bytes_diff_tick == 0u &&
+                                        dr2.state_hash_diverged && dr2.state_hash_diff_tick == 1u,
+                                    "[5e-xiii] later step-1 state_hash divergence must not be pinned to tick 0");
+                            require(j2.at("first_divergent_tick").asInt() == 0 &&
+                                        hasChannel(j2, "state_bytes") && !hasChannel(j2, "state_hash") &&
+                                        !j2.at("state_hash_diff").isNull() &&
+                                        j2.at("state_hash_diff").at("tick").asInt() == 1,
+                                    "[5e-xiii] JSON must keep tick-0 channels=[state_bytes] and state_hash_diff.tick=1");
+                        }
+
+                        // (5e-xiv) Zero-step fork-patch with build_frame == NULL plugin on tick-0 and tick-5 snapshots
+                        //          MUST emit render_tick == fork_from_tick (0 and 5, never -1 or 4) while keeping
+                        //          has_captured_render_frames == false.
+                        {
+                            const fs::path snap0 = finDir / "raw0_tick0.lss2";
+                            const fs::path snap5 = finDir / "raw0_tick5.lss2";
+                            {
+                                auto pNoBf = ae::session::PluginV3::load(raw0ASo.string());
+                                ae::session::StepperV3 stNoBf(pNoBf, 13ULL);
+                                stNoBf.save().write(snap0.string());
+                                for (int k = 0; k < 5; ++k) {
+                                    (void)stNoBf.stepCommitted({}, {}, ae_host_speed_v3_make(1u, 1u));
+                                }
+                                require(stNoBf.lastCommitted().tick == 5u, "[5e-xiv] expected tick 5 snapshot");
+                                stNoBf.save().write(snap5.string());
+                            }
+                            for (const auto& [snapPath, expectedTick] :
+                                 std::vector<std::pair<fs::path, int64_t>>{{snap0, 0}, {snap5, 5}}) {
+                                DiffOptions dNoBf{};
+                                dNoBf.before_plugin_path    = raw0ASo.string();
+                                dNoBf.after_plugin_path     = raw0ASo.string();
+                                dNoBf.snapshot_path         = snapPath.string();
+                                dNoBf.fork_window_ticks     = 0u;
+                                dNoBf.ticks                 = 0u;
+                                dNoBf.has_explicit_ticks    = true;
+                                dNoBf.seed                  = 13ULL;
+                                dNoBf.has_explicit_seed     = true;
+                                dNoBf.capture_render_frames = true;
+                                const DiffResult rNoBf = runCausalDiffFromPaths(dNoBf);
+                                require(rNoBf.identical && rNoBf.ticks_executed == 0u &&
+                                            !rNoBf.has_captured_render_frames &&
+                                            rNoBf.effective_render_tick == static_cast<uint64_t>(expectedTick),
+                                        "[5e-xiv] zero-step snapshot diff without build_frame must keep effective_render_tick == start_tick");
+
+                                const fs::path fpJson = finDir / ("fp_nobf_t" + std::to_string(expectedTick) + ".json");
+                                auto pFpNoBf = runCmd({reifyBin, "fork-patch",
+                                                       "--before", raw0ASo.string(),
+                                                       "--after", raw0ASo.string(),
+                                                       "--snapshot", snapPath.string(),
+                                                       "--window", "0", "--no-gpu",
+                                                       "--json-out", fpJson.string()});
+                                require(pFpNoBf.rc == 0 && fs::exists(fpJson),
+                                        "[5e-xiv] fork-patch --window 0 --no-gpu failed: " + pFpNoBf.out);
+                                const Json jFp = Json::parseFile(fpJson.string());
+                                require(jFp.at("render_tick").asInt() == expectedTick &&
+                                            jFp.at("fork_from_tick").asInt() == expectedTick &&
+                                            jFp.at("window_ticks").asInt() == 0,
+                                        "[5e-xiv] fork-patch render_tick mismatch for tick " +
+                                            std::to_string(expectedTick) + ": " + jFp.at("render_tick").dump());
+                            }
+                        }
                     }
                 }
             }

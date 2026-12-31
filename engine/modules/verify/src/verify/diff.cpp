@@ -857,19 +857,21 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         const uint64_t raw_hash_a = computePluginStateHash(before, st_a);
         const uint64_t raw_hash_b = computePluginStateHash(after, st_b);
         const bool raw_state_diff = (raw_hash_a != raw_hash_b);
-        if (summary_diff || raw_state_diff) {
+        if (summary_diff) {
             if (!res.state_hash_diverged) {
                 res.state_hash_diverged = true;
                 res.state_hash_diff_tick = t;
                 res.before_first_summary = sum_a;
                 res.after_first_summary  = sum_b;
-                if (!summary_diff && raw_state_diff) {
-                    res.before_first_summary.state_hash_64 = raw_hash_a;
-                    res.after_first_summary.state_hash_64  = raw_hash_b;
-                }
             }
-            if (summary_diff) recordChannelAtTick(t, "state_hash");
-            if (raw_state_diff) recordChannelAtTick(t, "state_bytes");
+            recordChannelAtTick(t, "state_hash");
+        }
+        if (raw_state_diff) {
+            if (!res.state_bytes_diverged) {
+                res.state_bytes_diverged  = true;
+                res.state_bytes_diff_tick = t;
+            }
+            recordChannelAtTick(t, "state_bytes");
         }
 
         // --- Channel 2: Entity array ---
@@ -1639,19 +1641,21 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
             const bool summary_diff   = (std::memcmp(&ta.summary, &tb.summary, sizeof(AeStepSummaryV3)) != 0);
             const bool raw_state_diff = (ta.saved_state_hash != tb.saved_state_hash);
-            if (summary_diff || raw_state_diff) {
+            if (summary_diff) {
                 if (!res.state_hash_diverged) {
                     res.state_hash_diverged  = true;
                     res.state_hash_diff_tick = abs_t;
                     res.before_first_summary = ta.summary;
                     res.after_first_summary  = tb.summary;
-                    if (!summary_diff && raw_state_diff) {
-                        res.before_first_summary.state_hash_64 = ta.saved_state_hash;
-                        res.after_first_summary.state_hash_64  = tb.saved_state_hash;
-                    }
                 }
-                if (summary_diff) recordChannelAtTick(abs_t, "state_hash");
-                if (raw_state_diff) recordChannelAtTick(abs_t, "state_bytes");
+                recordChannelAtTick(abs_t, "state_hash");
+            }
+            if (raw_state_diff) {
+                if (!res.state_bytes_diverged) {
+                    res.state_bytes_diverged  = true;
+                    res.state_bytes_diff_tick = abs_t;
+                }
+                recordChannelAtTick(abs_t, "state_bytes");
             }
 
             if (!res.entity_diff.has_diff) {
@@ -1796,8 +1800,8 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         }
 
         if (opts.capture_render_frames && res.ticks_executed == 0u) {
+            res.effective_render_tick = start_tick;
             if (out_a.snapshot_frame_captured && out_b.snapshot_frame_captured) {
-                res.effective_render_tick      = start_tick;
                 res.has_captured_render_frames = true;
                 res.before_render_frame        = std::move(out_a.snapshot_frame);
                 res.after_render_frame         = std::move(out_b.snapshot_frame);
@@ -1938,17 +1942,17 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         const uint64_t init_raw_b     = stepper_b.initialRawSaveHash();
         const bool init_hash_diff     = (res.initial_state_hash_before != res.initial_state_hash_after);
         const bool init_raw_diff      = (init_raw_a != init_raw_b);
-        if (init_hash_diff || init_raw_diff) {
+        if (init_hash_diff) {
             res.state_hash_diverged  = true;
             res.state_hash_diff_tick = 0ULL;
             res.before_first_summary = stepper_a.lastSummary();
             res.after_first_summary  = stepper_b.lastSummary();
-            if (!init_hash_diff && init_raw_diff) {
-                res.before_first_summary.state_hash_64 = init_raw_a;
-                res.after_first_summary.state_hash_64  = init_raw_b;
-            }
-            if (init_hash_diff) recordChannelAtTick(0ULL, "state_hash");
-            if (init_raw_diff) recordChannelAtTick(0ULL, "state_bytes");
+            recordChannelAtTick(0ULL, "state_hash");
+        }
+        if (init_raw_diff) {
+            res.state_bytes_diverged  = true;
+            res.state_bytes_diff_tick = 0ULL;
+            recordChannelAtTick(0ULL, "state_bytes");
         }
 
         for (uint32_t t = 0; t < ticks; ++t) {
@@ -2020,22 +2024,23 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
         }
         const uint64_t final_raw_a = computePluginStateHash(before, stepper_a.state());
         const uint64_t final_raw_b = computePluginStateHash(after, stepper_b.state());
-        if ((res.final_state_hash_before != res.final_state_hash_after || final_raw_a != final_raw_b) &&
-            !res.state_hash_diverged) {
-            res.state_hash_diverged  = true;
-            res.state_hash_diff_tick = ticks;
-            res.before_first_summary = ra.last_summary;
-            res.before_first_summary.state_hash_64 =
-                (res.final_state_hash_before != res.final_state_hash_after) ? ra.final_state_hash : final_raw_a;
-            res.after_first_summary  = rb.last_summary;
-            res.after_first_summary.state_hash_64  =
-                (res.final_state_hash_before != res.final_state_hash_after) ? rb.final_state_hash : final_raw_b;
-            if (res.final_state_hash_before != res.final_state_hash_after) {
-                recordChannelAtTick(ticks, "state_hash");
+        if (res.final_state_hash_before != res.final_state_hash_after) {
+            if (!res.state_hash_diverged) {
+                res.state_hash_diverged                = true;
+                res.state_hash_diff_tick               = ticks;
+                res.before_first_summary               = ra.last_summary;
+                res.before_first_summary.state_hash_64 = ra.final_state_hash;
+                res.after_first_summary                = rb.last_summary;
+                res.after_first_summary.state_hash_64  = rb.final_state_hash;
             }
-            if (final_raw_a != final_raw_b) {
-                recordChannelAtTick(ticks, "state_bytes");
+            recordChannelAtTick(ticks, "state_hash");
+        }
+        if (final_raw_a != final_raw_b) {
+            if (!res.state_bytes_diverged) {
+                res.state_bytes_diverged  = true;
+                res.state_bytes_diff_tick = ticks;
             }
+            recordChannelAtTick(ticks, "state_bytes");
         }
     } else {
         // Pure bot-policy diff mode (no tape or inline events)
@@ -2241,6 +2246,7 @@ DiffResult runCausalDiff(const GamePlugin& before, const GamePlugin& after, cons
 
     res.identical = !res.has_first_divergent_tick &&
                     !res.state_hash_diverged &&
+                    !res.state_bytes_diverged &&
                     !res.entity_diff.has_diff &&
                     !res.command_diff.has_diff &&
                     !res.event_diff.has_diff &&

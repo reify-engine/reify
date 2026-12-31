@@ -1563,8 +1563,10 @@ ForkPatchResult runForkPatch(const ForkPatchOptions& opts) {
 
     const uint64_t render_tick = diff_res.has_captured_render_frames
         ? diff_res.effective_render_tick
-        : (diff_res.forked_from_snapshot ? (diff_res.fork_from_tick + diff_res.ticks_executed - 1u)
-                                         : (diff_res.ticks_executed > 0u ? diff_res.ticks_executed - 1u : 0u));
+        : (diff_res.forked_from_snapshot
+               ? (diff_res.ticks_executed > 0u ? (diff_res.fork_from_tick + diff_res.ticks_executed - 1u)
+                                               : diff_res.fork_from_tick)
+               : (diff_res.ticks_executed > 0u ? (diff_res.ticks_executed - 1u) : 0u));
 
     // -------------------------------------------------------------------------
     // Stage 3: Real GPU Render (BEFORE & AFTER) + Optional GLSL Hot-Swap + 2x2 Sheet
