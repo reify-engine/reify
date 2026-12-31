@@ -57,6 +57,10 @@ inline JPH::Vec3  to_jph(core::Vec3 v) noexcept { return JPH::Vec3(v.x, v.y, v.z
 inline core::Vec3 canonicalize_vec3(core::Vec3 v) noexcept {
     return {core::canonical_zero(v.x), core::canonical_zero(v.y), core::canonical_zero(v.z)};
 }
+inline core::Quat canonicalize_quat(core::Quat q) noexcept {
+    return {core::canonical_zero(q.x), core::canonical_zero(q.y),
+            core::canonical_zero(q.z), core::canonical_zero(q.w)};
+}
 inline BodyMaterialOptions canonicalize_material(BodyMaterialOptions m) noexcept {
     m.friction        = core::canonical_zero(m.friction);
     m.restitution     = core::canonical_zero(m.restitution);
@@ -590,8 +594,7 @@ private:
 };
 
 enum class JoltPreflightResult : core::u8 {
-    ExactValidNoBackup,
-    NeedsBackupFallback,
+    Ok,
     Invalid,
 };
 
@@ -603,15 +606,18 @@ struct ExpectedJointState {
 };
 
 // Read-only pre-flight validator matching Jolt v5.7.0 PhysicsSystem::SaveState/RestoreState
-// wire layout (including ConstraintManager + Fixed/Hinge/Slider/Distance constraints).
-// Rejects truncated, trailing-byte, unknown-BodyID, invalid-bool, missing-constraint, or
-// conflicting-motor-target streams BEFORE mutating live physics state.
+// wire layout (including ContactConstraintManager + ConstraintManager + Fixed/Hinge/Slider/Distance).
+// Rejects partial-state, truncated, trailing-byte, unknown-BodyID, invalid-contact-manifold,
+// invalid-bool/disabled-joint, missing-constraint, or conflicting-motor-target streams BEFORE
+// mutating any live physics/character/nav state.
 JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
                                                 const PhysicsWorldConfig& cfg,
                                                 const std::vector<ExpectedJointState>& expected_joints,
                                                 const core::u8* ptr,
-                                                core::usize len) noexcept {
+                                                core::usize len,
+                                                bool* out_needs_jolt_backup = nullptr) noexcept {
     static_assert(sizeof(bool) == 1u, "Jolt Constraint::mEnabled expects 1-byte bool");
+    if (out_needs_jolt_backup != nullptr) *out_needs_jolt_backup = false;
     if (!ptr || len < sizeof(JPH::EStateRecorderState)) return JoltPreflightResult::Invalid;
     core::usize pos = 0u;
     auto skip = [&](core::usize n) noexcept -> bool {
@@ -635,21 +641,20 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
 
     JPH::EStateRecorderState state{};
     if (!read_raw(state)) return JoltPreflightResult::Invalid;
-    const core::u8 state_bits = static_cast<core::u8>(state);
-    if ((state_bits & ~static_cast<core::u8>(JPH::EStateRecorderState::All)) != 0u) {
+    if (state != JPH::EStateRecorderState::All) {
         return JoltPreflightResult::Invalid;
     }
 
     constexpr core::usize kVec3WireBytes  = 3u * sizeof(float);
     constexpr core::usize kRVec3WireBytes = 3u * sizeof(JPH::Real);
 
-    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Global)) {
-        if (!skip(sizeof(float) + kVec3WireBytes)) return JoltPreflightResult::Invalid;
-    }
+    // 1. Global section (previous dt + gravity)
+    if (!skip(sizeof(float) + kVec3WireBytes)) return JoltPreflightResult::Invalid;
 
     bool needs_backup = false;
 
-    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Bodies)) {
+    // 2. Bodies section
+    {
         core::u32 num_bodies = 0u;
         if (!read_raw(num_bodies)) return JoltPreflightResult::Invalid;
         const auto& bli = sys.GetBodyLockInterfaceNoLock();
@@ -666,18 +671,21 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
             JPH::BodyID bid;
             if (!read_raw(bid)) return JoltPreflightResult::Invalid;
             const JPH::Body* b = bli.TryGetBody(bid);
-            if (!b) return JoltPreflightResult::Invalid;
-            if (b->IsSoftBody()) return JoltPreflightResult::NeedsBackupFallback;
+            if (!b || b->IsSoftBody()) return JoltPreflightResult::Invalid;
             const core::usize need = kBodyBaseBytes +
                 (b->GetMotionPropertiesUnchecked() != nullptr ? kMotionBytes : 0u);
             if (!skip(need)) return JoltPreflightResult::Invalid;
         }
     }
 
-    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Contacts)) {
+    // 3. Contacts & CCD section (never early-return before validating Constraints)
+    {
+        // Jolt ContactConstraintManager::Init clamps hash-map capacities to at least 4.
+        const core::u64 max_bp_limit = std::max<core::u64>(cfg.max_body_pairs, 4u);
+        const core::u64 max_mc_limit = std::max<core::u64>(cfg.max_contact_constraints, 4u);
         core::u32 num_body_pairs = 0u;
         if (!read_raw(num_body_pairs)) return JoltPreflightResult::Invalid;
-        if (num_body_pairs > cfg.max_body_pairs) return JoltPreflightResult::Invalid;
+        if (static_cast<core::u64>(num_body_pairs) > max_bp_limit) return JoltPreflightResult::Invalid;
         core::u64 total_manifolds = 0u;
         constexpr core::usize kBodyPairHeaderBytes =
             sizeof(JPH::BodyPair) + sizeof(JPH::Float3) + sizeof(JPH::Float3);
@@ -689,17 +697,16 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
             if (!skip(kBodyPairHeaderBytes)) return JoltPreflightResult::Invalid;
             core::u32 num_manifolds = 0u;
             if (!read_raw(num_manifolds)) return JoltPreflightResult::Invalid;
-            total_manifolds += num_manifolds;
-            if (total_manifolds > cfg.max_contact_constraints) {
-                return JoltPreflightResult::NeedsBackupFallback;
+            if (static_cast<core::u64>(num_manifolds) > max_mc_limit - total_manifolds) {
+                return JoltPreflightResult::Invalid;
             }
+            total_manifolds += num_manifolds;
             for (core::u32 j = 0u; j < num_manifolds; ++j) {
                 if (!skip(sizeof(JPH::SubShapeIDPair))) return JoltPreflightResult::Invalid;
                 core::u16 num_contact_points = 0u;
                 if (!read_raw(num_contact_points)) return JoltPreflightResult::Invalid;
-                if (num_contact_points > 4u) {
-                    return JoltPreflightResult::NeedsBackupFallback;
-                }
+                // Jolt ContactConstraintManager::MaxContactPoints == 4.
+                if (num_contact_points > 4u) return JoltPreflightResult::Invalid;
                 const core::usize cp_bytes =
                     static_cast<core::usize>(num_contact_points) * kContactPointBytes;
                 if (!skip(kManifoldFixedBytes + cp_bytes)) return JoltPreflightResult::Invalid;
@@ -707,17 +714,22 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
         }
         core::u32 num_ccd = 0u;
         if (!read_raw(num_ccd)) return JoltPreflightResult::Invalid;
-        total_manifolds += num_ccd;
-        if (total_manifolds > cfg.max_contact_constraints) {
-            return JoltPreflightResult::NeedsBackupFallback;
+        if (static_cast<core::u64>(num_ccd) > max_mc_limit - total_manifolds) {
+            return JoltPreflightResult::Invalid;
         }
+        total_manifolds += num_ccd;
         if (num_ccd > (len - pos) / sizeof(JPH::SubShapeIDPair)) {
             return JoltPreflightResult::Invalid;
         }
         pos += static_cast<core::usize>(num_ccd) * sizeof(JPH::SubShapeIDPair);
+        if (total_manifolds > cfg.max_contact_constraints ||
+            num_body_pairs > cfg.max_body_pairs) {
+            needs_backup = true;
+        }
     }
 
-    if (state_bits & static_cast<core::u8>(JPH::EStateRecorderState::Constraints)) {
+    // 4. Constraints section (always validated for every restore path)
+    {
         core::u32 num_constraints = 0u;
         if (!read_raw(num_constraints)) return JoltPreflightResult::Invalid;
         if (num_constraints != expected_joints.size()) return JoltPreflightResult::Invalid;
@@ -731,7 +743,8 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
                     return JoltPreflightResult::Invalid;
                 }
                 seen_cidx[cidx] = 1u;
-                if (!read_raw(enabled_byte) || enabled_byte > 1u) {
+                // Every live joint created by PhysicsWorld is enabled (1); reject non-bool (>=2) and disabled (0).
+                if (!read_raw(enabled_byte) || enabled_byte != 1u) {
                     return JoltPreflightResult::Invalid;
                 }
 
@@ -772,13 +785,11 @@ JoltPreflightResult preflight_jolt_state_stream(const JPH::PhysicsSystem& sys,
                 }
             }
         }
-    } else if (!expected_joints.empty()) {
-        return JoltPreflightResult::Invalid;
     }
 
     if (pos != len) return JoltPreflightResult::Invalid;
-    return needs_backup ? JoltPreflightResult::NeedsBackupFallback
-                        : JoltPreflightResult::ExactValidNoBackup;
+    if (out_needs_jolt_backup != nullptr) *out_needs_jolt_backup = needs_backup;
+    return JoltPreflightResult::Ok;
 }
 
 enum class TrackedShapeKind : core::u8 {
@@ -1275,9 +1286,8 @@ struct PhysicsWorld::Impl {
         return &tj;
     }
 
-    [[nodiscard]] bool has_v5_primitives() const noexcept {
+    [[nodiscard]] bool has_structural_v5_primitives() const noexcept {
         if (!joints.empty() || !free_joint_slots.empty() || next_joint_seq > 1u) return true;
-        if (!active_sensors.empty() || !pending_sensor_exits.empty() || !step_sensor_events.empty()) return true;
         for (const auto& tb : bodies) {
             if (!tb.alive || !ObjectLayers::is_layer_a(tb.layer)) continue;
             if (tb.is_sensor != 0u) return true;
@@ -1285,6 +1295,14 @@ struct PhysicsWorld::Impl {
             if (tb.shape_kind == static_cast<core::u8>(TrackedShapeKind::ConvexHull) && tb.is_static == 0u) return true;
         }
         return false;
+    }
+
+    [[nodiscard]] bool has_transient_sensor_queues() const noexcept {
+        return !active_sensors.empty() || !pending_sensor_exits.empty() || !step_sensor_events.empty();
+    }
+
+    [[nodiscard]] bool has_v5_state() const noexcept {
+        return has_structural_v5_primitives() || has_transient_sensor_queues();
     }
 
     void clear_all_joints_unlocked() noexcept {
@@ -1931,7 +1949,6 @@ struct PhysicsWorld::Impl {
         core::LeReader& tr,
         core::u32 snap_version,
         core::u32 max_bodies_limit,
-        core::u32 saved_next_gen,
         const std::vector<TrackedBody>& target_bodies,
         std::map<ActiveContactKey, PhysicsContactEvent>& out_active_contacts,
         std::vector<PhysicsContactEvent>& out_pending_seps,
@@ -2121,6 +2138,10 @@ struct PhysicsWorld::Impl {
                 !try_to_jph_unit_quat_exact(tj.body_b_join_rot, qb_chk)) {
                 return false;
             }
+            tj.body_a_join_pos = canonicalize_vec3(tj.body_a_join_pos);
+            tj.body_a_join_rot = canonicalize_quat(tj.body_a_join_rot);
+            tj.body_b_join_pos = canonicalize_vec3(tj.body_b_join_pos);
+            tj.body_b_join_rot = canonicalize_quat(tj.body_b_join_rot);
         }
         // Validate free_joint_slots have no duplicates and point to dead slots
         std::vector<core::u8> seen_free_j(joint_slot_cnt, 0u);
@@ -2169,15 +2190,8 @@ struct PhysicsWorld::Impl {
                 ev.sensor.generation == 0u || ev.other.generation == 0u) {
                 return false;
             }
-            if (saved_next_gen > 1u &&
-                (ev.sensor.generation >= saved_next_gen || ev.other.generation >= saved_next_gen)) {
-                return false;
-            }
             const TrackedBody& tbS = target_bodies[ev.sensor.index];
             const TrackedBody& tbO = target_bodies[ev.other.index];
-            if (ev.sensor.generation > tbS.generation || ev.other.generation > tbO.generation) {
-                return false;
-            }
             const bool sensor_alive_match = (tbS.alive && tbS.generation == ev.sensor.generation);
             const bool other_alive_match  = (tbO.alive && tbO.generation == ev.other.generation);
             if (require_at_least_one_dead && sensor_alive_match && other_alive_match) {
@@ -2192,7 +2206,7 @@ struct PhysicsWorld::Impl {
             return true;
         };
 
-        // 4. Pending sensor removal exits (non-zero bounded generations + role validation)
+        // 4. Pending sensor removal exits (non-zero generations + role validation)
         core::u32 pse_cnt = 0u;
         if (!tr.read_u32(pse_cnt)) return false;
         if (static_cast<core::usize>(pse_cnt) > tr.remaining() / kSensorEventWireBytes) return false;
@@ -2226,6 +2240,42 @@ struct PhysicsWorld::Impl {
             out_v5.step_sensor_events.push_back(ev);
         }
 
+        // Every pending removal Exit must have a 1-to-1 matching queued Exit in step_sensor_events.
+        if (!out_v5.pending_sensor_exits.empty()) {
+            std::vector<core::u8> matched_step_ev(out_v5.step_sensor_events.size(), 0u);
+            for (const SensorEvent& p : out_v5.pending_sensor_exits) {
+                bool found = false;
+                for (core::usize j = 0u; j < out_v5.step_sensor_events.size(); ++j) {
+                    if (matched_step_ev[j] != 0u) continue;
+                    const SensorEvent& se = out_v5.step_sensor_events[j];
+                    if (se.kind == SensorEventKind::Exit &&
+                        se.sensor.index == p.sensor.index &&
+                        se.sensor.generation == p.sensor.generation &&
+                        se.other.index == p.other.index &&
+                        se.other.generation == p.other.generation &&
+                        se.sensor_entity == p.sensor_entity &&
+                        se.other_entity == p.other_entity &&
+                        se.sub_shape_key == p.sub_shape_key) {
+                        matched_step_ev[j] = 1u;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+        }
+
+        // A v5 snapshot must carry at least one structural v5 primitive or transient sensor queue entry.
+        const bool has_any_v5_content =
+            !out_v5.body_meta.empty() ||
+            !out_v5.joints.empty() ||
+            !out_v5.free_joint_slots.empty() ||
+            out_v5.next_joint_seq > 1u ||
+            !out_v5.active_sensors.empty() ||
+            !out_v5.pending_sensor_exits.empty() ||
+            !out_v5.step_sensor_events.empty();
+        if (!has_any_v5_content) return false;
+
         return tr.remaining() == 0u;
     }
 
@@ -2249,7 +2299,7 @@ struct PhysicsWorld::Impl {
         std::vector<SensorEvent>& out_pending_sensor_exits,
         std::vector<SensorEvent>& out_step_sensor_events) const noexcept {
         StagedV5Extension v5{};
-        if (!read_topo_extensions(tr, snap_version, cfg.max_bodies, next_gen, bodies,
+        if (!read_topo_extensions(tr, snap_version, cfg.max_bodies, bodies,
                                   out_active, out_pending, out_ring, v5)) {
             return false;
         }
@@ -2281,20 +2331,20 @@ struct PhysicsWorld::Impl {
                     !joint_desc_immutable_equal(cur.desc, sv.desc)) {
                     return false;
                 }
-                if (core::f32_to_bits(cur.body_a_join_pos.x) != core::f32_to_bits(sv.body_a_join_pos.x) ||
-                    core::f32_to_bits(cur.body_a_join_pos.y) != core::f32_to_bits(sv.body_a_join_pos.y) ||
-                    core::f32_to_bits(cur.body_a_join_pos.z) != core::f32_to_bits(sv.body_a_join_pos.z) ||
-                    core::f32_to_bits(cur.body_a_join_rot.x) != core::f32_to_bits(sv.body_a_join_rot.x) ||
-                    core::f32_to_bits(cur.body_a_join_rot.y) != core::f32_to_bits(sv.body_a_join_rot.y) ||
-                    core::f32_to_bits(cur.body_a_join_rot.z) != core::f32_to_bits(sv.body_a_join_rot.z) ||
-                    core::f32_to_bits(cur.body_a_join_rot.w) != core::f32_to_bits(sv.body_a_join_rot.w) ||
-                    core::f32_to_bits(cur.body_b_join_pos.x) != core::f32_to_bits(sv.body_b_join_pos.x) ||
-                    core::f32_to_bits(cur.body_b_join_pos.y) != core::f32_to_bits(sv.body_b_join_pos.y) ||
-                    core::f32_to_bits(cur.body_b_join_pos.z) != core::f32_to_bits(sv.body_b_join_pos.z) ||
-                    core::f32_to_bits(cur.body_b_join_rot.x) != core::f32_to_bits(sv.body_b_join_rot.x) ||
-                    core::f32_to_bits(cur.body_b_join_rot.y) != core::f32_to_bits(sv.body_b_join_rot.y) ||
-                    core::f32_to_bits(cur.body_b_join_rot.z) != core::f32_to_bits(sv.body_b_join_rot.z) ||
-                    core::f32_to_bits(cur.body_b_join_rot.w) != core::f32_to_bits(sv.body_b_join_rot.w)) {
+                if (core::f32_to_bits(core::canonical_zero(cur.body_a_join_pos.x)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_pos.x)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_pos.y)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_pos.y)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_pos.z)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_pos.z)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_rot.x)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_rot.x)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_rot.y)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_rot.y)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_rot.z)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_rot.z)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_a_join_rot.w)) != core::f32_to_bits(core::canonical_zero(sv.body_a_join_rot.w)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_pos.x)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_pos.x)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_pos.y)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_pos.y)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_pos.z)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_pos.z)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_rot.x)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_rot.x)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_rot.y)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_rot.y)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_rot.z)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_rot.z)) ||
+                    core::f32_to_bits(core::canonical_zero(cur.body_b_join_rot.w)) != core::f32_to_bits(core::canonical_zero(sv.body_b_join_rot.w))) {
                     return false;
                 }
                 out_joint_motors.push_back(StagedJointMotor{
@@ -2311,7 +2361,9 @@ struct PhysicsWorld::Impl {
             out_pending_sensor_exits = std::move(v5.pending_sensor_exits);
             out_step_sensor_events   = std::move(v5.step_sensor_events);
         } else {
-            if (has_v5_primitives()) return false;
+            if (has_structural_v5_primitives()) return false;
+            out_active_sensors.clear();
+            out_pending_sensor_exits.clear();
             out_step_sensor_events.clear();
         }
         return true;
@@ -2432,13 +2484,13 @@ struct PhysicsWorld::Impl {
                 return false;
             }
             if (is_stat != 0u &&
-                (core::f32_to_bits(spx) != core::f32_to_bits(cur.static_pos.x) ||
-                 core::f32_to_bits(spy) != core::f32_to_bits(cur.static_pos.y) ||
-                 core::f32_to_bits(spz) != core::f32_to_bits(cur.static_pos.z) ||
-                 core::f32_to_bits(srx) != core::f32_to_bits(cur.static_rot.x) ||
-                 core::f32_to_bits(sry) != core::f32_to_bits(cur.static_rot.y) ||
-                 core::f32_to_bits(srz) != core::f32_to_bits(cur.static_rot.z) ||
-                 core::f32_to_bits(srw) != core::f32_to_bits(cur.static_rot.w))) {
+                (core::f32_to_bits(core::canonical_zero(spx)) != core::f32_to_bits(core::canonical_zero(cur.static_pos.x)) ||
+                 core::f32_to_bits(core::canonical_zero(spy)) != core::f32_to_bits(core::canonical_zero(cur.static_pos.y)) ||
+                 core::f32_to_bits(core::canonical_zero(spz)) != core::f32_to_bits(core::canonical_zero(cur.static_pos.z)) ||
+                 core::f32_to_bits(core::canonical_zero(srx)) != core::f32_to_bits(core::canonical_zero(cur.static_rot.x)) ||
+                 core::f32_to_bits(core::canonical_zero(sry)) != core::f32_to_bits(core::canonical_zero(cur.static_rot.y)) ||
+                 core::f32_to_bits(core::canonical_zero(srz)) != core::f32_to_bits(core::canonical_zero(cur.static_rot.z)) ||
+                 core::f32_to_bits(core::canonical_zero(srw)) != core::f32_to_bits(core::canonical_zero(cur.static_rot.w)))) {
                 return false;
             }
             if (!core::is_finite_f32(fric) || fric < 0.0f ||
@@ -2765,9 +2817,9 @@ struct PhysicsWorld::Impl {
             w.write_u32(core::f32_to_bits(tc.max_slope));
             w.write_u32(core::f32_to_bits(tc.mass));
         }
-        // Only hash v5 extensions when sensors, joints, dynamic capsules, or dynamic convex hulls are present.
-        // Pure v0.3.0 / v0.3.1 worlds emit 0-bit identical topology hashes.
-        if (has_v5_primitives()) {
+        // Only hash structural v5 extensions when sensors, joints, dynamic capsules, or dynamic convex hulls are present.
+        // Transient sensor event queues do not alter structural topology, and pure v4 worlds emit 0-bit identical hashes.
+        if (has_structural_v5_primitives()) {
             w.write_u32(kPhysV5ExtMagic);
             w.write_u32(kPhysicsSnapVersionV5);
             for (core::u32 i = 0u; i < bodies.size(); ++i) {
@@ -3105,14 +3157,12 @@ struct PhysicsWorld::Impl {
     }
 
     void finalize_sensor_events() noexcept {
-        const bool had_v5 = has_v5_primitives();
         step_sensor_events.clear();
         if (!pending_sensor_exits.empty()) {
             step_sensor_events.insert(step_sensor_events.end(),
                                       pending_sensor_exits.begin(),
                                       pending_sensor_exits.end());
             pending_sensor_exits.clear();
-            topology_dirty = true;
         }
 
         struct CanonicalSensorSample {
@@ -3189,9 +3239,6 @@ struct PhysicsWorld::Impl {
         }
 
         std::sort(step_sensor_events.begin(), step_sensor_events.end(), sensor_event_less);
-        if (had_v5 != has_v5_primitives()) {
-            topology_dirty = true;
-        }
     }
 
     [[nodiscard]] std::vector<SurfaceHit> collect_raycast_hits(core::Vec3 origin, core::Vec3 dir,
@@ -3424,14 +3471,12 @@ BodyHandle PhysicsWorld::add_static_box(core::Vec3 center, core::Vec3 half_exten
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
-    const BodyMaterialOptions mat = canonicalize_material(material);
-
     JPH::BodyCreationSettings bcs(
         shape_res.Get(), JPH::RVec3(center.x, center.y, center.z), JPH::Quat::sIdentity(),
         JPH::EMotionType::Static, ObjectLayers::kStaticWorld
     );
-    bcs.mFriction    = mat.friction;
-    bcs.mRestitution = mat.restitution;
+    bcs.mFriction    = material.friction;
+    bcs.mRestitution = material.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3450,8 +3495,8 @@ BodyHandle PhysicsWorld::add_static_box(core::Vec3 center, core::Vec3 half_exten
     tb.dim1            = half_extents.y;
     tb.dim2            = half_extents.z;
     tb.mass            = 0.0f;
-    tb.friction        = mat.friction;
-    tb.restitution     = mat.restitution;
+    tb.friction        = material.friction;
+    tb.restitution     = material.restitution;
     tb.linear_damping  = 0.0f;
     tb.angular_damping = 0.0f;
     tb.gravity_factor  = 0.0f;
@@ -3845,11 +3890,9 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
-    const BodyMaterialOptions mat = canonicalize_material(material);
-
     if (visual_layer_b) {
         if (!impl_->ensure_visual_world()) return {};
-        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, mat);
+        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, material);
     }
 
     JPH::BodyCreationSettings bcs(
@@ -3858,10 +3901,10 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     );
     bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
     bcs.mMassPropertiesOverride.mMass = mass;
-    bcs.mLinearDamping                = mat.linear_damping;
-    bcs.mAngularDamping               = mat.angular_damping;
-    bcs.mFriction                     = mat.friction;
-    bcs.mRestitution                  = mat.restitution;
+    bcs.mLinearDamping                = material.linear_damping;
+    bcs.mAngularDamping               = material.angular_damping;
+    bcs.mFriction                     = material.friction;
+    bcs.mRestitution                  = material.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3880,10 +3923,10 @@ BodyHandle PhysicsWorld::add_dynamic_box(core::Vec3 pos, core::Vec3 half_extents
     tb.dim1                  = half_extents.y;
     tb.dim2                  = half_extents.z;
     tb.mass                  = mass;
-    tb.friction              = mat.friction;
-    tb.restitution           = mat.restitution;
-    tb.linear_damping        = mat.linear_damping;
-    tb.angular_damping       = mat.angular_damping;
+    tb.friction              = material.friction;
+    tb.restitution           = material.restitution;
+    tb.linear_damping        = material.linear_damping;
+    tb.angular_damping       = material.angular_damping;
     tb.characteristic_radius = std::min(half_extents.x, std::min(half_extents.y, half_extents.z));
     tb.gravity_factor        = 1.0f;
     if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
@@ -3912,11 +3955,9 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
-    const BodyMaterialOptions mat = canonicalize_material(material);
-
     if (visual_layer_b) {
         if (!impl_->ensure_visual_world()) return {};
-        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, mat);
+        return impl_->visual->create_dynamic_body(shape_res.Get(), pos, mass, material);
     }
 
     JPH::BodyCreationSettings bcs(
@@ -3925,10 +3966,10 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     );
     bcs.mOverrideMassProperties       = JPH::EOverrideMassProperties::CalculateInertia;
     bcs.mMassPropertiesOverride.mMass = mass;
-    bcs.mLinearDamping                = mat.linear_damping;
-    bcs.mAngularDamping               = mat.angular_damping;
-    bcs.mFriction                     = mat.friction;
-    bcs.mRestitution                  = mat.restitution;
+    bcs.mLinearDamping                = material.linear_damping;
+    bcs.mAngularDamping               = material.angular_damping;
+    bcs.mFriction                     = material.friction;
+    bcs.mRestitution                  = material.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -3947,10 +3988,10 @@ BodyHandle PhysicsWorld::add_dynamic_sphere(core::Vec3 pos, core::f32 radius, co
     tb.dim1                  = 0.0f;
     tb.dim2                  = 0.0f;
     tb.mass                  = mass;
-    tb.friction              = mat.friction;
-    tb.restitution           = mat.restitution;
-    tb.linear_damping        = mat.linear_damping;
-    tb.angular_damping       = mat.angular_damping;
+    tb.friction              = material.friction;
+    tb.restitution           = material.restitution;
+    tb.linear_damping        = material.linear_damping;
+    tb.angular_damping       = material.angular_damping;
     tb.characteristic_radius = radius;
     tb.gravity_factor        = 1.0f;
     if (const auto* mp = body->GetMotionPropertiesUnchecked()) {
@@ -3978,14 +4019,12 @@ BodyHandle PhysicsWorld::add_kinematic_box(core::Vec3 pos, core::Vec3 half_exten
     auto shape_res = shape_cfg.Create();
     if (shape_res.HasError()) return {};
 
-    const BodyMaterialOptions mat = canonicalize_material(material);
-
     JPH::BodyCreationSettings bcs(
         shape_res.Get(), JPH::RVec3(pos.x, pos.y, pos.z), JPH::Quat::sIdentity(),
         JPH::EMotionType::Kinematic, ObjectLayers::kGameplayKinematic
     );
-    bcs.mFriction    = mat.friction;
-    bcs.mRestitution = mat.restitution;
+    bcs.mFriction    = material.friction;
+    bcs.mRestitution = material.restitution;
 
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     JPH::Body* body = impl_->create_jolt_body_a(bi, bcs);
@@ -4004,8 +4043,8 @@ BodyHandle PhysicsWorld::add_kinematic_box(core::Vec3 pos, core::Vec3 half_exten
     tb.dim1           = half_extents.y;
     tb.dim2           = half_extents.z;
     tb.mass           = 0.0f;
-    tb.friction       = mat.friction;
-    tb.restitution    = mat.restitution;
+    tb.friction       = material.friction;
+    tb.restitution    = material.restitution;
     tb.gravity_factor = 1.0f;
     const core::u32 idx = impl_->register_tracked_body(tb);
     return BodyHandle{idx, gen};
@@ -4397,10 +4436,10 @@ JointHandle PhysicsWorld::add_joint(const JointDesc& desc) noexcept {
     tj.creation_seq    = impl_->next_joint_seq++;
     tj.body_a_slot     = cdesc.body_a.index;
     tj.body_b_slot     = cdesc.body_b.index;
-    tj.body_a_join_pos = {static_cast<core::f32>(pa.GetX()), static_cast<core::f32>(pa.GetY()), static_cast<core::f32>(pa.GetZ())};
-    tj.body_a_join_rot = from_jph(qa);
-    tj.body_b_join_pos = {static_cast<core::f32>(pb.GetX()), static_cast<core::f32>(pb.GetY()), static_cast<core::f32>(pb.GetZ())};
-    tj.body_b_join_rot = from_jph(qb);
+    tj.body_a_join_pos = canonicalize_vec3({static_cast<core::f32>(pa.GetX()), static_cast<core::f32>(pa.GetY()), static_cast<core::f32>(pa.GetZ())});
+    tj.body_a_join_rot = canonicalize_quat(from_jph(qa));
+    tj.body_b_join_pos = canonicalize_vec3({static_cast<core::f32>(pb.GetX()), static_cast<core::f32>(pb.GetY()), static_cast<core::f32>(pb.GetZ())});
+    tj.body_b_join_rot = canonicalize_quat(from_jph(qb));
     tj.desc            = stored_desc;
     tj.alive           = true;
 
@@ -5133,7 +5172,6 @@ core::usize PhysicsWorld::poll_sensor_events(SensorEvent* out_events, core::usiz
     if (out_events == nullptr || max_events == 0u || impl_->step_sensor_events.empty()) {
         return 0u;
     }
-    const bool had_v5 = impl_->has_v5_primitives();
     const core::usize n = std::min(impl_->step_sensor_events.size(), max_events);
     for (core::usize i = 0u; i < n; ++i) {
         out_events[i] = impl_->step_sensor_events[i];
@@ -5154,9 +5192,6 @@ core::usize PhysicsWorld::poll_sensor_events(SensorEvent* out_events, core::usiz
     }
     impl_->step_sensor_events.erase(impl_->step_sensor_events.begin(),
                                     impl_->step_sensor_events.begin() + static_cast<std::ptrdiff_t>(n));
-    if (had_v5 != impl_->has_v5_primitives()) {
-        impl_->topology_dirty = true;
-    }
     return n;
 }
 
@@ -5594,7 +5629,7 @@ bool PhysicsWorld::save_snapshot(PhysicsSnapshot& out, const NavWorld* nav) cons
     }
     const core::usize nav_len = out.bytes.size() - nav_start;
 
-    const bool use_v5 = impl_->has_v5_primitives();
+    const bool use_v5 = impl_->has_v5_state();
     const core::u32 snap_version = use_v5 ? kPhysicsSnapVersionV5 : kPhysicsSnapVersion;
 
     const core::usize topo_start = out.bytes.size();
@@ -5720,9 +5755,14 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         if (!nav->validate_snapshot_bytes(nav_ptr, nav_len)) return false;
     }
 
-    const core::u32 current_snap_ver = impl_->has_v5_primitives() ? kPhysicsSnapVersionV5 : kPhysicsSnapVersion;
+    // Allow v4 and queue-only v5 snapshots to interoperate cleanly on strict rollback whenever
+    // neither side has structural v5 primitives (preserving Layer-B visual bodies in place).
+    const bool live_has_struct_v5 = impl_->has_structural_v5_primitives();
+    const bool version_compatible =
+        (version == kPhysicsSnapVersionV5) ||
+        (version == kPhysicsSnapVersion && !live_has_struct_v5);
     const bool same_topology =
-        (version == current_snap_ver) &&
+        version_compatible &&
         (la_body_cnt == impl_->count_layer_a_tracked_bodies()) &&
         (char_cnt == impl_->count_alive_chars()) &&
         (topo_hash == compute_topology_hash());
@@ -5819,6 +5859,10 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 return false;
             }
             if (!ObjectLayers::is_layer_a(tb.layer)) return false;
+            if (tb.is_static == 0u) {
+                tb.static_pos = {0.0f, 0.0f, 0.0f};
+                tb.static_rot = {0.0f, 0.0f, 0.0f, 1.0f};
+            }
             if (!core::is_finite_f32(tb.friction) || tb.friction < 0.0f ||
                 !core::is_finite_f32(tb.restitution) || tb.restitution < 0.0f ||
                 !core::is_finite_f32(tb.linear_damping) || tb.linear_damping < 0.0f ||
@@ -5908,7 +5952,7 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         std::vector<PhysicsContactEvent> rb_pending_seps;
         Impl::StagedContactRing rb_contact_ring;
         Impl::StagedV5Extension staged_v5{};
-        if (!Impl::read_topo_extensions(tr, version, impl_->cfg.max_bodies, saved_next_gen, parsed_bodies,
+        if (!Impl::read_topo_extensions(tr, version, impl_->cfg.max_bodies, parsed_bodies,
                                         rb_active_contacts, rb_pending_seps, rb_contact_ring, staged_v5)) {
             return false;
         }
@@ -6354,8 +6398,8 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
                 });
             }
             if (preflight_jolt_state_stream(new_impl->system, new_impl->cfg,
-                                            rb_expected_joints, jolt_ptr, jolt_len) ==
-                JoltPreflightResult::Invalid) {
+                                            rb_expected_joints, jolt_ptr, jolt_len) !=
+                JoltPreflightResult::Ok) {
                 new_impl->clear_all_joints_unlocked();
                 return false;
             }
@@ -6471,9 +6515,11 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
         }
         expected_joints.push_back(ej);
     }
+    bool use_jolt_backup = false;
     const JoltPreflightResult jolt_pf =
-        preflight_jolt_state_stream(impl_->system, impl_->cfg, expected_joints, jolt_ptr, jolt_len);
-    if (jolt_pf == JoltPreflightResult::Invalid) {
+        preflight_jolt_state_stream(impl_->system, impl_->cfg, expected_joints,
+                                    jolt_ptr, jolt_len, &use_jolt_backup);
+    if (jolt_pf != JoltPreflightResult::Ok) {
         return false;
     }
 
@@ -6526,7 +6572,6 @@ bool PhysicsWorld::restore_snapshot(const PhysicsSnapshot& in, NavWorld* nav,
     // 5. Restore Jolt PhysicsSystem state. When pre-flight proved exact byte consumption and zero
     // constraints, skip the expensive SaveState backup on the hot rollback path; otherwise capture
     // a zero-alloc scratch backup so any failure rolls back atomically.
-    const bool use_jolt_backup = (jolt_pf == JoltPreflightResult::NeedsBackupFallback);
     if (use_jolt_backup) {
         auto& jolt_bk = impl_->jolt_backup_scratch;
         jolt_bk.clear();
@@ -6665,7 +6710,7 @@ bool PhysicsWorld::restore_snapshot_legacy_backup(const PhysicsSnapshot& in, Nav
             legacy_expected_joints.push_back(ej);
         }
         if (preflight_jolt_state_stream(impl_->system, impl_->cfg, legacy_expected_joints,
-                                        jolt_ptr, jolt_len) == JoltPreflightResult::Invalid) {
+                                        jolt_ptr, jolt_len) != JoltPreflightResult::Ok) {
             return false;
         }
     }
@@ -6855,8 +6900,8 @@ core::u64 PhysicsWorld::compute_layer_a_hash() const noexcept {
         w.write_f32(tc.desired_vel.z);
     }
 
-    // Pure v4 worlds emit 0-bit identical hashes; v5 worlds append sensor, joint, and active-overlap state.
-    if (impl_->has_v5_primitives()) {
+    // Pure v4 worlds emit 0-bit identical hashes; worlds with v5 primitives or sensor queues append v5 state.
+    if (impl_->has_v5_state()) {
         w.write_u32(kPhysV5ExtMagic);
         for (core::u32 i = 0u; i < impl_->bodies.size(); ++i) {
             const auto& tb = impl_->bodies[i];

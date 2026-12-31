@@ -2494,34 +2494,102 @@ void testPhysicsV5IntegrityAndDeterminismEdgeCases() {
                 elg[0].sensor_entity == eo[0].sensor_entity,
                 "polled Enter event payload mismatched after restore");
 
-        // (3b) Drain Enter -> remove_body(d) -> save BEFORE poll -> restore -> poll & step match 0-bit
-        require(oracle.remove_body(d), "remove_body(d) for unpolled Exit failed");
+        // (3b) Drain Enter -> remove_body(d) -> save BEFORE poll -> verify ALL 3 restore paths
+        // against TWO genuine unbroken oracle worlds (no rebuild self-comparison!)
+        PhysicsWorld oracle_step;
+        require(oracle_step.init(cfg), "unpolled-exit unbroken oracle_step init failed");
+        const BodyHandle s_os = oracle_step.add_sensor_box({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, {0, 0, 0, 1}, 41u);
+        const BodyHandle d_os = oracle_step.add_dynamic_sphere({0.0f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        require(s_os.valid() && d_os.valid() && oracle_step.try_step(1.0f / 60.0f), "oracle_step Enter failed");
+        SensorEvent drain_os[4]{};
+        require(oracle_step.poll_sensor_events(drain_os, 4u) == 1u && drain_os[0].kind == SensorEventKind::Enter,
+                "oracle_step drain Enter failed");
+        require(oracle.remove_body(d) && oracle_step.remove_body(d_os), "remove_body(d) for unpolled Exit failed");
         PhysicsSnapshot s_exit{};
         require(oracle.save_snapshot(s_exit), "save unpolled remove-Exit failed");
 
-        PhysicsWorld rb_poll, rb_step, oracle_step;
-        require(rb_poll.init(cfg) && rb_step.init(cfg) && oracle_step.init(cfg), "unpolled-exit worlds init failed");
+        PhysicsWorld rb_poll, st_poll, lg_poll, rb_step, st_step, lg_step;
+        require(rb_poll.init(cfg) && st_poll.init(cfg) && lg_poll.init(cfg) &&
+                rb_step.init(cfg) && st_step.init(cfg) && lg_step.init(cfg),
+                "unpolled-exit worlds init failed");
         require(rb_poll.restore_snapshot(s_exit, nullptr, true) &&
+                st_poll.restore_snapshot(s_exit, nullptr, true) &&
+                lg_poll.restore_snapshot(s_exit, nullptr, true) &&
                 rb_step.restore_snapshot(s_exit, nullptr, true) &&
-                oracle_step.restore_snapshot(s_exit, nullptr, true),
-                "unpolled-exit restore failed");
-        require(oracle.compute_sensor_events_hash() == rb_poll.compute_sensor_events_hash() &&
-                oracle.compute_layer_a_hash() == rb_poll.compute_layer_a_hash(),
+                st_step.restore_snapshot(s_exit, nullptr, true) &&
+                lg_step.restore_snapshot(s_exit, nullptr, true),
+                "unpolled-exit seed restore failed");
+        // Drain Exit on strict/legacy targets so rollback must genuinely restore the queued & pending Exit
+        require(st_poll.poll_sensor_events(drain_tmp, 4u) == 1u && lg_poll.poll_sensor_events(drain_tmp, 4u) == 1u &&
+                st_step.poll_sensor_events(drain_tmp, 4u) == 1u && lg_step.poll_sensor_events(drain_tmp, 4u) == 1u,
+                "drain strict/legacy Exit before rollback failed");
+        require(st_poll.restore_snapshot(s_exit, nullptr, false) &&
+                lg_poll.restore_snapshot_legacy_backup(s_exit) &&
+                st_step.restore_snapshot(s_exit, nullptr, false) &&
+                lg_step.restore_snapshot_legacy_backup(s_exit),
+                "strict/legacy restore of unpolled remove-Exit failed");
+
+        const uint64_t sh_ex = oracle.compute_sensor_events_hash();
+        const uint64_t lh_ex = oracle.compute_layer_a_hash();
+        require(sh_ex == rb_poll.compute_sensor_events_hash() &&
+                sh_ex == st_poll.compute_sensor_events_hash() &&
+                sh_ex == lg_poll.compute_sensor_events_hash() &&
+                lh_ex == rb_poll.compute_layer_a_hash() &&
+                lh_ex == st_poll.compute_layer_a_hash() &&
+                lh_ex == lg_poll.compute_layer_a_hash(),
                 "unpolled remove-Exit hash diverged immediately after restore");
-        SensorEvent exo[4]{}, exr[4]{};
+        SensorEvent exo[4]{}, exr[4]{}, exs[4]{}, exl[4]{};
         require(oracle.poll_sensor_events(exo, 4u) == 1u && rb_poll.poll_sensor_events(exr, 4u) == 1u &&
-                exo[0].kind == SensorEventKind::Exit && exr[0].kind == SensorEventKind::Exit,
-                "unpolled remove-Exit poll_sensor_events diverged");
-        require(oracle.try_step(1.0f / 60.0f) && rb_poll.try_step(1.0f / 60.0f), "post-poll Exit step failed");
+                st_poll.poll_sensor_events(exs, 4u) == 1u && lg_poll.poll_sensor_events(exl, 4u) == 1u,
+                "unpolled remove-Exit poll count diverged");
+        auto check_exit_eq = [&](const SensorEvent& got, const SensorEvent& ref) {
+            require(got.kind == SensorEventKind::Exit &&
+                    got.sensor.index == ref.sensor.index && got.sensor.generation == ref.sensor.generation &&
+                    got.other.index == ref.other.index && got.other.generation == ref.other.generation &&
+                    got.sensor_entity == ref.sensor_entity && got.other_entity == ref.other_entity &&
+                    got.sub_shape_key == ref.sub_shape_key,
+                    "unpolled remove-Exit payload mismatched unbroken oracle");
+        };
+        require(exo[0].kind == SensorEventKind::Exit && exo[0].sensor.index == s.index &&
+                exo[0].other.index == d.index && exo[0].sensor_entity == 41u,
+                "unbroken oracle remove-Exit payload invalid");
+        check_exit_eq(exr[0], exo[0]);
+        check_exit_eq(exs[0], exo[0]);
+        check_exit_eq(exl[0], exo[0]);
+
+        require(oracle.try_step(1.0f / 60.0f) && rb_poll.try_step(1.0f / 60.0f) &&
+                st_poll.try_step(1.0f / 60.0f) && lg_poll.try_step(1.0f / 60.0f),
+                "post-poll Exit step failed");
         require(oracle.compute_sensor_events_hash() == rb_poll.compute_sensor_events_hash() &&
-                oracle.compute_layer_a_hash() == rb_poll.compute_layer_a_hash(),
-                "post-poll Exit next step diverged");
-        // Without polling, next step also emits identical Exit
-        require(oracle_step.try_step(1.0f / 60.0f) && rb_step.try_step(1.0f / 60.0f), "unpolled Exit step failed");
+                oracle.compute_sensor_events_hash() == st_poll.compute_sensor_events_hash() &&
+                oracle.compute_sensor_events_hash() == lg_poll.compute_sensor_events_hash() &&
+                oracle.compute_layer_a_hash() == rb_poll.compute_layer_a_hash() &&
+                oracle.compute_layer_a_hash() == st_poll.compute_layer_a_hash() &&
+                oracle.compute_layer_a_hash() == lg_poll.compute_layer_a_hash(),
+                "post-poll Exit next step diverged across restore paths");
+
+        // Without polling, next step on all 3 restored worlds must match the TRUE unbroken oracle_step
+        require(oracle_step.try_step(1.0f / 60.0f) && rb_step.try_step(1.0f / 60.0f) &&
+                st_step.try_step(1.0f / 60.0f) && lg_step.try_step(1.0f / 60.0f),
+                "unpolled Exit step failed");
         require(oracle_step.sensor_events().size() == 1u &&
                 oracle_step.sensor_events()[0].kind == SensorEventKind::Exit &&
-                oracle_step.compute_sensor_events_hash() == rb_step.compute_sensor_events_hash(),
-                "unpolled Exit step parity diverged");
+                oracle_step.sensor_events()[0].sensor.index == s_os.index &&
+                oracle_step.sensor_events()[0].other.index == d_os.index &&
+                oracle_step.sensor_events()[0].sensor_entity == 41u,
+                "unbroken oracle_step unpolled Exit payload invalid");
+        const uint64_t sh_os = oracle_step.compute_sensor_events_hash();
+        const uint64_t lh_os = oracle_step.compute_layer_a_hash();
+        require(sh_os == rb_step.compute_sensor_events_hash() &&
+                sh_os == st_step.compute_sensor_events_hash() &&
+                sh_os == lg_step.compute_sensor_events_hash() &&
+                lh_os == rb_step.compute_layer_a_hash() &&
+                lh_os == st_step.compute_layer_a_hash() &&
+                lh_os == lg_step.compute_layer_a_hash(),
+                "unpolled Exit step parity diverged vs unbroken oracle_step");
+        check_exit_eq(rb_step.sensor_events()[0], oracle_step.sensor_events()[0]);
+        check_exit_eq(st_step.sensor_events()[0], oracle_step.sensor_events()[0]);
+        check_exit_eq(lg_step.sensor_events()[0], oracle_step.sensor_events()[0]);
     }
 
     // (5) -0.0f in JointDesc anchor and BodyMaterialOptions canonicalized so strict rollback succeeds
@@ -2780,6 +2848,460 @@ void testPhysicsV5IntegrityAndDeterminismEdgeCases() {
                 w2.try_set_body_entity_material(d2, 30u, 0u), "converge live entity failed");
         require(w1.compute_layer_a_hash() != w2.compute_layer_a_hash(),
                 "compute_layer_a_hash must distinguish latent active_sensors entity IDs");
+    }
+
+    // (15) Queue-only v5 snapshot (drained sensor Exit): strict & legacy rollback preserve Layer-B,
+    //      and empty tampered v5 trailer fails closed on all 3 restore paths
+    {
+        PhysicsWorldConfig cfg{};
+        cfg.gravity = {0.0f, 0.0f, 0.0f};
+        PhysicsWorld w, fresh;
+        require(w.init(cfg) && fresh.init(cfg), "queue-only-v5 init failed");
+        const BodyHandle s = w.add_sensor_box({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, {0, 0, 0, 1}, 55u);
+        const BodyHandle d = w.add_dynamic_box({0.0f, 0.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+        require(s.valid() && d.valid() && w.try_step(1.0f / 60.0f), "queue-only-v5 Enter step failed");
+        SensorEvent drain[4]{};
+        require(w.poll_sensor_events(drain, 4u) == 1u, "queue-only-v5 drain Enter failed");
+        require(w.remove_body(s), "queue-only-v5 remove sensor failed");
+        require(w.try_step(1.0f / 60.0f), "queue-only-v5 step delivering Exit failed");
+        require(w.sensor_events().size() == 1u && w.sensor_events()[0].kind == SensorEventKind::Exit,
+                "expected 1 queued Exit after remove_body(s) + step");
+
+        PhysicsSnapshot snapA{};
+        require(w.save_snapshot(snapA), "queue-only-v5 save A failed");
+        require(snapA.schema_version == kPhysicsSnapVersionV5, "queue-only Exit snapshot must be v5");
+        const uint64_t expected_sh = w.compute_sensor_events_hash();
+        const uint64_t expected_lh = w.compute_layer_a_hash();
+
+        // Add a Layer-B visual body, drain Exit via poll, then strictly restore snapA (must preserve Layer-B!)
+        const BodyHandle vb = w.add_dynamic_sphere({8.0f, 2.0f, 0.0f}, 0.25f, 1.0f, true);
+        require(vb.valid() && vb.is_visual_layer_b(), "queue-only-v5 Layer-B spawn failed");
+        require(w.poll_sensor_events(drain, 4u) == 1u && w.sensor_events().empty(), "drain Exit failed");
+        require(w.restore_snapshot(snapA, nullptr, false),
+                "strict rollback to queue-only v5 snapshot after poll must succeed");
+        BodyTransform vb_xf{};
+        require(w.try_get_body_transform(vb, vb_xf),
+                "strict rollback to queue-only v5 must preserve Layer-B body");
+        require(w.compute_sensor_events_hash() == expected_sh && w.compute_layer_a_hash() == expected_lh,
+                "strict rollback to queue-only v5 lost Exit event");
+
+        // Advance one tick (draining Exit via step), then legacy rollback must also succeed & preserve Layer-B
+        require(w.try_step(1.0f / 60.0f) && w.sensor_events().empty(), "step-drain Exit failed");
+        require(w.restore_snapshot_legacy_backup(snapA),
+                "legacy rollback to queue-only v5 snapshot after step must succeed");
+        require(w.try_get_body_transform(vb, vb_xf),
+                "legacy rollback to queue-only v5 must preserve Layer-B body");
+        require(w.compute_sensor_events_hash() == expected_sh && w.compute_layer_a_hash() == expected_lh,
+                "legacy rollback to queue-only v5 lost Exit event");
+
+        // Tamper queue-only v5 snapshot to step_events_count = 0 (empty AEP5) -> must fail closed on all 3 paths
+        const uint32_t jolt_len = read_u32_le(snapA.bytes, 40u);
+        const uint32_t topo_len = read_u32_le(snapA.bytes, 52u);
+        const Aep5Offsets off = parse_aep5_offsets(snapA);
+        require(read_u32_le(snapA.bytes, off.step_events) == 1u, "expected 1 step_sensor_events entry");
+        PhysicsSnapshot empty_v5 = snapA;
+        patch_u32_le(empty_v5.bytes, off.step_events, 0u);
+        empty_v5.bytes.erase(empty_v5.bytes.begin() + static_cast<std::ptrdiff_t>(off.step_events + 4u),
+                             empty_v5.bytes.begin() + static_cast<std::ptrdiff_t>(off.step_events + 37u));
+        reseal_snap(empty_v5, jolt_len, topo_len - 33u);
+        require(!w.restore_snapshot(empty_v5, nullptr, false), "empty v5 trailer must fail strict restore");
+        require(!w.restore_snapshot_legacy_backup(empty_v5), "empty v5 trailer must fail legacy restore");
+        require(!fresh.restore_snapshot(empty_v5, nullptr, true), "empty v5 trailer must fail rebuild");
+    }
+
+    // (16) Joint creation-frame -0.0f canonicalization (from_axis_angle + tampered AEP5) & pure v4 -0.0f friction parity
+    {
+        // (16a) Real -0.0f quaternion components from Quat::from_axis_angle({0,0,1}, -0.5f)
+        PhysicsWorld w;
+        require(w.init(), "joint-frame-neg0 init failed");
+        const BodyHandle a = w.add_static_box({0.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+        BodyDesc bd{};
+        bd.position     = {0.0f, 2.0f, 0.0f};
+        bd.rotation     = ae::core::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, -0.5f);
+        bd.half_extents = {0.3f, 0.3f, 0.3f};
+        bd.mass         = 1.0f;
+        bd.shape_kind   = BodyShapeKind::Box;
+        bd.motion_type  = BodyMotionType::Dynamic;
+        const BodyHandle b = w.add_body(bd);
+        require(a.valid() && b.valid() && w.add_joint(JointDesc::make_fixed(a, b)).valid(),
+                "joint-frame-neg0 setup failed");
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "joint-frame-neg0 save failed");
+        require(w.restore_snapshot(snap, nullptr, false), "strict rollback with -0.0f join rot failed");
+        require(w.restore_snapshot_legacy_backup(snap), "legacy rollback with -0.0f join rot failed");
+
+        // (16b) Tamper AEP5 body_b_join_rot.x to -0.0f -> rebuild -> re-save -> strict & legacy restore must succeed
+        const uint32_t jolt_len = read_u32_le(snap.bytes, 40u);
+        const uint32_t topo_len = read_u32_le(snap.bytes, 52u);
+        const Aep5Offsets off = parse_aep5_offsets(snap);
+        PhysicsSnapshot nz_frame = snap;
+        // live joint record: jslot(4)+seq(8)+slotA(4)+slotB(4)+posA(12)+rotA(16)+posB(12) = +60 -> rotB.x
+        patch_f32_le(nz_frame.bytes, off.first_live_joint + 60u, -0.0f);
+        reseal_snap(nz_frame, jolt_len, topo_len);
+        PhysicsWorld rebuilt;
+        require(rebuilt.init() && rebuilt.restore_snapshot(nz_frame, nullptr, true),
+                "rebuild with -0.0f AEP5 join rot failed");
+        PhysicsSnapshot resaved{};
+        require(rebuilt.save_snapshot(resaved), "re-save after -0.0f join rot rebuild failed");
+        require(rebuilt.restore_snapshot(resaved, nullptr, false),
+                "strict restore of unmodified re-save after -0.0f join rot rebuild failed");
+        require(rebuilt.restore_snapshot_legacy_backup(resaved),
+                "legacy restore of unmodified re-save after -0.0f join rot rebuild failed");
+
+        // (16c) Legacy v4 add_dynamic_box with friction=-0.0f preserves v4 topology hash & strict rollback
+        PhysicsWorld w_neg, w_pos;
+        require(w_neg.init() && w_pos.init(), "v4-neg0-mat init failed");
+        BodyMaterialOptions m_neg = BodyMaterialOptions::dynamic_box_default();
+        BodyMaterialOptions m_pos = BodyMaterialOptions::dynamic_box_default();
+        m_neg.friction = -0.0f;
+        m_pos.friction = +0.0f;
+        require(w_neg.add_dynamic_box({0.0f, 1.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false, m_neg).valid() &&
+                w_pos.add_dynamic_box({0.0f, 1.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false, m_pos).valid(),
+                "v4-neg0-mat boxes failed");
+        PhysicsSnapshot s_neg{}, s_pos{};
+        require(w_neg.save_snapshot(s_neg) && w_pos.save_snapshot(s_pos), "v4-neg0-mat save failed");
+        require(s_neg.schema_version == kPhysicsSnapVersion &&
+                s_neg.topology_hash != s_pos.topology_hash,
+                "legacy v4 -0.0f friction must preserve raw v4 topology hash compatibility");
+        require(w_neg.try_step(1.0f / 60.0f), "v4-neg0-mat step failed");
+        require(w_neg.restore_snapshot(s_neg, nullptr, false), "v4-neg0-mat strict rollback failed");
+    }
+
+    // (17) preflight_jolt_state_stream cannot be bypassed via >4 contact points or excess CCD counts
+    {
+        // (17a/b/c) Resting box manifold + Hinge(+2) -> splice num_contact_points=5 (+28B) combined with
+        // mEnabled=2, conflicting motor target -7, and num_constraints=0 -> all rejected on all 3 paths
+        PhysicsWorld w, fresh;
+        require(w.init() && fresh.init(), "preflight-bypass-5pt init failed");
+        const BodyHandle floor = w.add_static_box({0.0f, -0.5f, 0.0f}, {10.0f, 0.5f, 10.0f});
+        const BodyHandle box   = w.add_dynamic_box({0.0f, 0.29f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+        const BodyHandle anch  = w.add_static_box({4.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+        const BodyHandle arm   = w.add_dynamic_box({4.0f, 2.0f, 0.0f}, {0.4f, 0.15f, 0.15f}, 1.2f, false);
+        require(floor.valid() && box.valid() && anch.valid() && arm.valid(), "preflight-5pt bodies failed");
+        JointDesc hd = JointDesc::make_hinge(anch, arm, {4.0f, 2.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f},
+                                             -1.2f, 1.2f, true);
+        hd.motor.mode             = JointMotorMode::Velocity;
+        hd.motor.target_velocity  = 2.0f;
+        hd.motor.min_torque_limit = -25.0f;
+        hd.motor.max_torque_limit =  25.0f;
+        const JointHandle jh = w.add_joint(hd);
+        require(jh.valid(), "preflight-5pt hinge failed");
+        for (int t = 0; t < 4; ++t) require(w.try_step(1.0f / 60.0f), "preflight-5pt step failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "preflight-5pt save failed");
+        const uint32_t jolt_len = read_u32_le(snap.bytes, 40u);
+        const uint32_t topo_len = read_u32_le(snap.bytes, 52u);
+        constexpr size_t kSingleHingeBytes = 49u;
+        const size_t csec_off = 88u + static_cast<size_t>(jolt_len) - kSingleHingeBytes;
+        require(read_u32_le(snap.bytes, csec_off) == 1u &&
+                snap.bytes[csec_off + 8u] == 1u &&
+                read_u32_le(snap.bytes, csec_off - 4u) == 0u,
+                "unexpected Jolt Hinge+CCD layout in preflight-5pt");
+
+        // Locate the resting box manifold's u16 num_contact_points right before num_ccd
+        size_t num_cp_off = 0u;
+        uint16_t orig_cp  = 0u;
+        for (uint16_t k = 1u; k <= 4u; ++k) {
+            const size_t cand = csec_off - 4u - static_cast<size_t>(k) * 28u - 24u - 2u;
+            uint16_t v = 0u;
+            std::memcpy(&v, snap.bytes.data() + cand, 2u);
+            if (v == k && read_u32_le(snap.bytes, cand - 20u) == 1u) {
+                num_cp_off = cand;
+                orig_cp    = k;
+                break;
+            }
+        }
+        require(num_cp_off != 0u && orig_cp >= 1u && orig_cp <= 4u, "failed to locate manifold num_contact_points");
+
+        auto make_5pt_manifold = [&](const PhysicsSnapshot& src, uint32_t& out_jolt_len, size_t& out_csec_off) {
+            PhysicsSnapshot dst = src;
+            const size_t extra_pts = static_cast<size_t>(5u - orig_cp);
+            const size_t extra_bytes = extra_pts * 28u;
+            const uint16_t five = 5u;
+            std::memcpy(dst.bytes.data() + num_cp_off, &five, 2u);
+            const size_t first_cp_off = num_cp_off + 2u + 24u;
+            std::vector<uint8_t> pad(extra_bytes, 0u);
+            for (size_t p = 0u; p < extra_pts; ++p) {
+                std::memcpy(pad.data() + p * 28u, src.bytes.data() + first_cp_off, 28u);
+            }
+            const size_t insert_at = csec_off - 4u;
+            dst.bytes.insert(dst.bytes.begin() + static_cast<std::ptrdiff_t>(insert_at), pad.begin(), pad.end());
+            out_jolt_len = jolt_len + static_cast<uint32_t>(extra_bytes);
+            out_csec_off = csec_off + extra_bytes;
+            return dst;
+        };
+
+        // (17a) 5-point manifold + mEnabled=2
+        {
+            uint32_t nj = 0u; size_t nc = 0u;
+            PhysicsSnapshot bad = make_5pt_manifold(snap, nj, nc);
+            bad.bytes[nc + 8u] = 2u;
+            reseal_snap(bad, nj, topo_len);
+            const uint64_t before = w.compute_layer_a_hash();
+            require(!w.restore_snapshot(bad, nullptr, false), "5pt + mEnabled=2 must fail strict");
+            require(!w.restore_snapshot_legacy_backup(bad), "5pt + mEnabled=2 must fail legacy");
+            require(!fresh.restore_snapshot(bad, nullptr, true), "5pt + mEnabled=2 must fail rebuild");
+            require(w.compute_layer_a_hash() == before, "5pt + mEnabled=2 mutated live world");
+        }
+        // (17b) 5-point manifold + conflicting hinge velocity -7 vs AEP5 +2
+        {
+            uint32_t nj = 0u; size_t nc = 0u;
+            PhysicsSnapshot bad = make_5pt_manifold(snap, nj, nc);
+            patch_f32_le(bad.bytes, nc + 41u, -7.0f);
+            reseal_snap(bad, nj, topo_len);
+            const uint64_t before = w.compute_layer_a_hash();
+            require(!w.restore_snapshot(bad, nullptr, false), "5pt + vel=-7 must fail strict");
+            require(!w.restore_snapshot_legacy_backup(bad), "5pt + vel=-7 must fail legacy");
+            require(!fresh.restore_snapshot(bad, nullptr, true), "5pt + vel=-7 must fail rebuild");
+            require(w.compute_layer_a_hash() == before, "5pt + vel=-7 mutated live world");
+        }
+        // (17c) 5-point manifold + num_constraints=0 while live motor is -7
+        {
+            uint32_t nj = 0u; size_t nc = 0u;
+            PhysicsSnapshot bad = make_5pt_manifold(snap, nj, nc);
+            bad.bytes.erase(bad.bytes.begin() + static_cast<std::ptrdiff_t>(nc + 4u),
+                            bad.bytes.begin() + static_cast<std::ptrdiff_t>(nc + kSingleHingeBytes));
+            patch_u32_le(bad.bytes, nc, 0u);
+            reseal_snap(bad, nj - static_cast<uint32_t>(kSingleHingeBytes - 4u), topo_len);
+            require(w.try_set_joint_motor(jh, JointMotorMode::Velocity, -7.0f, 0.0f), "set live motor -7 failed");
+            const uint64_t before = w.compute_layer_a_hash();
+            require(!w.restore_snapshot(bad, nullptr, false), "5pt + count=0 must fail strict");
+            require(!w.restore_snapshot_legacy_backup(bad), "5pt + count=0 must fail legacy");
+            require(!fresh.restore_snapshot(bad, nullptr, true), "5pt + count=0 must fail rebuild");
+            require(w.compute_layer_a_hash() == before, "5pt + count=0 mutated live world");
+        }
+
+        // (17d) num_ccd > limit + deleted constraint section must reject BEFORE mutating live character velocity
+        {
+            PhysicsWorld wc, fresh_c;
+            require(wc.init() && fresh_c.init(), "preflight-ccd-char init failed");
+            const BodyHandle a = wc.add_static_box({0.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+            const BodyHandle b = wc.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+            const CharHandle ch = wc.add_character({20.0f, 2.0f, 0.0f}, 0.3f, 0.6f, 70.0f);
+            require(a.valid() && b.valid() && ch.valid() && wc.add_joint(JointDesc::make_fixed(a, b)).valid(),
+                    "preflight-ccd-char setup failed");
+            PhysicsSnapshot sc{};
+            require(wc.save_snapshot(sc), "preflight-ccd-char save failed");
+            require(wc.try_set_character_velocity(ch, {1.0f, 0.0f, 0.0f}), "set live char vel (1,0,0) failed");
+            const uint64_t live_hash_with_vel = wc.compute_layer_a_hash();
+
+            const uint32_t cj = read_u32_le(sc.bytes, 40u);
+            const uint32_t ct = read_u32_le(sc.bytes, 52u);
+            constexpr size_t kFixedBytes = 33u;
+            const size_t c_off = 88u + static_cast<size_t>(cj) - kFixedBytes;
+            require(read_u32_le(sc.bytes, c_off - 4u) == 0u && read_u32_le(sc.bytes, c_off) == 1u,
+                    "unexpected Fixed+CCD layout");
+            PhysicsSnapshot bad_ccd = sc;
+            patch_u32_le(bad_ccd.bytes, c_off - 4u, 16385u);
+            bad_ccd.bytes.erase(bad_ccd.bytes.begin() + static_cast<std::ptrdiff_t>(c_off),
+                                bad_ccd.bytes.begin() + static_cast<std::ptrdiff_t>(c_off + kFixedBytes));
+            reseal_snap(bad_ccd, cj - static_cast<uint32_t>(kFixedBytes), ct);
+            require(!wc.restore_snapshot(bad_ccd, nullptr, false), "num_ccd>limit + missing constraint must fail strict");
+            require(!wc.restore_snapshot_legacy_backup(bad_ccd), "num_ccd>limit + missing constraint must fail legacy");
+            require(!fresh_c.restore_snapshot(bad_ccd, nullptr, true), "num_ccd>limit + missing constraint must fail rebuild");
+            require(wc.compute_layer_a_hash() == live_hash_with_vel,
+                    "rejected num_ccd>limit snapshot mutated live character velocity");
+        }
+
+        // (17e) max_contact_constraints=1 + num_ccd=2 with 2 SubShapeIDPairs + mEnabled=2 or mEnabled=0
+        {
+            PhysicsWorldConfig small_cfg{};
+            small_cfg.max_contact_constraints = 1u;
+            PhysicsWorld ws, fresh_s;
+            require(ws.init(small_cfg) && fresh_s.init(small_cfg), "preflight-ccd2 init failed");
+            const BodyHandle a = ws.add_static_box({0.0f, 3.0f, 0.0f}, {0.3f, 0.3f, 0.3f});
+            const BodyHandle b = ws.add_dynamic_box({0.0f, 2.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+            const BodyHandle c = ws.add_dynamic_box({10.0f, 2.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false);
+            require(a.valid() && b.valid() && c.valid() && ws.add_joint(JointDesc::make_fixed(a, b)).valid(),
+                    "preflight-ccd2 setup failed");
+            PhysicsSnapshot ss{};
+            require(ws.save_snapshot(ss), "preflight-ccd2 save failed");
+            const uint32_t sj = read_u32_le(ss.bytes, 40u);
+            const uint32_t st = read_u32_le(ss.bytes, 52u);
+            constexpr size_t kFixedBytes = 33u;
+            const size_t c_off = 88u + static_cast<size_t>(sj) - kFixedBytes;
+
+            for (uint8_t bad_en : {uint8_t{2u}, uint8_t{0u}}) {
+                PhysicsSnapshot bad = ss;
+                patch_u32_le(bad.bytes, c_off - 4u, 2u);
+                std::vector<uint8_t> two_pairs(32u, 0u);
+                two_pairs[0] = 0u; two_pairs[4] = 1u;
+                two_pairs[16] = 0u; two_pairs[20] = 2u;
+                bad.bytes.insert(bad.bytes.begin() + static_cast<std::ptrdiff_t>(c_off),
+                                 two_pairs.begin(), two_pairs.end());
+                bad.bytes[c_off + 32u + 8u] = bad_en;
+                reseal_snap(bad, sj + 32u, st);
+                require(!ws.restore_snapshot(bad, nullptr, false), "ccd=2 + bad mEnabled must fail strict");
+                require(!ws.restore_snapshot_legacy_backup(bad), "ccd=2 + bad mEnabled must fail legacy");
+                require(!fresh_s.restore_snapshot(bad, nullptr, true), "ccd=2 + bad mEnabled must fail rebuild");
+            }
+        }
+    }
+
+    // (18) Dynamic creation pose from legacy v4 snapshot (static_pos.x=9) zero-canonicalized on rebuild & rollback
+    {
+        PhysicsWorld wa, wb, wf;
+        require(wa.init() && wb.init() && wf.init(), "legacy-dyn-pose init failed");
+        require(wa.add_dynamic_box({1.0f, 0.0f, 0.0f}, {0.3f, 0.3f, 0.3f}, 1.0f, false).valid(), "wa box failed");
+        PhysicsSnapshot snapA{};
+        require(wa.save_snapshot(snapA), "save snapA failed");
+
+        const uint32_t jolt_len = read_u32_le(snapA.bytes, 40u);
+        const uint32_t char_len = read_u32_le(snapA.bytes, 44u);
+        const uint32_t nav_len  = read_u32_le(snapA.bytes, 48u);
+        const uint32_t topo_len = read_u32_le(snapA.bytes, 52u);
+        const size_t topo_start = 88u + jolt_len + char_len + nav_len;
+        // Single-body v4 topology header before body[0]:
+        // next_gen(4) + next_jolt_idx(4) + jolt_free_cnt(4) + jolt_seq_cnt(4) + seq[1](1) +
+        // free_b(4) + free_c(4) + body_slots(4) = 29B; body[0]: alive(1)+gen(4)+... -> static_pos.x at +72 from alive
+        const size_t body0_off = topo_start + 29u;
+        const size_t static_pos_x_off = body0_off + 72u;
+        require(snapA.bytes[body0_off] == 1u &&
+                ae::core::f32_to_bits(read_f32_le(snapA.bytes, static_pos_x_off)) == ae::core::f32_to_bits(0.0f),
+                "expected dynamic box static_pos.x == 0 in HEAD v4 snapshot");
+
+        PhysicsSnapshot legacy_pose9 = snapA;
+        patch_f32_le(legacy_pose9.bytes, static_pos_x_off, 9.0f);
+        reseal_snap(legacy_pose9, jolt_len, topo_len);
+        require(wb.restore_snapshot(legacy_pose9, nullptr, true), "rebuild legacy v4 pose9 into wb failed");
+        require(wb.restore_snapshot(snapA, nullptr, false), "strict restore snapA into wb failed");
+        require(wf.restore_snapshot(snapA, nullptr, true), "fresh rebuild snapA into wf failed");
+
+        PhysicsSnapshot snapB{}, snapF{};
+        require(wb.save_snapshot(snapB) && wf.save_snapshot(snapF), "re-save wb/wf failed");
+        require(snapB.bytes == snapF.bytes && snapB.bytes == snapA.bytes,
+                "dynamic static_pos=9 survived rebuild/rollback into wb (snapB != snapF)");
+    }
+
+    // (19) pending_sensor_exits without matching queued Exit in step_sensor_events fails closed
+    {
+        PhysicsWorldConfig cfg{};
+        cfg.gravity = {0.0f, 0.0f, 0.0f};
+        PhysicsWorld w, fresh;
+        require(w.init(cfg) && fresh.init(cfg), "pending-exit-conflict init failed");
+        const BodyHandle s = w.add_sensor_box({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+        const BodyHandle d = w.add_dynamic_sphere({0.0f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        require(s.valid() && d.valid() && w.try_step(1.0f / 60.0f), "pending-exit-conflict step failed");
+        SensorEvent drain[4]{};
+        require(w.poll_sensor_events(drain, 4u) == 1u && w.remove_body(d), "pending-exit-conflict remove failed");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "pending-exit-conflict save failed");
+        const uint32_t jolt_len = read_u32_le(snap.bytes, 40u);
+        const uint32_t topo_len = read_u32_le(snap.bytes, 52u);
+        const Aep5Offsets off = parse_aep5_offsets(snap);
+        require(read_u32_le(snap.bytes, off.pending_exits) == 1u &&
+                read_u32_le(snap.bytes, off.step_events) == 1u &&
+                snap.bytes[off.step_events + 4u + 32u] == static_cast<uint8_t>(SensorEventKind::Exit),
+                "expected 1 pending Exit and 1 queued Exit");
+
+        PhysicsSnapshot bad = snap;
+        bad.bytes[off.step_events + 4u + 32u] = static_cast<uint8_t>(SensorEventKind::Stay);
+        reseal_snap(bad, jolt_len, topo_len);
+        require(!w.restore_snapshot(bad, nullptr, false), "pending-exit/step-stay conflict must fail strict");
+        require(!w.restore_snapshot_legacy_backup(bad), "pending-exit/step-stay conflict must fail legacy");
+        require(!fresh.restore_snapshot(bad, nullptr, true), "pending-exit/step-stay conflict must fail rebuild");
+    }
+
+    // (20) Wrapped 32-bit next_gen (UINT32_MAX -> 1 -> 2) with live sensor event (other.gen == 2 >= next_gen)
+    {
+        PhysicsWorldConfig cfg{};
+        cfg.gravity = {0.0f, 0.0f, 0.0f};
+        PhysicsWorld w, wrapped_w;
+        require(w.init(cfg) && wrapped_w.init(cfg), "wrapped-gen init failed");
+        const BodyHandle s = w.add_sensor_box({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+        const BodyHandle d = w.add_dynamic_sphere({0.0f, 0.0f, 0.0f}, 0.25f, 1.0f, false);
+        require(s.valid() && d.valid() && s.generation == 1u && d.generation == 2u,
+                "expected s.gen==1 and d.gen==2");
+        require(w.try_step(1.0f / 60.0f), "wrapped-gen Enter step failed");
+        require(w.sensor_events().size() == 1u && w.sensor_events()[0].kind == SensorEventKind::Enter,
+                "expected unpolled Enter in wrapped-gen");
+
+        PhysicsSnapshot snap{};
+        require(w.save_snapshot(snap), "wrapped-gen save failed");
+        const uint32_t jolt_len = read_u32_le(snap.bytes, 40u);
+        const uint32_t char_len = read_u32_le(snap.bytes, 44u);
+        const uint32_t nav_len  = read_u32_le(snap.bytes, 48u);
+        const uint32_t topo_len = read_u32_le(snap.bytes, 52u);
+        const size_t topo_start = 88u + jolt_len + char_len + nav_len;
+        require(read_u32_le(snap.bytes, topo_start) == 3u, "expected initial next_gen == 3");
+
+        // Recompute exact topology hash for this 2-body scene given next_gen; verify 0-bit match at next_gen=3 first
+        auto build_2body_topo_hash = [&](uint32_t ng) -> uint64_t {
+            std::vector<uint8_t> hb;
+            ae::core::LeWriter hw(hb);
+            // Read live jolt_ids and seq bytes straight from snap's topology section
+            const uint32_t jolt_id_0 = read_u32_le(snap.bytes, topo_start + 35u);
+            const uint32_t jolt_id_1 = read_u32_le(snap.bytes, topo_start + 35u + 100u);
+            hw.write_u32(kPhysicsSnapVersion);
+            hw.write_u32(ng);
+            hw.write_u32(2u); // next_jolt_body_index
+            hw.write_u32(0u); // jolt_free_indices
+            hw.write_u32(2u); // jolt_seq_numbers size
+            hw.write_u8(snap.bytes[topo_start + 16u]);
+            hw.write_u8(snap.bytes[topo_start + 17u]);
+            hw.write_u32(2u); // bodies.size()
+            hw.write_u32(0u); // free_body_slots
+            hw.write_u32(0u); // chars.size()
+            hw.write_u32(0u); // free_char_slots
+            hw.write_u32(2u); // la_body_cnt
+            hw.write_u32(0u); // char_cnt
+            // Body 0: static sensor box at origin, half_extents={1,1,1}, static_box_default mat
+            const BodyMaterialOptions smat = BodyMaterialOptions::static_box_default();
+            hw.write_u32(0u); hw.write_u32(jolt_id_0); hw.write_u32(1u);
+            hw.write_u16(ObjectLayers::kGameplaySensor); hw.write_u8(0u); hw.write_u8(1u); hw.write_u8(1u);
+            hw.write_u32(ae::core::f32_to_bits(1.0f)); hw.write_u32(ae::core::f32_to_bits(1.0f)); hw.write_u32(ae::core::f32_to_bits(1.0f));
+            hw.write_u32(ae::core::f32_to_bits(0.0f));
+            hw.write_u32(0u); hw.write_u32(0u); hw.write_u32(0u);
+            hw.write_u32(ae::core::f32_to_bits(smat.friction)); hw.write_u32(ae::core::f32_to_bits(smat.restitution));
+            hw.write_u32(0u); hw.write_u32(0u);
+            hw.write_u64(0u); hw.write_u64(0u);
+            hw.write_f32(0.0f); hw.write_f32(0.0f); hw.write_f32(0.0f);
+            hw.write_f32(0.0f); hw.write_f32(0.0f); hw.write_f32(0.0f); hw.write_f32(1.0f);
+            // Body 1: dynamic sphere r=0.25, m=1.0, I = 0.4 * 1 * 0.25^2 = 0.025 -> inv_I = 40.0f
+            const BodyMaterialOptions dmat = BodyMaterialOptions::dynamic_sphere_default();
+            hw.write_u32(1u); hw.write_u32(jolt_id_1); hw.write_u32(2u);
+            hw.write_u16(ObjectLayers::kGameplayDynamic); hw.write_u8(0u); hw.write_u8(0u); hw.write_u8(2u);
+            hw.write_u32(ae::core::f32_to_bits(0.25f)); hw.write_u32(0u); hw.write_u32(0u);
+            hw.write_u32(ae::core::f32_to_bits(1.0f));
+            hw.write_u32(ae::core::f32_to_bits(40.0f)); hw.write_u32(ae::core::f32_to_bits(40.0f)); hw.write_u32(ae::core::f32_to_bits(40.0f));
+            hw.write_u32(ae::core::f32_to_bits(dmat.friction)); hw.write_u32(ae::core::f32_to_bits(dmat.restitution));
+            hw.write_u32(ae::core::f32_to_bits(dmat.linear_damping)); hw.write_u32(ae::core::f32_to_bits(dmat.angular_damping));
+            hw.write_u64(0u); hw.write_u64(0u);
+            // Structural v5 block (body 0 is sensor, 0 joints)
+            hw.write_u32(0x41455035u);
+            hw.write_u32(kPhysicsSnapVersionV5);
+            hw.write_u32(0u); hw.write_u8(1u); hw.write_u32(0u);
+            hw.write_u64(1u); hw.write_u32(0u); hw.write_u32(0u);
+            return ae::core::xxh3_64(hb.data(), hb.size(), 0x50485953544F5033ULL);
+        };
+        require(build_2body_topo_hash(3u) == snap.topology_hash,
+                "wrapped-gen topology hash helper must match snap.topology_hash at next_gen=3");
+
+        PhysicsSnapshot wrapped = snap;
+        patch_u32_le(wrapped.bytes, topo_start, 2u);
+        patch_u64_le(wrapped.bytes, 32u, build_2body_topo_hash(2u));
+        reseal_snap(wrapped, jolt_len, topo_len);
+
+        require(wrapped_w.restore_snapshot(wrapped, nullptr, true),
+                "wrapped next_gen=2 with live other.gen=2 Enter must rebuild cleanly");
+        require(wrapped_w.sensor_events().size() == 1u &&
+                wrapped_w.sensor_events()[0].kind == SensorEventKind::Enter &&
+                wrapped_w.sensor_events()[0].other.generation == 2u,
+                "wrapped next_gen rebuild lost live Enter event");
+        PhysicsSnapshot wrapped_resave{};
+        require(wrapped_w.save_snapshot(wrapped_resave), "wrapped-gen re-save failed");
+        SensorEvent drain[4]{};
+        require(wrapped_w.poll_sensor_events(drain, 4u) == 1u, "wrapped-gen drain failed");
+        require(wrapped_w.restore_snapshot(wrapped_resave, nullptr, false),
+                "wrapped next_gen strict rollback failed");
+        require(wrapped_w.poll_sensor_events(drain, 4u) == 1u, "wrapped-gen second drain failed");
+        require(wrapped_w.restore_snapshot_legacy_backup(wrapped_resave),
+                "wrapped next_gen legacy rollback failed");
+        require(wrapped_w.sensor_events().size() == 1u &&
+                wrapped_w.sensor_events()[0].other.generation == 2u,
+                "wrapped next_gen legacy rollback lost Enter event");
     }
 
     std::printf("[PASS] v5 integrity, join-frame/motor preflight, sensor event persistence & entity hash edge cases\n");
