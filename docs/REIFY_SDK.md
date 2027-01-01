@@ -50,8 +50,8 @@ A distributed Reify SDK directory (`<SDK_PREFIX>`, e.g., `reify-r5-sdk-public`) 
 ├── docs/
 │   ├── REIFY_SDK.md          # Authoritative AI-only SDK reference
 │   ├── CHANGELOG.md          # Version release notes (`v0.3.2`)
-│   ├── UNMEASURED.md         # Measured guarantees vs. unmeasured boundaries
-│   ├── UNMEASURED_v0.3.2.md  # Versioned snapshot identical to UNMEASURED.md
+│   ├── UNMEASURED.md         # Measured guarantees vs. unmeasured boundaries (tracks current `main`; may diverge after post-release changes)
+│   ├── UNMEASURED_v0.3.2.md  # Frozen `v0.3.2` release disclosure snapshot
 │   ├── SUPPORTED_MODULES.md  # Auto-generated platform module & external system dependency matrix
 │   ├── SUPPORTED_MODULES.json
 │   └── schemas/              # All Draft 2020-12 `.schema.json` files + `abi.layout.json`
