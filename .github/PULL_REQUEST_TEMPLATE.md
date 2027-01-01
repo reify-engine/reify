@@ -2,7 +2,9 @@
 
 <!-- Describe what changed and why. Fixes must address the root cause at the data, state, or I/O boundary — never mask defects with fallback defaults, silent `continue` drops, or fake pass values. -->
 
-- **Root Cause / Motivation**:
+- **Witness**:
+  - **Additions / Fixes (`F` / `N`)**: Executable failing repro command on the shipped SDK + frozen expected vs. actual output.
+  - **Deletions (`D`)**: Removal target and removed symbol, file, or dependency edge (existing tests stay green without modification).
 - **Modules Touched** (`engine/modules/...`, `cmake/...`, `tests/...`, `docs/...`):
 - **Related Issue / RFC**: Closes #
 

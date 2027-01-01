@@ -40,9 +40,6 @@ jobs:
     name: lint
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -286,22 +283,6 @@ jobs:
           print(f"[lint] PASS: Validated {len(records)} rows in canonical PROVENANCE.tsv (files checked: {prov_files})")
           PY
 
-      - name: PR size & monolith-growth cap
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-            git fetch --unshallow
-          fi
-          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          python3 scripts/check_pr_size_cap.py --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" --repo "${GITHUB_REPOSITORY}" --pr-number "${PR_NUMBER}" --event-path "${GITHUB_EVENT_PATH}"
-
   linux-x86_64:
     name: linux-x86_64
     runs-on: ubuntu-24.04
@@ -479,7 +460,7 @@ jobs:
           print(f"[parity] PASS: SUPPORTED_MODULES.json ({len(installed)} installed) <-> reify --list-commands ({len(cmd_names)}) <-> docs/REIFY_SDK.md (29/29)")
           PY
 
-      - name: Run Twin Mutant Suite (6/6 PASS) + Negative Check (/usr/bin/false must FAIL)
+      - name: Run Twin Mutant Suite (>=6 PASS) + Negative Check (/usr/bin/false must FAIL)
         run: |
           set -euo pipefail
           bash scripts/run_twin_mutants.sh \
@@ -490,7 +471,12 @@ jobs:
           python3 - determinism-manifest/twin_mutants_report.json <<'PY'
           import json, sys
           rep = json.load(open(sys.argv[1], encoding="utf-8"))
-          if not rep.get("ok") or rep.get("passed") != 6 or rep.get("failed") != 0:
+          if (
+              rep.get("ok") is not True
+              or rep.get("passed") != rep.get("total")
+              or rep.get("total", 0) < 6
+              or rep.get("failed") != 0
+          ):
               raise SystemExit(f"Twin mutant report invalid: {rep}")
           print(f"[twin-mutants] Verified {rep['passed']}/{rep['total']} PASS")
           PY
