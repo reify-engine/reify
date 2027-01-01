@@ -14,7 +14,6 @@
     - `bash tools/lint_det_math.sh`: `0` `libm` transcendental calls across `240` files and `0` Zone-A `sqrt`/`cbrt`/`hypot` calls across `153` files.
     - Static Gate 1 Zero-Cheat audit (`scripts/gate1_zero_cheat.sh --repo-root .`).
     - Draft 2020-12 JSON Schema validation (`engine/modules/verify/schemas/*.schema.json`, including `modules.schema.json`), `tests/mutants/registry.json` validation, and canonical `PROVENANCE.tsv` == `engine/PROVENANCE.tsv` SHA-256 verification.
-    - Mechanical PR size & monolith-growth cap (`scripts/check_pr_size_cap.py`).
   - **`linux-x86_64` (`ubuntu-24.04`, `GCC 13` Release, `-Werror -ffp-contract=off -fno-fast-math`, GPU-less runner)**:
     - Full CPU/runtime CTest suite (`--label-exclude gpu`, `skipped == 0`, floor `>= 65`).
     - Gate 1 Zero-Cheat symbol audit (`nm -u` Zone-A `libm` == `0`).
